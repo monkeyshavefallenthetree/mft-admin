@@ -9,6 +9,8 @@ import {
   deleteDoc,
   doc,
   serverTimestamp,
+  arrayUnion,
+  arrayRemove,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import {
@@ -19,6 +21,16 @@ import {
 import { getAuth, onAuthStateChanged } from "firebase/auth";
 import { toast, confirmDialog, promptDialog } from "@/lib/admin/feedback";
 import { logActivity } from "@/lib/admin/activity";
+import { getAccountManagerProfile, resolveAdminRole } from "@/lib/admin/nav";
+import {
+  buildTaskCreateAttribution,
+  buildTaskReassignAttribution,
+  resolveTaskActor,
+} from "@/lib/admin/taskAttribution";
+import {
+  WORKSPACE_ACCOUNTS_COLLECTION,
+  type WorkspaceAccount,
+} from "@/lib/admin/workspace";
 
 // ClickUp Components
 import {
@@ -50,7 +62,12 @@ export default function AdminProjectsPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [workers, setWorkers] = useState<Worker[]>([]);
+  const [workspaceAccounts, setWorkspaceAccounts] = useState<WorkspaceAccount[]>([]);
   const [chatNotifications, setChatNotifications] = useState<ChatNotification[]>([]);
+  const [currentAdminInfo, setCurrentAdminInfo] = useState<{ email: string; isSuperAdmin: boolean }>({
+    email: "",
+    isSuperAdmin: false,
+  });
 
   // Navigation & Workspace State
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -122,7 +139,7 @@ export default function AdminProjectsPage() {
     return onSnapshot(collection(db, "projects"), (snap) => {
       const list: Project[] = [];
       snap.forEach((d) => list.push({ id: d.id, ...d.data() } as Project));
-      list.sort((a, b) => (b.createdAt?.toDate?.()?.getTime() ?? 0) - (a.createdAt?.toDate?.()?.getTime() ?? 0));
+      list.sort((a, b) => (parseDate(b.createdAt)?.getTime() ?? 0) - (parseDate(a.createdAt)?.getTime() ?? 0));
       setProjects(list);
     });
   }, []);
@@ -146,16 +163,43 @@ export default function AdminProjectsPage() {
     });
   }, []);
 
-  // 4. Subscribe to Admin Chat Notifications
+  // 3b. Subscribe to Workspace Accounts (for AM linkage & filtering)
   useEffect(() => {
+    return onSnapshot(
+      collection(db, WORKSPACE_ACCOUNTS_COLLECTION),
+      (snap) => {
+        const list: WorkspaceAccount[] = [];
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() } as WorkspaceAccount));
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        setWorkspaceAccounts(list);
+      },
+      () => {},
+    );
+  }, []);
+
+  // 4. Subscribe to Admin Chat Notifications & resolve signed-in admin role
+  useEffect(() => {
+    let active = true;
     let chatUnsub: (() => void) | null = null;
     const authUnsub = onAuthStateChanged(getAuth(), (user) => {
       if (!user) return;
+      void user
+        .getIdTokenResult()
+        .then((res) => {
+          if (!active) return;
+          const role = resolveAdminRole(user.email, res.claims);
+          setCurrentAdminInfo({
+            email: (user.email || "").trim().toLowerCase(),
+            isSuperAdmin: role === "super_admin",
+          });
+        })
+        .catch(() => {});
       chatUnsub = subscribeAdminChatNotifications(db, (notifs) => {
         setChatNotifications(notifs);
       });
     });
     return () => {
+      active = false;
       authUnsub();
       chatUnsub?.();
     };
@@ -252,6 +296,16 @@ export default function AdminProjectsPage() {
   }, [currentProjectTasks, taskSearch, selectedWorkerId, selectedPriority, selectedDepartment, sortBy]);
 
   // ─── Handlers ───
+  const scopedAdminNotifyTarget = (
+    ownerEmail?: string | null,
+  ): { targetRoles: ("super_admin" | "ops_admin")[]; targetEmails?: string[] } => {
+    if (!currentAdminInfo.isSuperAdmin) return { targetRoles: ["super_admin"] };
+    const clean = (ownerEmail || "").trim().toLowerCase();
+    if (clean && clean !== currentAdminInfo.email) {
+      return { targetRoles: ["super_admin", "ops_admin"], targetEmails: [clean] };
+    }
+    return { targetRoles: ["super_admin"] };
+  };
 
   // Project CRUD
   const handleCreateProject = async (formData: {
@@ -263,29 +317,65 @@ export default function AdminProjectsPage() {
     startDate: string;
     endDate: string;
     memberIds: string[];
+    accountId?: string | null;
+    accountManagerEmail?: string | null;
     initialChatMessage?: string;
   }) => {
     const currentAdmin = getAuth().currentUser;
-    const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
+    const actor = resolveTaskActor(currentAdmin);
+    const actorName = actor.name;
+    const canSyncAccount = (acc: WorkspaceAccount | null | undefined) =>
+      Boolean(
+        acc &&
+          (currentAdminInfo.isSuperAdmin ||
+            (acc.ownerEmail || "").trim().toLowerCase() === currentAdminInfo.email),
+      );
+    const linkedAccount = formData.accountId
+      ? workspaceAccounts.find((a) => a.id === formData.accountId) ?? null
+      : null;
+    const allowedLinkedAccount = canSyncAccount(linkedAccount) ? linkedAccount : null;
+    const amEmail =
+      (allowedLinkedAccount?.ownerEmail ||
+        (currentAdminInfo.isSuperAdmin
+          ? formData.accountManagerEmail
+          : formData.accountManagerEmail === currentAdminInfo.email
+            ? formData.accountManagerEmail
+            : "") ||
+        "").trim().toLowerCase() || null;
+    const amName = amEmail ? getAccountManagerProfile(amEmail, allowedLinkedAccount?.ownerName).name : null;
+    const resolvedClientName = formData.clientName || allowedLinkedAccount?.name || "";
     const kickoffText =
       formData.initialChatMessage ||
-      `Project "${formData.name}" created${formData.clientName ? ` for ${formData.clientName}` : ""}. Group chat is live!`;
+      `Project "${formData.name}" created${resolvedClientName ? ` for ${resolvedClientName}` : ""}. Group chat is live!`;
 
     const docRef = await addDoc(collection(db, "projects"), {
       name: formData.name,
-      clientName: formData.clientName || null,
+      clientName: resolvedClientName || null,
       description: formData.description,
       projectTypes: formData.projectTypes,
       status: formData.status,
       startDate: formData.startDate || null,
       endDate: formData.endDate || null,
       memberIds: formData.memberIds || [],
+      accountId: allowedLinkedAccount?.id ?? null,
+      accountManagerEmail: amEmail,
+      accountManagerName: amName,
+      createdByUid: actor.uid,
+      createdByEmail: actor.email,
+      createdByName: actor.name,
       lastMessageAt: serverTimestamp(),
       lastMessageText: kickoffText.slice(0, 120),
       lastMessageSender: actorName,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    if (allowedLinkedAccount) {
+      await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, allowedLinkedAccount.id), {
+        linkedProjectIds: arrayUnion(docRef.id),
+        updatedAt: serverTimestamp(),
+      });
+    }
 
     // Initialize the Project Group Chat connected to this project
     await sendProjectMessage(db, {
@@ -297,6 +387,8 @@ export default function AdminProjectsPage() {
       senderRole: "admin",
       isSystem: !formData.initialChatMessage,
       recipientWorkerIds: formData.memberIds || [],
+      ownerEmail: amEmail,
+      senderIsOpsAdmin: !currentAdminInfo.isSuperAdmin,
     }).catch(() => {});
 
     // Notify assigned team members about the new project
@@ -322,9 +414,9 @@ export default function AdminProjectsPage() {
       }).catch(() => {});
     }
 
-    // Notify Super Admin & Account Manager (ops_admin) that a project was created
+    // Notify Super Admin & owning Account Manager ONLY (zero cross-AM leak)
     void notifyAdmins(db, {
-      targetRoles: ["super_admin", "ops_admin"],
+      ...scopedAdminNotifyTarget(amEmail),
       category: "project",
       eventType: "project_created",
       title: `📁 New Project Created: ${formData.name}`,
@@ -349,19 +441,75 @@ export default function AdminProjectsPage() {
     startDate: string;
     endDate: string;
     memberIds: string[];
+    accountId?: string | null;
+    accountManagerEmail?: string | null;
   }) => {
     if (!editingProject) return;
+    const existingOwnerEmail = (editingProject.accountManagerEmail || "").trim().toLowerCase();
+    const isForeignOwned =
+      !currentAdminInfo.isSuperAdmin &&
+      Boolean(existingOwnerEmail) &&
+      existingOwnerEmail !== currentAdminInfo.email;
+    const canSyncAccount = (acc: WorkspaceAccount | null | undefined) =>
+      Boolean(
+        acc &&
+          (currentAdminInfo.isSuperAdmin ||
+            (acc.ownerEmail || "").trim().toLowerCase() === currentAdminInfo.email),
+      );
+    const requestedAccount = formData.accountId
+      ? workspaceAccounts.find((a) => a.id === formData.accountId) ?? null
+      : null;
+    const nextAccountId = isForeignOwned
+      ? (editingProject.accountId ?? null)
+      : canSyncAccount(requestedAccount)
+        ? requestedAccount!.id
+        : null;
+    const linkedAccount = nextAccountId
+      ? workspaceAccounts.find((a) => a.id === nextAccountId) ?? null
+      : null;
+    const amEmail = isForeignOwned
+      ? existingOwnerEmail || null
+      : (linkedAccount?.ownerEmail ||
+          (currentAdminInfo.isSuperAdmin
+            ? formData.accountManagerEmail
+            : formData.accountManagerEmail === currentAdminInfo.email
+              ? formData.accountManagerEmail
+              : "") ||
+          "").trim().toLowerCase() || null;
+    const amName = amEmail ? getAccountManagerProfile(amEmail, linkedAccount?.ownerName ?? editingProject.accountManagerName).name : null;
+
     await updateDoc(doc(db, "projects", editingProject.id), {
       name: formData.name,
-      clientName: formData.clientName || null,
+      clientName: formData.clientName || linkedAccount?.name || null,
       description: formData.description,
       projectTypes: formData.projectTypes,
       status: formData.status,
       startDate: formData.startDate || null,
       endDate: formData.endDate || null,
       memberIds: formData.memberIds || [],
+      accountId: nextAccountId,
+      accountManagerEmail: amEmail,
+      accountManagerName: amName,
       updatedAt: serverTimestamp(),
     });
+
+    if (!isForeignOwned) {
+      const oldAccount = editingProject.accountId
+        ? workspaceAccounts.find((a) => a.id === editingProject.accountId) ?? null
+        : null;
+      if (oldAccount && oldAccount.id !== nextAccountId && canSyncAccount(oldAccount)) {
+        await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, oldAccount.id), {
+          linkedProjectIds: arrayRemove(editingProject.id),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (linkedAccount && editingProject.accountId !== linkedAccount.id && canSyncAccount(linkedAccount)) {
+        await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, linkedAccount.id), {
+          linkedProjectIds: arrayUnion(editingProject.id),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
     if (formData.memberIds && formData.memberIds.length > 0) {
       void sendExpoPushToWorkers(db, {
         recipientUids: formData.memberIds,
@@ -373,7 +521,7 @@ export default function AdminProjectsPage() {
     const currentAdmin = getAuth().currentUser;
     const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
     void notifyAdmins(db, {
-      targetRoles: ["super_admin", "ops_admin"],
+      ...scopedAdminNotifyTarget(amEmail),
       category: "project",
       eventType: "project_updated",
       title: `✏️ Project Updated: ${formData.name}`,
@@ -434,7 +582,7 @@ export default function AdminProjectsPage() {
     const currentAdmin = getAuth().currentUser;
     const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
     void notifyAdmins(db, {
-      targetRoles: ["super_admin", "ops_admin"],
+      ...scopedAdminNotifyTarget(proj?.accountManagerEmail),
       category: "project",
       eventType: "project_status",
       title: nextStatus === "completed" ? `✅ Project Completed: ${proj?.name || projectId}` : `🔄 Project Reopened: ${proj?.name || projectId}`,
@@ -464,6 +612,13 @@ export default function AdminProjectsPage() {
   }) => {
     if (!detailId) return;
 
+    const currentAdmin = getAuth().currentUser;
+    const actor = resolveTaskActor(currentAdmin);
+    const actorName = actor.name;
+    const linkedAccount = detailProject?.accountId
+      ? workspaceAccounts.find((a) => a.id === detailProject.accountId) ?? null
+      : null;
+
     const assignedWorkerNames = formData.workerIds
       .map((id) => {
         const w = workers.find((x) => x.id === id);
@@ -471,13 +626,23 @@ export default function AdminProjectsPage() {
       })
       .join(", ");
 
+    const assignedToVal = formData.workerIds.length === 1 ? formData.workerIds[0] : formData.workerIds;
+    const attribution = buildTaskCreateAttribution({
+      actor,
+      assignedTo: assignedToVal,
+      assignedWorkerName: assignedWorkerNames || "Unassigned",
+      accountId: linkedAccount?.id ?? detailProject?.accountId ?? null,
+      accountName: linkedAccount?.name ?? detailProject?.clientName ?? null,
+      assignedAtValue: serverTimestamp(),
+    });
+
     const taskRef = await addDoc(collection(db, "tasks"), {
       projectId: detailId,
       projectName: detailProject?.name || "",
       title: formData.title,
       description: formData.description,
       department: formData.department,
-      assignedTo: formData.workerIds.length === 1 ? formData.workerIds[0] : formData.workerIds,
+      assignedTo: assignedToVal,
       assignedWorkerName: assignedWorkerNames || "Unassigned",
       priority: formData.priority,
       status: formData.status || "assigned",
@@ -485,8 +650,8 @@ export default function AdminProjectsPage() {
       dueDate: formData.dueDate ? new Date(formData.dueDate) : null,
       photo: formData.photo || null,
       subtasks: sanitizeSubtasks(formData.subtasks),
+      ...attribution,
       createdAt: serverTimestamp(),
-      assignedAt: serverTimestamp(),
     });
 
     // If project was marked completed, reactive reopen
@@ -509,7 +674,7 @@ export default function AdminProjectsPage() {
           isRead: false,
           createdAt: serverTimestamp(),
           sentAt: serverTimestamp(),
-          sentBy: "Admin",
+          sentBy: actorName,
         });
       }
 
@@ -521,10 +686,8 @@ export default function AdminProjectsPage() {
         taskTitle: formData.title,
       }).catch(() => {});
     }
-    const currentAdmin = getAuth().currentUser;
-    const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
     void notifyAdmins(db, {
-      targetRoles: ["super_admin", "ops_admin"],
+      ...scopedAdminNotifyTarget(detailProject?.accountManagerEmail),
       category: "task",
       eventType: "task_created",
       title: `📋 New Task in ${detailProject?.name || "Project"}: ${formData.title}`,
@@ -554,6 +717,10 @@ export default function AdminProjectsPage() {
   }) => {
     if (!editingTaskModal) return;
 
+    const currentAdmin = getAuth().currentUser;
+    const actor = resolveTaskActor(currentAdmin);
+    const actorName = actor.name;
+
     const assignedWorkerNames = formData.workerIds
       .map((id) => {
         const w = workers.find((x) => x.id === id);
@@ -561,11 +728,21 @@ export default function AdminProjectsPage() {
       })
       .join(", ");
 
+    const assignedToVal = formData.workerIds.length === 1 ? formData.workerIds[0] : formData.workerIds;
+    const reassignAttribution = buildTaskReassignAttribution({
+      actor,
+      prevAssignedTo: editingTaskModal.assignedTo,
+      nextAssignedTo: assignedToVal,
+      assignedWorkerName: assignedWorkerNames || "Unassigned",
+      prevHistory: editingTaskModal.assignmentHistory,
+      assignedAtValue: serverTimestamp(),
+    });
+
     await updateDoc(doc(db, "tasks", editingTaskModal.id), {
       title: formData.title,
       description: formData.description,
       department: formData.department,
-      assignedTo: formData.workerIds.length === 1 ? formData.workerIds[0] : formData.workerIds,
+      assignedTo: assignedToVal,
       assignedWorkerName: assignedWorkerNames || "Unassigned",
       priority: formData.priority,
       status: formData.status,
@@ -573,6 +750,7 @@ export default function AdminProjectsPage() {
       dueDate: formData.dueDate ? new Date(formData.dueDate) : null,
       photo: formData.photo || null,
       subtasks: sanitizeSubtasks(formData.subtasks),
+      ...reassignAttribution,
       updatedAt: serverTimestamp(),
     });
 
@@ -588,7 +766,7 @@ export default function AdminProjectsPage() {
           isRead: false,
           createdAt: serverTimestamp(),
           sentAt: serverTimestamp(),
-          sentBy: "Admin",
+          sentBy: actorName,
         });
       }
       void sendExpoPushToWorkers(db, {
@@ -599,10 +777,8 @@ export default function AdminProjectsPage() {
         taskTitle: formData.title,
       }).catch(() => {});
     }
-    const currentAdmin = getAuth().currentUser;
-    const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
     void notifyAdmins(db, {
-      targetRoles: ["super_admin", "ops_admin"],
+      ...scopedAdminNotifyTarget(detailProject?.accountManagerEmail ?? editingTaskModal.assignedByEmail),
       category: "task",
       eventType: "task_updated",
       title: `✏️ Task Updated: ${formData.title}`,
@@ -626,12 +802,27 @@ export default function AdminProjectsPage() {
     if (!activeTaskDrawer) return;
 
     try {
+      const currentAdmin = getAuth().currentUser;
+      const actor = resolveTaskActor(currentAdmin);
+      const actorName = actor.name;
+
       const payload: Record<string, unknown> = {
         ...updatedFields,
         updatedAt: serverTimestamp(),
       };
       if (updatedFields.subtasks !== undefined) {
         payload.subtasks = sanitizeSubtasks(updatedFields.subtasks);
+      }
+      if (updatedFields.assignedTo !== undefined) {
+        const reassignAttr = buildTaskReassignAttribution({
+          actor,
+          prevAssignedTo: activeTaskDrawer.assignedTo,
+          nextAssignedTo: updatedFields.assignedTo,
+          assignedWorkerName: updatedFields.assignedWorkerName ?? activeTaskDrawer.assignedWorkerName ?? "Unassigned",
+          prevHistory: activeTaskDrawer.assignmentHistory,
+          assignedAtValue: serverTimestamp(),
+        });
+        Object.assign(payload, reassignAttr);
       }
 
       await updateDoc(doc(db, "tasks", activeTaskDrawer.id), payload);
@@ -649,10 +840,8 @@ export default function AdminProjectsPage() {
           taskTitle: updatedFields.title || activeTaskDrawer.title,
         }).catch(() => {});
       }
-      const currentAdmin = getAuth().currentUser;
-      const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        ...scopedAdminNotifyTarget(detailProject?.accountManagerEmail ?? activeTaskDrawer.assignedByEmail),
         category: "task",
         eventType: "task_field_updated",
         title: `✏️ Task Updated: ${updatedFields.title || activeTaskDrawer.title}`,
@@ -692,7 +881,7 @@ export default function AdminProjectsPage() {
         const currentAdmin = getAuth().currentUser;
         const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
         void notifyAdmins(db, {
-          targetRoles: ["super_admin", "ops_admin"],
+          ...scopedAdminNotifyTarget(detailProject?.accountManagerEmail ?? t.assignedByEmail),
           category: "task",
           eventType: "task_status_changed",
           title: `🔄 Task Status: ${t.title}`,
@@ -744,10 +933,14 @@ export default function AdminProjectsPage() {
 
   const handleApproveTask = async (task: TaskRow) => {
     try {
+      const currentAdmin = getAuth().currentUser;
+      const actor = resolveTaskActor(currentAdmin);
+      const actorName = actor.name;
       await updateDoc(doc(db, "tasks", task.id), {
         status: "completed",
         approvedAt: serverTimestamp(),
-        approvedBy: "admin",
+        approvedBy: actorName,
+        approvedByEmail: actor.email,
         updatedAt: serverTimestamp(),
       });
 
@@ -774,7 +967,7 @@ export default function AdminProjectsPage() {
           isRead: false,
           createdAt: serverTimestamp(),
           sentAt: serverTimestamp(),
-          sentBy: "Admin",
+          sentBy: actorName,
         });
       }
 
@@ -787,10 +980,11 @@ export default function AdminProjectsPage() {
           taskTitle: task.title,
         }).catch(() => {});
       }
-      const currentAdmin = getAuth().currentUser;
-      const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        ...scopedAdminNotifyTarget(
+          (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
+            task.assignedByEmail,
+        ),
         category: "task",
         eventType: "task_approved",
         title: `✅ Task Approved: ${task.title}`,
@@ -822,10 +1016,14 @@ export default function AdminProjectsPage() {
     if (reason === null) return;
 
     try {
+      const currentAdmin = getAuth().currentUser;
+      const actor = resolveTaskActor(currentAdmin);
+      const actorName = actor.name;
       await updateDoc(doc(db, "tasks", task.id), {
         status: "in-progress",
         rejectedAt: serverTimestamp(),
-        rejectedBy: "admin",
+        rejectedBy: actorName,
+        rejectedByEmail: actor.email,
         rejectionReason: reason.trim() || "Needs revision",
         updatedAt: serverTimestamp(),
       });
@@ -848,7 +1046,7 @@ export default function AdminProjectsPage() {
           isRead: false,
           createdAt: serverTimestamp(),
           sentAt: serverTimestamp(),
-          sentBy: "Admin",
+          sentBy: actorName,
         });
       }
 
@@ -861,10 +1059,11 @@ export default function AdminProjectsPage() {
           taskTitle: task.title,
         }).catch(() => {});
       }
-      const currentAdmin = getAuth().currentUser;
-      const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        ...scopedAdminNotifyTarget(
+          (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
+            task.assignedByEmail,
+        ),
         category: "task",
         eventType: "task_rejected",
         title: `⚠️ Changes Requested: ${task.title}`,
@@ -1058,6 +1257,9 @@ export default function AdminProjectsPage() {
           <ProjectModalForm
             initialProject={editingProject}
             workers={workers}
+            workspaceAccounts={workspaceAccounts}
+            isSuperAdmin={currentAdminInfo.isSuperAdmin}
+            currentEmail={currentAdminInfo.email}
             onClose={() => setEditingProject(null)}
             onSubmit={handleEditProject}
           />
@@ -1073,6 +1275,7 @@ export default function AdminProjectsPage() {
         projects={projects}
         tasks={tasks}
         workers={workers}
+        workspaceAccounts={workspaceAccounts}
         unreadByProject={unreadByProject}
         onSelectProject={(pid) => {
           setDetailId(pid);
@@ -1097,6 +1300,9 @@ export default function AdminProjectsPage() {
       {showCreateProject && (
         <ProjectModalForm
           workers={workers}
+          workspaceAccounts={workspaceAccounts}
+          isSuperAdmin={currentAdminInfo.isSuperAdmin}
+          currentEmail={currentAdminInfo.email}
           onClose={() => setShowCreateProject(false)}
           onSubmit={handleCreateProject}
         />
@@ -1107,6 +1313,9 @@ export default function AdminProjectsPage() {
         <ProjectModalForm
           initialProject={editingProject}
           workers={workers}
+          workspaceAccounts={workspaceAccounts}
+          isSuperAdmin={currentAdminInfo.isSuperAdmin}
+          currentEmail={currentAdminInfo.email}
           onClose={() => setEditingProject(null)}
           onSubmit={handleEditProject}
         />

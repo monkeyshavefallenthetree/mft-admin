@@ -4,12 +4,20 @@ import { toast } from "@/lib/admin/feedback";
 import { useState, useMemo } from "react";
 import { Project, Worker } from "./types";
 import { PROJECT_TYPES, PROJECT_STATUSES } from "@/lib/admin/constants";
+import { getAccountManagerDirectory } from "@/lib/admin/nav";
+import type { WorkspaceAccount } from "@/lib/admin/workspace";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import RichDescriptionEditor from "@/components/admin/ui/RichDescriptionEditor";
 
 interface Props {
   initialProject?: Project | null;
+  prefillAccountId?: string | null;
+  prefillClientName?: string;
+  prefillOwnerEmail?: string;
   workers?: Worker[];
+  workspaceAccounts?: WorkspaceAccount[];
+  isSuperAdmin?: boolean;
+  currentEmail?: string;
   onClose: () => void;
   onSubmit: (formData: {
     name: string;
@@ -20,18 +28,35 @@ interface Props {
     startDate: string;
     endDate: string;
     memberIds: string[];
+    accountId?: string | null;
+    accountManagerEmail?: string | null;
     initialChatMessage?: string;
   }) => Promise<void>;
 }
 
 export default function ProjectModalForm({
   initialProject,
+  prefillAccountId = null,
+  prefillClientName = "",
+  prefillOwnerEmail = "",
   workers = [],
+  workspaceAccounts = [],
+  isSuperAdmin = false,
+  currentEmail = "",
   onClose,
   onSubmit,
 }: Props) {
+  const cleanCurrentEmail = (currentEmail || "").trim().toLowerCase();
   const [name, setName] = useState(initialProject?.name || "");
-  const [clientName, setClientName] = useState(initialProject?.clientName || "");
+  const [clientName, setClientName] = useState(initialProject?.clientName || prefillClientName || "");
+  const [accountId, setAccountId] = useState(initialProject?.accountId || prefillAccountId || "");
+  const [accountManagerEmail, setAccountManagerEmail] = useState(
+    (
+      initialProject?.accountManagerEmail ||
+      prefillOwnerEmail ||
+      (!isSuperAdmin ? cleanCurrentEmail : "")
+    ).toLowerCase(),
+  );
   const [description, setDescription] = useState(initialProject?.description || "");
   const [projectTypes, setProjectTypes] = useState<string[]>(
     initialProject?.projectTypes || []
@@ -45,6 +70,27 @@ export default function ProjectModalForm({
   const [initialChatMessage, setInitialChatMessage] = useState("");
   const [workerSearch, setWorkerSearch] = useState("");
   const [saving, setSaving] = useState(false);
+
+  const initialOwnerEmail = (initialProject?.accountManagerEmail || "").trim().toLowerCase();
+  const isForeignOwnedProject =
+    !isSuperAdmin &&
+    Boolean(initialOwnerEmail) &&
+    Boolean(cleanCurrentEmail) &&
+    initialOwnerEmail !== cleanCurrentEmail;
+
+  const amDirectory = useMemo(() => {
+    const full = getAccountManagerDirectory({ includeSuperAdmin: true });
+    if (isSuperAdmin || isForeignOwnedProject || !cleanCurrentEmail) return full;
+    return full.filter((am) => am.email === cleanCurrentEmail);
+  }, [isSuperAdmin, isForeignOwnedProject, cleanCurrentEmail]);
+
+  const selectableAccounts = useMemo(() => {
+    if (isSuperAdmin) return workspaceAccounts;
+    return workspaceAccounts.filter(
+      (acc) =>
+        (acc.ownerEmail || "").trim().toLowerCase() === cleanCurrentEmail,
+    );
+  }, [isSuperAdmin, workspaceAccounts, cleanCurrentEmail]);
 
   const approvedWorkers = useMemo(
     () => workers.filter((w) => !w.status || w.status === "approved"),
@@ -86,6 +132,11 @@ export default function ProjectModalForm({
 
     setSaving(true);
     try {
+      const resolvedAmEmail = isForeignOwnedProject
+        ? initialOwnerEmail || null
+        : isSuperAdmin
+          ? accountManagerEmail || null
+          : accountManagerEmail || cleanCurrentEmail || null;
       await onSubmit({
         name: name.trim(),
         clientName: clientName.trim(),
@@ -95,6 +146,8 @@ export default function ProjectModalForm({
         startDate,
         endDate,
         memberIds,
+        accountId: accountId || null,
+        accountManagerEmail: resolvedAmEmail,
         initialChatMessage: initialChatMessage.trim() || undefined,
       });
       onClose();
@@ -160,6 +213,63 @@ export default function ProjectModalForm({
                 placeholder="e.g. ARC Studio"
                 className="brutal-input text-xs"
               />
+            </div>
+
+            {/* Workspace Account & Account Manager Link */}
+            <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/70 p-3">
+              {isForeignOwnedProject && (
+                <p className="text-[10.5px] font-semibold text-amber-800">
+                  Managed by {initialProject?.accountManagerName || initialOwnerEmail} · Only Super Admin can reassign account ownership.
+                </p>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                    Workspace Account (Optional)
+                  </label>
+                  <select
+                    value={accountId}
+                    disabled={isForeignOwnedProject}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setAccountId(nextId);
+                      const acc = selectableAccounts.find((a) => a.id === nextId);
+                      if (acc) {
+                        setAccountManagerEmail((acc.ownerEmail || "").toLowerCase());
+                        if (!clientName.trim()) setClientName(acc.name);
+                      } else if (!isSuperAdmin && cleanCurrentEmail) {
+                        setAccountManagerEmail(cleanCurrentEmail);
+                      }
+                    }}
+                    className="w-full px-2.5 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900 cursor-pointer disabled:cursor-not-allowed disabled:opacity-65"
+                  >
+                    <option value="">No linked account</option>
+                    {selectableAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.ownerName})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                    Account Manager
+                  </label>
+                  <select
+                    value={accountManagerEmail}
+                    onChange={(e) => setAccountManagerEmail(e.target.value)}
+                    disabled={!isSuperAdmin || Boolean(accountId) || isForeignOwnedProject}
+                    className="w-full px-2.5 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900 cursor-pointer disabled:cursor-not-allowed disabled:opacity-65"
+                  >
+                    {isSuperAdmin && <option value="">Unassigned AM</option>}
+                    {amDirectory.map((am) => (
+                      <option key={am.email} value={am.email}>
+                        {am.name} ({am.email})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
             </div>
 
             <div>

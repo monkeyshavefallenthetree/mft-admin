@@ -11,6 +11,7 @@ import {
   parseDate,
 } from "./types";
 import { stripRichHtml } from "@/components/admin/ui/LinkifiedText";
+import { getTaskAssignerLabel } from "@/lib/admin/taskAttribution";
 
 interface Props {
   tasks: TaskRow[];
@@ -234,6 +235,12 @@ export default function ProjectListView({
                               {task.department && (
                                 <span className="text-[10px] font-medium capitalize px-1.5 py-0.2 bg-zinc-100 border border-zinc-200/80 text-zinc-600 rounded-md">
                                   {task.department}
+                                </span>
+                              )}
+
+                              {(task.assignedByName || task.assignedByEmail || task.createdByName) && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.2 bg-sky-50 border border-sky-200/80 text-sky-700 rounded-md">
+                                  By {getTaskAssignerLabel(task)}
                                 </span>
                               )}
 

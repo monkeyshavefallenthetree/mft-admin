@@ -3,10 +3,13 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { addDoc, collection, getDocs, query, serverTimestamp, where } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
-import { getAdminRoleMeta, type AdminRole } from "@/lib/admin/nav";
+import { getAdminRoleMeta, isPathAllowedForRole, resolveHrefForRole, type AdminRole } from "@/lib/admin/nav";
+import { WORKSPACE_ACCOUNTS_COLLECTION } from "@/lib/admin/workspace";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
 import { confirmDialog, toast } from "@/lib/admin/feedback";
 import { logActivity } from "@/lib/admin/activity";
+import { buildTaskCreateAttribution, resolveTaskActor } from "@/lib/admin/taskAttribution";
+import { sanitizeSubtasks } from "@/components/admin/projects/types";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
 import type {
@@ -39,7 +42,9 @@ interface UiMessage {
   mode?: "llm" | "local";
   actions?: AdminAiAction[];
   draft?: AdminAiDraft | null;
+  drafts?: AdminAiDraft[];
   draftDone?: boolean;
+  createdByIndex?: Record<number, { taskId?: string; href?: string }>;
   setupHint?: boolean;
 }
 
@@ -116,19 +121,11 @@ function SafeMarkdown({ content }: { content: string }) {
 
 function quickPromptsFor(role: AdminRole, pathname: string): Array<{ label: string; prompt: string }> {
   if (role === "ops_admin") {
-    if (pathname.startsWith("/admin/submissions")) {
-      return [
-        { label: "New leads summary", prompt: "Summarize our newest client submissions and recommend follow-ups" },
-        { label: "Draft client reply", prompt: "Draft a professional client reply in Arabic for our latest lead" },
-        { label: "Overdue tasks", prompt: "List overdue tasks and tasks waiting for approval" },
-        { label: "Create task", prompt: "Create task for design team to prepare social campaign brief" },
-      ];
-    }
     return [
-      { label: "Ops briefing", prompt: "Give me today's projects, overdue tasks, and client leads briefing" },
-      { label: "Pending approvals", prompt: "Which tasks are pending approval right now?" },
-      { label: "Draft task", prompt: "Create task for marketing to review client rollout calendar" },
-      { label: "رد على عميل", prompt: "اكتب رد احترافي على أحدث عميل متقدم" },
+      { label: "My Workspace briefing", prompt: "Give me a briefing of my accounts, my projects, and my overdue or pending tasks" },
+      { label: "My pending approvals", prompt: "Which of my tasks are pending approval right now?" },
+      { label: "Draft task", prompt: "Create task for marketing to prepare social media delivery assets" },
+      { label: "ملخص حساباتي", prompt: "اعرض ملخص حساباتي ومشاريعي والمهام المتأخرة أو المعلقة للاعتماد" },
     ];
   }
 
@@ -158,27 +155,656 @@ function quickPromptsFor(role: AdminRole, pathname: string): Array<{ label: stri
   ];
 }
 
+interface AiScopedProjectOption {
+  id: string;
+  name: string;
+  accountId?: string | null;
+  accountManagerEmail?: string | null;
+}
+
+interface AiScopedAccountOption {
+  id: string;
+  name: string;
+  ownerEmail?: string | null;
+}
+
+interface AiWorkerOption {
+  id: string;
+  name: string;
+  department: string;
+}
+
+interface EditableTaskDraftState {
+  title: string;
+  description: string;
+  department: string;
+  priority: AdminAiCreateTaskDraft["priority"];
+  dueDate: string;
+  projectId: string;
+  projectName: string;
+  accountId: string;
+  accountName: string;
+  workerIds: string[];
+  workerNamesById: Record<string, string>;
+  subtasks: string[];
+}
+
+function toEditableTaskState(draft: AdminAiCreateTaskDraft): EditableTaskDraftState {
+  const initialWorkers = Array.from(
+    new Set([...(draft.workerIds ?? []), ...(draft.assignedTo ?? [])].filter(Boolean)),
+  );
+  const workerNamesById: Record<string, string> = {};
+  const names = Array.isArray(draft.assignedWorkerNames) ? draft.assignedWorkerNames : [];
+  for (let i = 0; i < initialWorkers.length; i++) {
+    const id = initialWorkers[i];
+    const name = names[i]?.trim();
+    if (id && name) {
+      workerNamesById[id] = name;
+    }
+  }
+  return {
+    title: draft.title || "",
+    description: draft.description || "",
+    department: draft.department || "general",
+    priority: draft.priority || "medium",
+    dueDate: draft.dueDate ?? "",
+    projectId: draft.projectId ?? "",
+    projectName: draft.projectName ?? "",
+    accountId: draft.accountId ?? "",
+    accountName: draft.accountName ?? "",
+    workerIds: initialWorkers,
+    workerNamesById,
+    subtasks: Array.isArray(draft.subtasks) ? draft.subtasks.filter(Boolean) : [],
+  };
+}
+
+async function executeCreateTaskFromDraft(params: {
+  state: EditableTaskDraftState;
+  role: AdminRole;
+  scopedProjects: AiScopedProjectOption[];
+  scopedAccounts: AiScopedAccountOption[];
+  approvedWorkers: AiWorkerOption[];
+}): Promise<{ taskId: string; openHref: string }> {
+  const { state, role, scopedProjects, scopedAccounts, approvedWorkers } = params;
+  const cleanTitle = state.title.trim();
+  if (!cleanTitle) {
+    throw new Error("Task title is required");
+  }
+
+  const currentAdmin = auth.currentUser;
+  const actor = resolveTaskActor(currentAdmin);
+  const actorName = actor.name;
+
+  const workerNameById = new Map<string, string>(Object.entries(state.workerNamesById));
+  for (const w of approvedWorkers) {
+    workerNameById.set(w.id, w.name);
+  }
+  const workerIds = Array.from(new Set(state.workerIds.filter(Boolean)));
+  const assignedTo =
+    workerIds.length === 0 ? "" : workerIds.length === 1 ? workerIds[0] : workerIds;
+  const assignedWorkerName =
+    workerIds.length > 0
+      ? workerIds.map((id) => workerNameById.get(id) || id).join(", ")
+      : "Unassigned";
+
+  // Fall back to server-validated `{ id, name }` when client picker hydration is still in flight
+  // (Firestore rules independently enforce ownership on write).
+  const matchedProject = state.projectId
+    ? scopedProjects.find((p) => p.id === state.projectId) ?? null
+    : null;
+  const chosenProject: AiScopedProjectOption | null =
+    matchedProject ??
+    (state.projectId
+      ? { id: state.projectId, name: state.projectName || "" }
+      : null);
+
+  const chosenAccountId = state.accountId || chosenProject?.accountId || "";
+  const matchedAccount = chosenAccountId
+    ? scopedAccounts.find((a) => a.id === chosenAccountId) ?? null
+    : null;
+  const chosenAccount: AiScopedAccountOption | null =
+    matchedAccount ??
+    (chosenAccountId
+      ? { id: chosenAccountId, name: state.accountName || "" }
+      : null);
+
+  const attribution = buildTaskCreateAttribution({
+    actor,
+    assignedTo,
+    assignedWorkerName,
+    accountId: chosenAccount?.id ?? null,
+    accountName: chosenAccount?.name ?? null,
+    assignedAtValue: serverTimestamp(),
+  });
+
+  const cleanSubtasks = sanitizeSubtasks(
+    state.subtasks.map((title, idx) => ({
+      id: `ai_sub_${Date.now()}_${idx}`,
+      title,
+      completed: false,
+    })),
+  );
+
+  const payload: Record<string, unknown> = {
+    title: cleanTitle,
+    description: state.description.trim(),
+    projectName: chosenProject?.name || "",
+    department: state.department || "general",
+    photo: null,
+    assignedTo,
+    assignedWorkerName,
+    priority: state.priority || "medium",
+    status: "assigned",
+    startDate: null,
+    dueDate: state.dueDate ? new Date(`${state.dueDate}T12:00:00Z`) : null,
+    subtasks: cleanSubtasks,
+    ...attribution,
+    createdAt: serverTimestamp(),
+  };
+  if (chosenProject) {
+    payload.projectId = chosenProject.id;
+  }
+
+  const ref = await addDoc(collection(db, "tasks"), payload);
+
+  // Write real worker in-app `alerts` docs + Expo push notifications
+  if (workerIds.length > 0) {
+    const alertTitle = chosenProject ? `New Task in ${chosenProject.name}` : "New Task Assigned";
+    const alertBody = `${actorName} assigned you: ${cleanTitle}`;
+    await Promise.all(
+      workerIds.map((workerId) =>
+        addDoc(collection(db, "alerts"), {
+          recipients: [workerId],
+          title: alertTitle,
+          message: alertBody,
+          type: "schedule",
+          priority: state.priority || "medium",
+          isRead: false,
+          createdAt: serverTimestamp(),
+          sentAt: serverTimestamp(),
+          sentBy: actorName,
+        }).catch(() => {}),
+      ),
+    );
+
+    void sendExpoPushToWorkers(db, {
+      recipientUids: workerIds,
+      title: alertTitle,
+      body: alertBody,
+      taskId: ref.id,
+      taskTitle: cleanTitle,
+    }).catch(() => {});
+  }
+
+  const targetOwnerEmail = (
+    chosenAccount?.ownerEmail ||
+    chosenProject?.accountManagerEmail ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const notifyTarget =
+    role === "ops_admin"
+      ? { targetRoles: ["super_admin"] as AdminRole[] }
+      : targetOwnerEmail && targetOwnerEmail !== (actor.email || "").trim().toLowerCase()
+        ? {
+            targetRoles: ["super_admin", "ops_admin"] as AdminRole[],
+            targetEmails: [targetOwnerEmail],
+          }
+        : { targetRoles: ["super_admin"] as AdminRole[] };
+
+  const openHref = resolveHrefForRole(
+    role === "ops_admin"
+      ? `/admin/workspace?tab=tasks&task=${encodeURIComponent(ref.id)}`
+      : `/admin/tasks?task=${encodeURIComponent(ref.id)}`,
+    role,
+  );
+
+  void notifyAdmins(db, {
+    ...notifyTarget,
+    category: "task",
+    eventType: "task_created",
+    title: `📋 New Task Created: ${cleanTitle}`,
+    body: `${actorName} assigned "${cleanTitle}" to ${assignedWorkerName} via MFT Super AI.`,
+    href: openHref,
+    actorUid: currentAdmin?.uid,
+    actorName,
+    taskId: ref.id,
+    projectId: chosenProject?.id,
+  });
+
+  void logActivity({
+    action: "created",
+    entity: "task",
+    entityId: ref.id,
+    label: cleanTitle,
+    detail: `Created via MFT Super AI · To: ${assignedWorkerName}`,
+  });
+
+  return { taskId: ref.id, openHref };
+}
+
+function CreateTaskDraftCard({
+  index,
+  total,
+  state,
+  onChange,
+  scopedProjects,
+  scopedAccounts,
+  approvedWorkers,
+  createdInfo,
+  busy,
+  onCreate,
+  onOpenCreated,
+}: {
+  index: number;
+  total: number;
+  state: EditableTaskDraftState;
+  onChange: (next: EditableTaskDraftState) => void;
+  scopedProjects: AiScopedProjectOption[];
+  scopedAccounts: AiScopedAccountOption[];
+  approvedWorkers: AiWorkerOption[];
+  createdInfo?: { taskId?: string; href?: string };
+  busy: boolean;
+  onCreate: () => void;
+  onOpenCreated: (href: string) => void;
+}) {
+  const done = Boolean(createdInfo);
+  const workerNameById = useMemo(
+    () => new Map(approvedWorkers.map((w) => [w.id, w.name])),
+    [approvedWorkers],
+  );
+  const availableToAdd = useMemo(
+    () => approvedWorkers.filter((w) => !state.workerIds.includes(w.id)),
+    [approvedWorkers, state.workerIds],
+  );
+
+  return (
+    <div className="rounded-xl border border-zinc-200 bg-white p-3 text-xs shadow-xs dark:border-zinc-700 dark:bg-zinc-900">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="font-code text-[10px] font-bold uppercase tracking-wider text-red-600">
+          {total > 1 ? `Task ${index + 1} of ${total} · Create Task` : "Ready Action · Create Task"}
+        </span>
+        {done && (
+          <div className="flex items-center gap-1.5">
+            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+              Created ✓
+            </span>
+            {createdInfo?.href && (
+              <button
+                type="button"
+                onClick={() => onOpenCreated(createdInfo.href!)}
+                className="cursor-pointer rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                Open Task →
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <input
+          type="text"
+          value={state.title}
+          disabled={done || busy}
+          onChange={(e) => onChange({ ...state, title: e.target.value })}
+          placeholder="Task title"
+          className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-semibold text-zinc-900 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+        />
+        <textarea
+          rows={2}
+          value={state.description}
+          disabled={done || busy}
+          onChange={(e) => onChange({ ...state, description: e.target.value })}
+          placeholder="Description"
+          className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+        />
+
+        {/* Scoped Project & Account Pickers */}
+        <div className="grid grid-cols-2 gap-1.5">
+          <select
+            value={state.projectId}
+            disabled={done || busy}
+            onChange={(e) => {
+              const nextPid = e.target.value;
+              const proj = scopedProjects.find((p) => p.id === nextPid);
+              const linkedAcc = proj?.accountId
+                ? scopedAccounts.find((a) => a.id === proj.accountId) ?? null
+                : null;
+              onChange({
+                ...state,
+                projectId: nextPid,
+                projectName: proj?.name ?? "",
+                accountId: linkedAcc ? linkedAcc.id : state.accountId,
+                accountName: linkedAcc ? linkedAcc.name : state.accountName,
+              });
+            }}
+            aria-label="Task project"
+            className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+          >
+            <option value="">No project</option>
+            {state.projectId && !scopedProjects.some((p) => p.id === state.projectId) && (
+              <option value={state.projectId}>{state.projectName || "Linked Project"}</option>
+            )}
+            {scopedProjects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={state.accountId}
+            disabled={done || busy}
+            onChange={(e) => {
+              const nextAid = e.target.value;
+              const acc = scopedAccounts.find((a) => a.id === nextAid);
+              onChange({ ...state, accountId: nextAid, accountName: acc?.name ?? "" });
+            }}
+            aria-label="Workspace account"
+            className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+          >
+            <option value="">No account</option>
+            {state.accountId && !scopedAccounts.some((a) => a.id === state.accountId) && (
+              <option value={state.accountId}>{state.accountName || "Linked Account"}</option>
+            )}
+            {scopedAccounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Approved Worker Multi-Picker */}
+        <div className="space-y-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-2 dark:border-zinc-700 dark:bg-zinc-800/50">
+          <div className="flex flex-wrap items-center gap-1">
+            {state.workerIds.length === 0 ? (
+              <span className="text-[10.5px] text-zinc-400">Assignees: Unassigned</span>
+            ) : (
+              state.workerIds.map((wid) => (
+                <span
+                  key={wid}
+                  className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[10.5px] font-semibold text-red-800 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+                >
+                  <span>{workerNameById.get(wid) || state.workerNamesById[wid] || wid}</span>
+                  {!done && !busy && (
+                    <button
+                      type="button"
+                      aria-label={`Remove ${workerNameById.get(wid) || state.workerNamesById[wid] || wid}`}
+                      onClick={() =>
+                        onChange({
+                          ...state,
+                          workerIds: state.workerIds.filter((x) => x !== wid),
+                        })
+                      }
+                      className="cursor-pointer font-bold text-red-500 hover:text-red-700"
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
+              ))
+            )}
+          </div>
+          {!done && availableToAdd.length > 0 && (
+            <select
+              value=""
+              disabled={busy}
+              aria-label="Add worker assignee"
+              onChange={(e) => {
+                const picked = e.target.value;
+                if (!picked || state.workerIds.includes(picked)) return;
+                const pickedName = workerNameById.get(picked);
+                onChange({
+                  ...state,
+                  workerIds: [...state.workerIds, picked],
+                  workerNamesById: pickedName
+                    ? { ...state.workerNamesById, [picked]: pickedName }
+                    : state.workerNamesById,
+                });
+              }}
+              className="w-full cursor-pointer rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              <option value="">+ Add assignee…</option>
+              {availableToAdd.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name} ({w.department})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {/* Subtasks Preview (when extracted) */}
+        {state.subtasks.length > 0 && (
+          <div className="space-y-1 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-2 dark:border-zinc-700 dark:bg-zinc-800/50">
+            <p className="font-code text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+              Subtasks ({state.subtasks.length})
+            </p>
+            <div className="flex flex-wrap gap-1">
+              {state.subtasks.map((st, stIdx) => (
+                <span
+                  key={`${st}-${stIdx}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10.5px] text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                >
+                  <span>{st}</span>
+                  {!done && !busy && (
+                    <button
+                      type="button"
+                      aria-label={`Remove subtask ${st}`}
+                      onClick={() =>
+                        onChange({
+                          ...state,
+                          subtasks: state.subtasks.filter((_, i) => i !== stIdx),
+                        })
+                      }
+                      className="cursor-pointer text-zinc-400 hover:text-red-600"
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Department, Priority, Due Date */}
+        <div className="grid grid-cols-3 gap-1.5">
+          <select
+            value={state.department}
+            disabled={done || busy}
+            onChange={(e) => onChange({ ...state, department: e.target.value })}
+            aria-label="Task department"
+            className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+          >
+            {TASK_DEPARTMENTS.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+          <select
+            value={state.priority}
+            disabled={done || busy}
+            onChange={(e) =>
+              onChange({
+                ...state,
+                priority: e.target.value as AdminAiCreateTaskDraft["priority"],
+              })
+            }
+            aria-label="Task priority"
+            className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+          >
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="urgent">urgent</option>
+          </select>
+          <input
+            type="date"
+            value={state.dueDate}
+            disabled={done || busy}
+            onChange={(e) => onChange({ ...state, dueDate: e.target.value })}
+            aria-label="Task due date"
+            className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+          />
+        </div>
+
+        {!done && (
+          <button
+            type="button"
+            disabled={busy || !state.title.trim()}
+            onClick={onCreate}
+            className="w-full cursor-pointer rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+          >
+            {busy ? "Creating…" : "Create Task"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TaskDraftBatchBlock({
+  taskDrafts,
+  role,
+  scopedProjects,
+  scopedAccounts,
+  approvedWorkers,
+  createdByIndex,
+  onMarkCreated,
+  onOpenHref,
+}: {
+  taskDrafts: AdminAiCreateTaskDraft[];
+  role: AdminRole;
+  scopedProjects: AiScopedProjectOption[];
+  scopedAccounts: AiScopedAccountOption[];
+  approvedWorkers: AiWorkerOption[];
+  createdByIndex: Record<number, { taskId?: string; href?: string }>;
+  onMarkCreated: (idx: number, info: { taskId: string; href: string }) => void;
+  onOpenHref: (href: string) => void;
+}) {
+  const [items, setItems] = useState<EditableTaskDraftState[]>(() =>
+    taskDrafts.map(toEditableTaskState),
+  );
+  const [busyByIdx, setBusyByIdx] = useState<Record<number, boolean>>({});
+  const [creatingAll, setCreatingAll] = useState(false);
+
+  const remainingIndices = items
+    .map((_, idx) => idx)
+    .filter((idx) => !createdByIndex[idx]);
+
+  const handleCreateSingle = async (idx: number) => {
+    if (busyByIdx[idx] || createdByIndex[idx]) return;
+    setBusyByIdx((prev) => ({ ...prev, [idx]: true }));
+    try {
+      const { taskId, openHref } = await executeCreateTaskFromDraft({
+        state: items[idx],
+        role,
+        scopedProjects,
+        scopedAccounts,
+        approvedWorkers,
+      });
+      onMarkCreated(idx, { taskId, href: openHref });
+      toast.success("Task created", { description: items[idx].title.trim() });
+    } catch (err) {
+      toast.error("Failed to create task", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyByIdx((prev) => ({ ...prev, [idx]: false }));
+    }
+  };
+
+  const handleCreateAll = async () => {
+    if (creatingAll || remainingIndices.length === 0) return;
+    setCreatingAll(true);
+    let createdCount = 0;
+    try {
+      for (const idx of remainingIndices) {
+        if (!items[idx].title.trim()) continue;
+        setBusyByIdx((prev) => ({ ...prev, [idx]: true }));
+        try {
+          const { taskId, openHref } = await executeCreateTaskFromDraft({
+            state: items[idx],
+            role,
+            scopedProjects,
+            scopedAccounts,
+            approvedWorkers,
+          });
+          onMarkCreated(idx, { taskId, href: openHref });
+          createdCount += 1;
+        } catch (err) {
+          toast.error(`Failed creating "${items[idx].title}"`, {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          setBusyByIdx((prev) => ({ ...prev, [idx]: false }));
+        }
+      }
+      if (createdCount > 0) {
+        toast.success(`Created ${createdCount} task${createdCount === 1 ? "" : "s"}`);
+      }
+    } finally {
+      setCreatingAll(false);
+    }
+  };
+
+  return (
+    <div dir="ltr" className="mt-3 space-y-2.5">
+      {items.length > 1 && remainingIndices.length > 0 && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200/80 bg-red-50/70 px-3 py-2 dark:border-red-900/60 dark:bg-red-950/30">
+          <span className="font-code text-[10.5px] font-bold text-red-800 dark:text-red-300">
+            {remainingIndices.length} of {items.length} tasks ready
+          </span>
+          <button
+            type="button"
+            disabled={creatingAll}
+            onClick={() => void handleCreateAll()}
+            className="cursor-pointer rounded-lg bg-red-600 px-3 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+          >
+            {creatingAll ? "Creating All…" : `Create All (${remainingIndices.length}) Tasks`}
+          </button>
+        </div>
+      )}
+
+      {items.map((itemState, idx) => (
+        <CreateTaskDraftCard
+          key={idx}
+          index={idx}
+          total={items.length}
+          state={itemState}
+          onChange={(next) =>
+            setItems((prev) => prev.map((cur, i) => (i === idx ? next : cur)))
+          }
+          scopedProjects={scopedProjects}
+          scopedAccounts={scopedAccounts}
+          approvedWorkers={approvedWorkers}
+          createdInfo={createdByIndex[idx]}
+          busy={Boolean(busyByIdx[idx]) || creatingAll}
+          onCreate={() => void handleCreateSingle(idx)}
+          onOpenCreated={onOpenHref}
+        />
+      ))}
+    </div>
+  );
+}
+
 function DraftCard({
   draft,
   done,
   onMarkDone,
   onPromoteNoticeToAlert,
 }: {
-  draft: AdminAiDraft;
+  draft: Exclude<AdminAiDraft, AdminAiCreateTaskDraft>;
   done?: boolean;
   onMarkDone: () => void;
   onPromoteNoticeToAlert: (notice: AdminAiHrNoticeDraft) => void;
 }) {
   const [busy, setBusy] = useState(false);
-
-  // Task draft editable state
-  const [taskTitle, setTaskTitle] = useState(draft.type === "create_task" ? draft.title : "");
-  const [taskDesc, setTaskDesc] = useState(draft.type === "create_task" ? draft.description : "");
-  const [taskDept, setTaskDept] = useState(draft.type === "create_task" ? draft.department : "general");
-  const [taskPrio, setTaskPrio] = useState<AdminAiCreateTaskDraft["priority"]>(
-    draft.type === "create_task" ? draft.priority : "medium",
-  );
-  const [taskDue, setTaskDue] = useState(draft.type === "create_task" ? (draft.dueDate ?? "") : "");
 
   // HR Alert draft editable state
   const [alertTitle, setAlertTitle] = useState(draft.type === "send_hr_alert" ? draft.title : "");
@@ -198,90 +824,6 @@ function DraftCard({
   const [replyBody, setReplyBody] = useState(
     draft.type === "client_reply_draft" || draft.type === "hr_notice_draft" ? draft.body : "",
   );
-
-  const handleConfirmCreateTask = async () => {
-    if (draft.type !== "create_task") return;
-    if (!taskTitle.trim()) {
-      toast.warning("Task title is required");
-      return;
-    }
-    const ok = await confirmDialog({
-      title: "Create task in MFT Studio?",
-      message: `Create "${taskTitle.trim()}" under ${taskDept} (${taskPrio} priority)?`,
-      confirmLabel: "Create Task",
-    });
-    if (!ok) return;
-
-    setBusy(true);
-    try {
-      const workerIds = draft.workerIds ?? [];
-      const assignedTo = workerIds.length === 0 ? "" : workerIds.length === 1 ? workerIds[0] : workerIds;
-      const payload: Record<string, unknown> = {
-        title: taskTitle.trim(),
-        description: taskDesc.trim(),
-        projectName: draft.projectName || "",
-        department: taskDept || "general",
-        photo: null,
-        assignedTo,
-        assignedWorkerIds: workerIds,
-        assignedWorkerName: workerIds.length > 0 ? `${workerIds.length} assigned` : "Unassigned",
-        priority: taskPrio,
-        status: "assigned",
-        startDate: null,
-        dueDate: taskDue ? new Date(`${taskDue}T12:00:00`) : null,
-        subtasks: [],
-        createdAt: serverTimestamp(),
-        assignedAt: serverTimestamp(),
-      };
-      if (draft.projectId) {
-        payload.projectId = draft.projectId;
-      }
-
-      const ref = await addDoc(collection(db, "tasks"), payload);
-
-      if (workerIds.length > 0) {
-        void sendExpoPushToWorkers(db, {
-          recipientUids: workerIds,
-          title: "New Task Assigned",
-          body: `You have been assigned: ${taskTitle.trim()}`,
-          taskId: ref.id,
-          taskTitle: taskTitle.trim(),
-        }).catch(() => {});
-      }
-
-      const currentAdmin = auth.currentUser;
-      const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
-      void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
-        category: "task",
-        eventType: "task_created",
-        title: `📋 New Task Created: ${taskTitle.trim()}`,
-        body: `${actorName} created "${taskTitle.trim()}" via MFT Super AI.`,
-        href: `/admin/tasks?task=${encodeURIComponent(ref.id)}`,
-        actorUid: currentAdmin?.uid,
-        actorName,
-        taskId: ref.id,
-        projectId: draft.projectId,
-      });
-
-      void logActivity({
-        action: "created",
-        entity: "task",
-        entityId: ref.id,
-        label: taskTitle.trim(),
-        detail: "Created via MFT Super AI",
-      });
-
-      toast.success("Task created", { description: taskTitle.trim() });
-      onMarkDone();
-    } catch (err) {
-      toast.error("Failed to create task", {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleConfirmSendAlert = async () => {
     if (draft.type !== "send_hr_alert") return;
@@ -381,83 +923,6 @@ function DraftCard({
       toast.warning("Unable to copy automatically — please copy from the text box");
     }
   };
-
-  if (draft.type === "create_task") {
-    return (
-      <div className="mt-3 rounded-xl border border-zinc-200 bg-white p-3 text-xs shadow-xs dark:border-zinc-700 dark:bg-zinc-900">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="font-code text-[10px] font-bold uppercase tracking-wider text-red-600">
-            Confirmed Action · Create Task
-          </span>
-          {done && (
-            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
-              ✓ Created
-            </span>
-          )}
-        </div>
-        <div className="space-y-2">
-          <input
-            type="text"
-            value={taskTitle}
-            disabled={done || busy}
-            onChange={(e) => setTaskTitle(e.target.value)}
-            placeholder="Task title"
-            className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-semibold text-zinc-900 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
-          />
-          <textarea
-            rows={2}
-            value={taskDesc}
-            disabled={done || busy}
-            onChange={(e) => setTaskDesc(e.target.value)}
-            placeholder="Description"
-            className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-          />
-          <div className="grid grid-cols-3 gap-1.5">
-            <select
-              value={taskDept}
-              disabled={done || busy}
-              onChange={(e) => setTaskDept(e.target.value)}
-              className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
-            >
-              {TASK_DEPARTMENTS.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
-            <select
-              value={taskPrio}
-              disabled={done || busy}
-              onChange={(e) => setTaskPrio(e.target.value as AdminAiCreateTaskDraft["priority"])}
-              className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
-            >
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-              <option value="urgent">urgent</option>
-            </select>
-            <input
-              type="date"
-              value={taskDue}
-              disabled={done || busy}
-              onChange={(e) => setTaskDue(e.target.value)}
-              className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
-            />
-          </div>
-          {!done && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleConfirmCreateTask()}
-              className="w-full rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50 cursor-pointer"
-            >
-              {busy ? "Creating…" : "Confirm & Create Task"}
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
 
   if (draft.type === "send_hr_alert") {
     return (
@@ -618,11 +1083,92 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
   const [sending, setSending] = useState(false);
   const [status, setStatus] = useState<AdminAiStatusResponse | null>(null);
   const [showSetup, setShowSetup] = useState(false);
+  const [scopedProjects, setScopedProjects] = useState<AiScopedProjectOption[]>([]);
+  const [scopedAccounts, setScopedAccounts] = useState<AiScopedAccountOption[]>([]);
+  const [approvedWorkers, setApprovedWorkers] = useState<AiWorkerOption[]>([]);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const quickPrompts = useMemo(() => quickPromptsFor(role, pathname), [role, pathname]);
+
+  // Load strictly role-scoped projects, workspace accounts & approved workers for task creation cards
+  useEffect(() => {
+    if (!open || (role !== "super_admin" && role !== "ops_admin")) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const currentEmail = (auth.currentUser?.email || "").trim().toLowerCase();
+        const isSuper = role === "super_admin";
+        const [projSnap, accSnap, workersSnap] = await Promise.all([
+          getDocs(collection(db, "projects")).catch(() => null),
+          isSuper
+            ? getDocs(collection(db, WORKSPACE_ACCOUNTS_COLLECTION)).catch(() => null)
+            : currentEmail
+              ? getDocs(
+                  query(
+                    collection(db, WORKSPACE_ACCOUNTS_COLLECTION),
+                    where("ownerEmail", "==", currentEmail),
+                  ),
+                ).catch(() => null)
+              : Promise.resolve(null),
+          getDocs(collection(db, "workers")).catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        const accList: AiScopedAccountOption[] = [];
+        const ownedAccIdSet = new Set<string>();
+        accSnap?.forEach((d) => {
+          const data = d.data();
+          const owner = String(data.ownerEmail || "").trim().toLowerCase();
+          if (!isSuper && owner !== currentEmail) return;
+          ownedAccIdSet.add(d.id);
+          accList.push({
+            id: d.id,
+            name: String(data.name || "Account"),
+            ownerEmail: owner || null,
+          });
+        });
+        accList.sort((a, b) => a.name.localeCompare(b.name));
+        setScopedAccounts(accList);
+
+        const projList: AiScopedProjectOption[] = [];
+        projSnap?.forEach((d) => {
+          const data = d.data();
+          const owner = String(data.accountManagerEmail || "").trim().toLowerCase();
+          const accId = typeof data.accountId === "string" ? data.accountId : null;
+          if (!isSuper && owner !== currentEmail && !(accId && ownedAccIdSet.has(accId))) return;
+          projList.push({
+            id: d.id,
+            name: String(data.name || "Untitled"),
+            accountId: accId,
+            accountManagerEmail: owner || null,
+          });
+        });
+        projList.sort((a, b) => a.name.localeCompare(b.name));
+        setScopedProjects(projList);
+
+        const workerList: AiWorkerOption[] = [];
+        workersSnap?.forEach((d) => {
+          const data = d.data();
+          if (data.status && data.status !== "approved") return;
+          const fullName = `${String(data.firstName || "").trim()} ${String(data.lastName || "").trim()}`.trim();
+          workerList.push({
+            id: d.id,
+            name: fullName || String(data.name || data.email || d.id),
+            department: String(data.department || "general"),
+          });
+        });
+        workerList.sort((a, b) => a.name.localeCompare(b.name));
+        setApprovedWorkers(workerList);
+      } catch {
+        /* ignore non-fatal picker load */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, role]);
 
   // Fetch live provider status when drawer opens
   useEffect(() => {
@@ -726,6 +1272,13 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         return;
       }
 
+      const responseDrafts =
+        Array.isArray(data.drafts) && data.drafts.length > 0
+          ? data.drafts
+          : data.draft
+            ? [data.draft]
+            : [];
+
       setMessages((prev) => [
         ...prev,
         {
@@ -736,7 +1289,9 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           model: data.model,
           mode: data.mode,
           actions: data.actions,
-          draft: data.draft ?? null,
+          draft: responseDrafts[0] ?? null,
+          drafts: responseDrafts,
+          createdByIndex: {},
           setupHint: data.setupHint,
         },
       ]);
@@ -757,19 +1312,21 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
   };
 
   const promoteNoticeToAlert = (msgId: string, notice: AdminAiHrNoticeDraft) => {
+    const promoted: AdminAiSendHrAlertDraft = {
+      type: "send_hr_alert",
+      title: notice.title,
+      message: notice.body,
+      alertType: "system_announcement",
+      priority: "high",
+      recipient: "all",
+    };
     setMessages((prev) =>
       prev.map((m) =>
         m.id === msgId
           ? {
               ...m,
-              draft: {
-                type: "send_hr_alert",
-                title: notice.title,
-                message: notice.body,
-                alertType: "system_announcement",
-                priority: "high",
-                recipient: "all",
-              },
+              draft: promoted,
+              drafts: [promoted],
               draftDone: false,
             }
           : m,
@@ -983,37 +1540,89 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                   {/* 1-Click Safe Navigation Chips */}
                   {m.actions && m.actions.length > 0 && (
                     <div dir="ltr" className="mt-3 flex flex-wrap gap-1.5">
-                      {m.actions.map((act) => (
-                        <button
-                          key={`${m.id}-${act.href}`}
-                          type="button"
-                          onClick={() => {
-                            onNavigate(act.href);
-                            onClose();
-                          }}
-                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-zinc-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:border-red-600 cursor-pointer"
-                        >
-                          <span>{act.label}</span>
-                          <span aria-hidden="true">→</span>
-                        </button>
-                      ))}
+                      {m.actions
+                        .map((act) => ({
+                          ...act,
+                          resolvedHref: resolveHrefForRole(act.href, role),
+                        }))
+                        .filter((act) => isPathAllowedForRole(act.resolvedHref.split("?")[0], role))
+                        .map((act) => (
+                          <button
+                            key={`${m.id}-${act.resolvedHref}-${act.label}`}
+                            type="button"
+                            onClick={() => {
+                              onNavigate(act.resolvedHref);
+                              onClose();
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-zinc-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:border-red-600 cursor-pointer"
+                          >
+                            <span>{act.label}</span>
+                            <span aria-hidden="true">→</span>
+                          </button>
+                        ))}
                     </div>
                   )}
 
-                  {/* Confirmed Quick-Action Draft Card */}
-                  {m.draft && (
-                    <DraftCard
-                      key={`${m.id}-${m.draft.type}`}
-                      draft={m.draft}
-                      done={m.draftDone}
-                      onMarkDone={() =>
-                        setMessages((prev) =>
-                          prev.map((x) => (x.id === m.id ? { ...x, draftDone: true } : x)),
-                        )
-                      }
-                      onPromoteNoticeToAlert={(notice) => promoteNoticeToAlert(m.id, notice)}
-                    />
-                  )}
+                  {/* Confirmed Quick-Action Draft Cards (Single or Multi-Task Batch) */}
+                  {(() => {
+                    const allDrafts =
+                      m.drafts && m.drafts.length > 0 ? m.drafts : m.draft ? [m.draft] : [];
+                    if (allDrafts.length === 0) return null;
+                    const taskDrafts = allDrafts.filter(
+                      (d): d is AdminAiCreateTaskDraft => d.type === "create_task",
+                    );
+                    const otherDrafts = allDrafts.filter(
+                      (d): d is Exclude<AdminAiDraft, AdminAiCreateTaskDraft> =>
+                        d.type !== "create_task",
+                    );
+                    return (
+                      <>
+                        {taskDrafts.length > 0 && (
+                          <TaskDraftBatchBlock
+                            key={`${m.id}-tasks-${taskDrafts.length}`}
+                            taskDrafts={taskDrafts}
+                            role={role}
+                            scopedProjects={scopedProjects}
+                            scopedAccounts={scopedAccounts}
+                            approvedWorkers={approvedWorkers}
+                            createdByIndex={m.createdByIndex ?? {}}
+                            onMarkCreated={(idx, info) =>
+                              setMessages((prev) =>
+                                prev.map((x) =>
+                                  x.id === m.id
+                                    ? {
+                                        ...x,
+                                        createdByIndex: {
+                                          ...(x.createdByIndex ?? {}),
+                                          [idx]: info,
+                                        },
+                                      }
+                                    : x,
+                                ),
+                              )
+                            }
+                            onOpenHref={(href) => {
+                              onNavigate(href);
+                              onClose();
+                            }}
+                          />
+                        )}
+                        {otherDrafts.map((od, odIdx) => (
+                          <DraftCard
+                            key={`${m.id}-${od.type}-${odIdx}`}
+                            draft={od}
+                            done={m.draftDone}
+                            onMarkDone={() =>
+                              setMessages((prev) =>
+                                prev.map((x) => (x.id === m.id ? { ...x, draftDone: true } : x)),
+                              )
+                            }
+                            onPromoteNoticeToAlert={(notice) => promoteNoticeToAlert(m.id, notice)}
+                          />
+                        ))}
+                      </>
+                    );
+                  })()}
 
                   {/* Footer badge */}
                   <div dir="ltr" className="mt-2.5 flex items-center justify-between gap-2 text-[10px] text-zinc-400">

@@ -505,29 +505,53 @@ export async function callAiGateway(
  */
 export function extractMftActionsBlock(rawText: string): {
   cleanReply: string;
-  parsed: { actions?: unknown; draft?: unknown } | null;
+  parsed: { actions?: unknown; draft?: unknown; drafts?: unknown } | null;
 } {
   if (!rawText) return { cleanReply: "", parsed: null };
-  const regex = /```mft-actions\s*([\s\S]*?)```/i;
-  const match = rawText.match(regex);
-  if (!match) {
-    return { cleanReply: rawText.trim(), parsed: null };
-  }
-  const cleanReply = rawText.replace(regex, "").trim();
-  const jsonCandidate = (match[1] ?? "").trim();
-  if (!jsonCandidate) {
+  const mftRegex = /```mft-actions\s*([\s\S]*?)```/i;
+  const mftMatch = rawText.match(mftRegex);
+  if (mftMatch) {
+    const cleanReply = rawText.replace(mftRegex, "").trim();
+    const jsonCandidate = (mftMatch[1] ?? "").trim();
+    if (!jsonCandidate) {
+      return { cleanReply, parsed: null };
+    }
+    try {
+      const parsed = JSON.parse(jsonCandidate) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return {
+          cleanReply,
+          parsed: parsed as { actions?: unknown; draft?: unknown; drafts?: unknown },
+        };
+      }
+    } catch {
+      // Ignore malformed LLM JSON cleanly
+    }
     return { cleanReply, parsed: null };
   }
-  try {
-    const parsed = JSON.parse(jsonCandidate) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return {
-        cleanReply,
-        parsed: parsed as { actions?: unknown; draft?: unknown },
-      };
+
+  // Fallback: some external LLMs label the trailing action block ```json instead of ```mft-actions
+  const jsonFenceRegex = /```json\s*([\s\S]*?)```\s*$/i;
+  const jsonMatch = rawText.match(jsonFenceRegex);
+  if (jsonMatch) {
+    const jsonCandidate = (jsonMatch[1] ?? "").trim();
+    if (jsonCandidate) {
+      try {
+        const parsed = JSON.parse(jsonCandidate) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          if ("draft" in rec || "drafts" in rec || "actions" in rec) {
+            return {
+              cleanReply: rawText.replace(jsonFenceRegex, "").trim(),
+              parsed: rec as { actions?: unknown; draft?: unknown; drafts?: unknown },
+            };
+          }
+        }
+      } catch {
+        // Not an mft-actions JSON block — leave reply untouched
+      }
     }
-  } catch {
-    // Ignore malformed LLM JSON cleanly
   }
-  return { cleanReply, parsed: null };
+
+  return { cleanReply: rawText.trim(), parsed: null };
 }

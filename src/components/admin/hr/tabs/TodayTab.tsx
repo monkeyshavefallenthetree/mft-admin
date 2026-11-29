@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { sessionHours } from "@/lib/admin/workTime";
 import { formatCairoTime } from "@/lib/admin/cairoTime";
 import { formatDepartment, type HrSettings } from "@/lib/admin/hrReports";
+import { getStaffRoleBadgeLabel, isStaffShiftRole } from "@/lib/admin/staffShiftLifecycle";
 import { useHrLang } from "@/lib/admin/hrI18n";
 import type { AdjustmentKind } from "@/components/admin/hr/HrAdjustmentModal";
 import type { Worker, WorkSession, HrSummary } from "@/lib/admin/hrPageTypes";
@@ -16,6 +17,7 @@ interface Props {
   settings: HrSettings;
   hrSummary: HrSummary;
   todaysSessions: WorkSession[];
+  staffTodaysSessions?: WorkSession[];
   liveNowMs?: number;
   presentWorkerIds: Set<string>;
   lateWorkerIds: Set<string>;
@@ -34,6 +36,7 @@ export default function TodayTab({
   settings,
   hrSummary,
   todaysSessions,
+  staffTodaysSessions = [],
   liveNowMs,
   presentWorkerIds,
   lateWorkerIds,
@@ -100,6 +103,124 @@ export default function TodayTab({
           </div>
         ))}
       </div>
+
+      {/* Management & Staff Shifts Today (HR & Account Managers) */}
+      {staffTodaysSessions.length > 0 && (
+        <section className="ui-card overflow-hidden p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-sky-500" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-800">
+                {t(
+                  "ورديات الإدارة والموارد البشرية ومديري الحسابات اليوم",
+                  "Management & Staff Shifts Today (HR & Account Managers)",
+                )}
+              </h3>
+            </div>
+            <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 font-code text-[11px] font-semibold text-zinc-600">
+              {staffTodaysSessions.filter((s) => s.isActive).length} {t("نشط الآن", "active now")} ·{" "}
+              {staffTodaysSessions.length} {t("إجمالي", "total")}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {staffTodaysSessions.map((s) => {
+              const staffName = s.workerName || s.workerEmail || "Staff";
+              const initials = staffName
+                .split(" ")
+                .map((p) => p[0])
+                .join("")
+                .slice(0, 2)
+                .toUpperCase();
+              const isHr = s.staffRole === "hr_admin";
+              const roleBadge = isStaffShiftRole(s.staffRole)
+                ? getStaffRoleBadgeLabel(s.staffRole)
+                : "Staff";
+              const approvedOtMins = s.workerId ? (approvedTodayOtByWorker?.get(s.workerId) ?? 0) : 0;
+              const hrs =
+                Math.round(
+                  sessionHours(s, liveNowMs, {
+                    standardHours: stdHours,
+                    approvedOvertimeMinutes: approvedOtMins,
+                  }) * 10,
+                ) / 10;
+              const startD = s.startTime?.toDate?.() ?? s.loginTime?.toDate?.() ?? null;
+              const checkInsCount = Array.isArray(s.checkIns) ? s.checkIns.length : 0;
+              const isIdle = Boolean(s.isActive && s.presenceStatus === "idle");
+
+              return (
+                <div
+                  key={s.id}
+                  className="flex flex-col justify-between rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl font-code text-[11px] font-bold text-white ${
+                          isHr ? "bg-emerald-600" : "bg-sky-600"
+                        }`}
+                      >
+                        {initials}
+                        <span
+                          className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
+                            isIdle
+                              ? "bg-red-500"
+                              : s.isActive
+                                ? "bg-emerald-500"
+                                : "bg-blue-500"
+                          }`}
+                        />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <p className="truncate text-xs font-bold text-zinc-900">{staffName}</p>
+                          <span
+                            className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[9.5px] font-bold ${
+                              isHr
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                : "border-sky-200 bg-sky-50 text-sky-700"
+                            }`}
+                          >
+                            {roleBadge}
+                          </span>
+                        </div>
+                        <p className="truncate text-[10.5px] text-zinc-500">
+                          {startD ? `${t("بداية", "In")} ${formatCairoTime(startD)}` : "—"} ·{" "}
+                          {checkInsCount} {t("تأكيد", checkInsCount === 1 ? "check-in" : "check-ins")}
+                        </p>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                        isIdle
+                          ? "border-red-200 bg-red-50 text-red-700"
+                          : s.isActive
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                            : "border-zinc-200 bg-white text-zinc-600"
+                      }`}
+                    >
+                      {isIdle
+                        ? t("غير مستجيب", "Idle")
+                        : s.isActive
+                          ? t("في الشيفت", "On Shift")
+                          : t("انتهى", "Shift Done")}
+                    </span>
+                  </div>
+
+                  <div className="mt-2.5 flex items-center justify-between border-t border-zinc-200/70 pt-2 text-[11px]">
+                    <span className="truncate text-zinc-500">
+                      {s.shiftNote || s.currentTaskTitle || t("إدارة وتشغيل", "Management Operations")}
+                    </span>
+                    <span className="ml-2 shrink-0 font-code font-bold tabular-nums text-zinc-900">
+                      {hrs.toFixed(1)}h / {stdHours}h
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Live Roster Filter Tablist & Search */}
       <div className="ui-card flex flex-col justify-between gap-3 p-3.5 lg:flex-row lg:items-center">

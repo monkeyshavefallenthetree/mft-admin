@@ -25,6 +25,17 @@ import { getAuth, onAuthStateChanged } from "firebase/auth";
 import { DEPARTMENTS } from "@/lib/admin/constants";
 import { toast, confirmDialog, promptDialog } from "@/lib/admin/feedback";
 import { logActivity } from "@/lib/admin/activity";
+import {
+  buildTaskCreateAttribution,
+  buildTaskReassignAttribution,
+  getTaskAssignerKey,
+  getTaskAssignerLabel,
+  getTaskCreatorLabel,
+  hasDistinctCreator,
+  resolveTaskActor,
+  type TaskAssignmentHistoryEntry,
+} from "@/lib/admin/taskAttribution";
+import { summarizeTaskAssigners } from "@/lib/admin/workspace";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import { useUrlState } from "@/lib/admin/useUrlState";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
@@ -48,7 +59,20 @@ interface Task {
   projectName?: string;
   projectId?: string;
   assignedTo?: string | string[];
+  assignedWorkerIds?: string[];
   assignedWorkerName?: string;
+  createdBy?: string | null;
+  createdByEmail?: string | null;
+  createdByName?: string | null;
+  createdByRole?: string | null;
+  assignedBy?: string | null;
+  assignedByEmail?: string | null;
+  assignedByName?: string | null;
+  assignedByRole?: string | null;
+  assignedAt?: { toDate?: () => Date } | Date | string | null;
+  accountId?: string | null;
+  accountName?: string | null;
+  assignmentHistory?: TaskAssignmentHistoryEntry[];
   priority: string;
   status: string;
   startDate?: { toDate?: () => Date } | Date | string | null;
@@ -66,6 +90,9 @@ interface Task {
 interface ProjectRow {
   id: string;
   name: string;
+  accountId?: string | null;
+  clientName?: string | null;
+  accountManagerEmail?: string | null;
 }
 
 interface Worker {
@@ -145,6 +172,7 @@ export default function AdminTasksPage() {
   const [departmentFilter, setDepartmentFilter] = useState<string>("all");
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [priorityFilter, setPriorityFilter] = useState<string>("all");
+  const [assignedByFilter, setAssignedByFilter] = useState<string>("all");
   const [showAnalytics, setShowAnalytics] = useState<boolean>(true);
 
   // View Mode: list vs board
@@ -217,7 +245,21 @@ export default function AdminTasksPage() {
   useEffect(() => {
     return onSnapshot(collection(db, "projects"), (snap) => {
       const list: ProjectRow[] = [];
-      snap.forEach((d) => list.push({ id: d.id, name: (d.data() as { name?: string }).name || d.id }));
+      snap.forEach((d) => {
+        const data = d.data() as {
+          name?: string;
+          accountId?: string | null;
+          clientName?: string | null;
+          accountManagerEmail?: string | null;
+        };
+        list.push({
+          id: d.id,
+          name: data.name || d.id,
+          accountId: data.accountId ?? null,
+          clientName: data.clientName ?? null,
+          accountManagerEmail: data.accountManagerEmail ?? null,
+        });
+      });
       list.sort((a, b) => a.name.localeCompare(b.name));
       setProjects(list);
     });
@@ -415,6 +457,17 @@ export default function AdminTasksPage() {
         senderRole: "admin",
       });
       const recipientUids = assignedWorkerIds(detailTask.assignedTo);
+      const chatOwnerEmail = (
+        (detailTask.projectId
+          ? projects.find((p) => p.id === detailTask.projectId)?.accountManagerEmail
+          : null) ||
+        detailTask.assignedByEmail ||
+        detailTask.createdByEmail ||
+        ""
+      )
+        .trim()
+        .toLowerCase();
+      const chatActorEmail = (admin?.email || "").trim().toLowerCase();
       void sendChatNotificationToWorkers(db, {
         recipientUids,
         taskId: detailTask.id,
@@ -422,6 +475,8 @@ export default function AdminTasksPage() {
         senderUid,
         senderName,
         messageText: chatInput,
+        targetAdminEmails:
+          chatOwnerEmail && chatOwnerEmail !== chatActorEmail ? [chatOwnerEmail] : undefined,
       }).catch(() => {});
       setChatInput("");
     } finally {
@@ -549,11 +604,34 @@ export default function AdminTasksPage() {
 
     setSaving(true);
     try {
+      const currentAdmin = getAuth().currentUser;
+      const actor = resolveTaskActor(currentAdmin);
+      const actorName = actor.name;
+      const matchedProject = form.projectId ? projects.find((p) => p.id === form.projectId) ?? null : null;
       const projName = form.projectId ? projectById.get(form.projectId) || form.projectName : form.projectName;
       const assignedTo = firestoreAssignedTo(form.assignedWorkerIds);
       const assignedWorkerNames = form.assignedWorkerIds.map((id) => getWorkerName(id)).join(", ");
 
+      const scopedTaskNotifyTarget = (
+        ownerEmail?: string | null,
+      ): { targetRoles: ("super_admin" | "ops_admin")[]; targetEmails?: string[] } => {
+        const clean = (ownerEmail || "").trim().toLowerCase();
+        const actorLower = (actor.email || "").trim().toLowerCase();
+        if (clean && clean !== actorLower) {
+          return { targetRoles: ["super_admin", "ops_admin"], targetEmails: [clean] };
+        }
+        return { targetRoles: ["super_admin"] };
+      };
+
       if (modalMode === "create") {
+        const attribution = buildTaskCreateAttribution({
+          actor,
+          assignedTo,
+          assignedWorkerName: assignedWorkerNames || "Unassigned",
+          accountId: matchedProject?.accountId ?? null,
+          accountName: matchedProject?.clientName ?? null,
+          assignedAtValue: serverTimestamp(),
+        });
         const payload: Record<string, unknown> = {
           title: form.title.trim(),
           description: form.description.trim(),
@@ -561,15 +639,14 @@ export default function AdminTasksPage() {
           department: form.department || "general",
           photo: form.photo.trim() || null,
           assignedTo,
-          assignedWorkerIds: form.assignedWorkerIds,
           assignedWorkerName: assignedWorkerNames || "Unassigned",
           priority: form.priority,
           status: "assigned",
           startDate: form.startDate ? new Date(form.startDate) : null,
           dueDate: form.dueDate ? new Date(form.dueDate) : null,
           subtasks: sanitizeSubtasks(form.subtasks),
+          ...attribution,
           createdAt: serverTimestamp(),
-          assignedAt: serverTimestamp(),
         };
         if (form.projectId) {
           payload.projectId = form.projectId;
@@ -586,7 +663,7 @@ export default function AdminTasksPage() {
             isRead: false,
             createdAt: serverTimestamp(),
             sentAt: serverTimestamp(),
-            sentBy: "System",
+            sentBy: actorName,
           });
         }
 
@@ -599,10 +676,8 @@ export default function AdminTasksPage() {
             taskTitle: form.title,
           }).catch(() => {});
         }
-        const currentAdmin = getAuth().currentUser;
-        const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
         void notifyAdmins(db, {
-          targetRoles: ["super_admin", "ops_admin"],
+          ...scopedTaskNotifyTarget(matchedProject?.accountManagerEmail),
           category: "task",
           eventType: "task_created",
           title: `📋 New Task Created: ${form.title.trim()}`,
@@ -616,6 +691,15 @@ export default function AdminTasksPage() {
         toast.success("Task created", { description: assignedWorkerNames ? `Assigned to ${assignedWorkerNames}` : form.title.trim() });
         void logActivity({ action: "created", entity: "task", entityId: taskRef.id, label: form.title.trim(), detail: projName || undefined });
       } else if (modalMode === "edit" && editId) {
+        const existingTask = tasks.find((t) => t.id === editId);
+        const reassignAttribution = buildTaskReassignAttribution({
+          actor,
+          prevAssignedTo: existingTask?.assignedTo,
+          nextAssignedTo: assignedTo,
+          assignedWorkerName: assignedWorkerNames || "Unassigned",
+          prevHistory: existingTask?.assignmentHistory,
+          assignedAtValue: serverTimestamp(),
+        });
         const updateData: Record<string, unknown> = {
           title: form.title.trim(),
           description: form.description.trim(),
@@ -623,17 +707,19 @@ export default function AdminTasksPage() {
           department: form.department || "general",
           photo: form.photo.trim() || null,
           assignedTo,
-          assignedWorkerIds: form.assignedWorkerIds,
           assignedWorkerName: assignedWorkerNames || "Unassigned",
           priority: form.priority,
           status: form.status,
           startDate: form.startDate ? new Date(form.startDate) : null,
           dueDate: form.dueDate ? new Date(form.dueDate) : null,
           subtasks: sanitizeSubtasks(form.subtasks),
+          ...reassignAttribution,
           updatedAt: serverTimestamp(),
         };
         if (form.projectId) {
           updateData.projectId = form.projectId;
+          if (matchedProject?.accountId !== undefined) updateData.accountId = matchedProject.accountId;
+          if (matchedProject?.clientName) updateData.accountName = matchedProject.clientName;
         } else {
           updateData.projectId = null;
         }
@@ -649,7 +735,7 @@ export default function AdminTasksPage() {
             isRead: false,
             createdAt: serverTimestamp(),
             sentAt: serverTimestamp(),
-            sentBy: "System",
+            sentBy: actorName,
           });
         }
 
@@ -662,10 +748,8 @@ export default function AdminTasksPage() {
             taskTitle: form.title,
           }).catch(() => {});
         }
-        const currentAdmin = getAuth().currentUser;
-        const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
         void notifyAdmins(db, {
-          targetRoles: ["super_admin", "ops_admin"],
+          ...scopedTaskNotifyTarget(matchedProject?.accountManagerEmail ?? existingTask?.assignedByEmail),
           category: "task",
           eventType: "task_updated",
           title: `✏️ Task Updated: ${form.title.trim()}`,
@@ -709,10 +793,14 @@ export default function AdminTasksPage() {
 
   const approveTask = async (id: string) => {
     const task = tasks.find((t) => t.id === id);
+    const currentAdmin = getAuth().currentUser;
+    const actor = resolveTaskActor(currentAdmin);
+    const actorName = actor.name;
     await updateDoc(doc(db, "tasks", id), {
       status: "completed",
       approvedAt: serverTimestamp(),
-      approvedBy: "admin",
+      approvedBy: actorName,
+      approvedByEmail: actor.email,
       updatedAt: serverTimestamp(),
     });
     if (task) {
@@ -727,7 +815,7 @@ export default function AdminTasksPage() {
           isRead: false,
           createdAt: serverTimestamp(),
           sentAt: serverTimestamp(),
-          sentBy: "Admin",
+          sentBy: actorName,
         });
       }
       if (ids.length > 0) {
@@ -739,10 +827,15 @@ export default function AdminTasksPage() {
           taskTitle: task.title,
         }).catch(() => {});
       }
-      const currentAdmin = getAuth().currentUser;
-      const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
+      const ownerEmail =
+        (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
+        task.assignedByEmail ??
+        null;
+      const cleanOwner = (ownerEmail || "").trim().toLowerCase();
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        ...(cleanOwner && cleanOwner !== (actor.email || "").trim().toLowerCase()
+          ? { targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[], targetEmails: [cleanOwner] }
+          : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }),
         category: "task",
         eventType: "task_approved",
         title: `✅ Task Approved: ${task.title}`,
@@ -770,10 +863,14 @@ export default function AdminTasksPage() {
     if (reason === null) return; // cancelled
     const feedback = reason.trim() || "No reason provided";
     const task = tasks.find((t) => t.id === id);
+    const currentAdmin = getAuth().currentUser;
+    const actor = resolveTaskActor(currentAdmin);
+    const actorName = actor.name;
     await updateDoc(doc(db, "tasks", id), {
       status: "in-progress",
       rejectedAt: serverTimestamp(),
-      rejectedBy: "admin",
+      rejectedBy: actorName,
+      rejectedByEmail: actor.email,
       rejectionReason: feedback,
       updatedAt: serverTimestamp(),
     });
@@ -789,7 +886,7 @@ export default function AdminTasksPage() {
           isRead: false,
           createdAt: serverTimestamp(),
           sentAt: serverTimestamp(),
-          sentBy: "Admin",
+          sentBy: actorName,
         });
       }
       if (ids.length > 0) {
@@ -801,10 +898,15 @@ export default function AdminTasksPage() {
           taskTitle: task.title,
         }).catch(() => {});
       }
-      const currentAdmin = getAuth().currentUser;
-      const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
+      const rejectOwner =
+        (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
+        task.assignedByEmail ??
+        null;
+      const cleanRejectOwner = (rejectOwner || "").trim().toLowerCase();
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        ...(cleanRejectOwner && cleanRejectOwner !== (actor.email || "").trim().toLowerCase()
+          ? { targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[], targetEmails: [cleanRejectOwner] }
+          : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }),
         category: "task",
         eventType: "task_rejected",
         title: `⚠️ Changes Requested: ${task.title}`,
@@ -854,8 +956,15 @@ export default function AdminTasksPage() {
     }
     const currentAdmin = getAuth().currentUser;
     const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
+    const statusOwner =
+      (t.projectId ? projects.find((p) => p.id === t.projectId)?.accountManagerEmail : null) ??
+      t.assignedByEmail ??
+      null;
+    const cleanStatusOwner = (statusOwner || "").trim().toLowerCase();
     void notifyAdmins(db, {
-      targetRoles: ["super_admin", "ops_admin"],
+      ...(cleanStatusOwner && cleanStatusOwner !== (currentAdmin?.email || "").trim().toLowerCase()
+        ? { targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[], targetEmails: [cleanStatusOwner] }
+        : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }),
       category: "task",
       eventType: "task_status_changed",
       title: `🔄 Task Status Changed: ${t.title}`,
@@ -945,6 +1054,8 @@ export default function AdminTasksPage() {
     ];
   }, [tasks]);
 
+  const assignerOptions = useMemo(() => summarizeTaskAssigners(tasks), [tasks]);
+
   // Filtered Tasks
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -952,6 +1063,7 @@ export default function AdminTasksPage() {
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
       if (departmentFilter !== "all" && (t.department || "general") !== departmentFilter) return false;
       if (priorityFilter !== "all" && t.priority !== priorityFilter) return false;
+      if (assignedByFilter !== "all" && getTaskAssignerKey(t) !== assignedByFilter) return false;
       if (projectFilter !== "all") {
         if (projectFilter === "unlinked" && (t.projectId || t.projectName)) return false;
         if (projectFilter !== "unlinked" && t.projectId !== projectFilter) return false;
@@ -961,15 +1073,21 @@ export default function AdminTasksPage() {
       const titleMatch = (t.title || "").toLowerCase().includes(q);
       const descMatch = stripRichHtml(t.description || "").toLowerCase().includes(q);
       const projMatch = (t.projectName || "").toLowerCase().includes(q);
+      const acctMatch = (t.accountName || "").toLowerCase().includes(q);
       const deptMatch = (t.department || "").toLowerCase().includes(q);
       const assigneeMatch = formatAssignees(t.assignedTo).toLowerCase().includes(q);
+      const assignerMatch = getTaskAssignerLabel(t, "").toLowerCase().includes(q);
 
-      return titleMatch || descMatch || projMatch || deptMatch || assigneeMatch;
+      return titleMatch || descMatch || projMatch || acctMatch || deptMatch || assigneeMatch || assignerMatch;
     });
-  }, [tasks, statusFilter, departmentFilter, priorityFilter, projectFilter, searchQuery, workers]);
+  }, [tasks, statusFilter, departmentFilter, priorityFilter, projectFilter, assignedByFilter, searchQuery, workers]);
 
   const hasExtraFilters =
-    departmentFilter !== "all" || priorityFilter !== "all" || projectFilter !== "all" || Boolean(searchQuery);
+    departmentFilter !== "all" ||
+    priorityFilter !== "all" ||
+    projectFilter !== "all" ||
+    assignedByFilter !== "all" ||
+    Boolean(searchQuery);
 
   if (loading) {
     return (
@@ -1210,6 +1328,20 @@ export default function AdminTasksPage() {
             <option value="low">⚪ Low</option>
           </select>
 
+          <select
+            value={assignedByFilter}
+            onChange={(e) => setAssignedByFilter(e.target.value)}
+            aria-label="Filter by assigner"
+            className="px-3 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 focus:outline-none focus:border-zinc-900 cursor-pointer"
+          >
+            <option value="all">Assigned By: Anyone</option>
+            {assignerOptions.map((a) => (
+              <option key={a.key} value={a.key}>
+                By {a.name} ({a.count})
+              </option>
+            ))}
+          </select>
+
           {hasExtraFilters && (
             <button
               type="button"
@@ -1217,6 +1349,7 @@ export default function AdminTasksPage() {
                 setDepartmentFilter("all");
                 setPriorityFilter("all");
                 setProjectFilter("all");
+                setAssignedByFilter("all");
                 setSearchQuery("");
               }}
               className="text-xs font-semibold text-red-600 hover:underline cursor-pointer px-1.5"
@@ -1278,6 +1411,7 @@ export default function AdminTasksPage() {
                 setDepartmentFilter("all");
                 setPriorityFilter("all");
                 setProjectFilter("all");
+                setAssignedByFilter("all");
                 setSearchQuery("");
               }}
               className="mt-4 brutal-btn"
@@ -1304,6 +1438,11 @@ export default function AdminTasksPage() {
                       {projLabel && (
                         <span className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200/80 px-2.5 py-0.5 rounded-lg">
                           📁 {projLabel}
+                        </span>
+                      )}
+                      {task.accountName && (
+                        <span className="text-[11px] font-semibold text-violet-700 bg-violet-50 border border-violet-200/80 px-2.5 py-0.5 rounded-lg">
+                          Account: {task.accountName}
                         </span>
                       )}
                       <span className="text-[11px] font-medium capitalize text-zinc-600 bg-zinc-100 border border-zinc-200/80 px-2.5 py-0.5 rounded-lg">
@@ -1380,6 +1519,18 @@ export default function AdminTasksPage() {
                       {formatAssignees(task.assignedTo)}
                     </span>
                   </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-zinc-400 font-medium">Assigned by:</span>
+                    <span className="font-semibold text-sky-800 bg-sky-50 px-2.5 py-0.5 rounded-lg border border-sky-200/80">
+                      {getTaskAssignerLabel(task)}
+                    </span>
+                  </div>
+                  {hasDistinctCreator(task) && (
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-zinc-400 font-medium">Created by:</span>
+                      <span className="font-medium text-zinc-700">{getTaskCreatorLabel(task)}</span>
+                    </div>
+                  )}
                   {task.startDate && (
                     <div className="flex items-center gap-1.5">
                       <span className="text-zinc-400 font-medium">Start:</span>
@@ -1540,6 +1691,21 @@ export default function AdminTasksPage() {
                     <span className="text-zinc-400 font-semibold uppercase text-[10px]">Assigned To</span>
                     <strong className="text-zinc-950 block mt-0.5">
                       {formatAssignees(detailTask.assignedTo)}
+                    </strong>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-sky-50/60 border border-sky-100">
+                    <span className="text-sky-700 font-semibold uppercase text-[10px]">Assigned By</span>
+                    <strong className="text-sky-950 block mt-0.5">{getTaskAssignerLabel(detailTask)}</strong>
+                    {hasDistinctCreator(detailTask) && (
+                      <span className="text-[10px] text-zinc-500 block mt-0.5">
+                        Created by {getTaskCreatorLabel(detailTask)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-zinc-50/70 border border-zinc-100">
+                    <span className="text-zinc-400 font-semibold uppercase text-[10px]">Workspace Account</span>
+                    <strong className="text-zinc-900 block mt-0.5">
+                      {detailTask.accountName || "—"}
                     </strong>
                   </div>
                   <div className="p-2.5 rounded-xl bg-zinc-50/70 border border-zinc-100">

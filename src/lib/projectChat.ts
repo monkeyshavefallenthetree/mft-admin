@@ -99,6 +99,10 @@ export async function sendProjectMessage(
     senderTitle?: string;
     recipientWorkerIds: string[];
     isSystem?: boolean;
+    /** Project owner AM email — scopes `ops_admin` notifications strictly to this AM. */
+    ownerEmail?: string | null;
+    /** When an `ops_admin` sends a message, only notify `super_admin` (zero cross-AM leak). */
+    senderIsOpsAdmin?: boolean;
   },
 ): Promise<void> {
   const trimmed = params.text.trim();
@@ -161,9 +165,19 @@ export async function sendProjectMessage(
     }).catch(() => {});
   }
 
-  // 2. Notify Super Admin & Account Manager (ops_admin)
+  // 2. Notify Super Admin, plus ONLY the owning Account Manager (if any & not self-sending)
+  const cleanOwnerEmail = (params.ownerEmail || "").trim().toLowerCase();
+  const notifyTarget = params.senderIsOpsAdmin
+    ? { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }
+    : cleanOwnerEmail
+      ? {
+          targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[],
+          targetEmails: [cleanOwnerEmail],
+        }
+      : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] };
+
   await notifyAdmins(db, {
-    targetRoles: ["super_admin", "ops_admin"],
+    ...notifyTarget,
     category: "chat",
     eventType: "project_chat_message",
     title: `💬 ${params.projectName} (Group Chat)`,

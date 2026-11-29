@@ -21,6 +21,7 @@ interface ActivityDoc {
 }
 
 const ENTITY_META: Record<ActivityEntity, { label: string; icon: string; tone: string }> = {
+  workspace: { label: "Workspaces", icon: ICONS.workspace, tone: "bg-indigo-100 text-indigo-700" },
   project: { label: "Projects", icon: ICONS.projects, tone: "bg-red-100 text-red-700" },
   task: { label: "Tasks", icon: ICONS.tasks, tone: "bg-blue-100 text-blue-700" },
   worker: { label: "Workers", icon: ICONS.workers, tone: "bg-emerald-100 text-emerald-700" },
@@ -67,6 +68,7 @@ function dayLabel(key: string) {
 
 export default function ActivityPage() {
   const [items, setItems] = useState<ActivityDoc[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -77,13 +79,13 @@ export default function ActivityPage() {
   const [range, setRange] = useUrlState("range", "30");
 
   useEffect(() => {
-    setLoading(true);
-    setError(null);
     const q = query(collection(db, ACTIVITY_COLLECTION), orderBy("createdAt", "desc"), limit(500));
     const unsub = onSnapshot(
       q,
       (snap) => {
         setItems(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityDoc, "id">) })));
+        setNowMs(Date.now());
+        setError(null);
         setLoading(false);
       },
       (err) => {
@@ -97,17 +99,17 @@ export default function ActivityPage() {
   const actors = useMemo(() => Array.from(new Set(items.map((i) => i.actorEmail).filter(Boolean))) as string[], [items]);
 
   const filtered = useMemo(() => {
-    const since = range === "all" ? 0 : Date.now() - Number(range) * 86400000;
+    const since = range === "all" ? 0 : nowMs - Number(range) * 86400000;
     const q = search.trim().toLowerCase();
     return items.filter((i) => {
-      const t = i.createdAt?.toDate?.().getTime() ?? Date.now();
+      const t = i.createdAt?.toDate?.().getTime() ?? nowMs;
       if (t < since) return false;
       if (entity && i.entity !== entity) return false;
       if (actor && i.actorEmail !== actor) return false;
       if (q && !`${i.label} ${i.detail ?? ""} ${i.actorEmail ?? ""} ${i.action}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [items, search, entity, actor, range]);
+  }, [items, search, entity, actor, range, nowMs]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, ActivityDoc[]>();

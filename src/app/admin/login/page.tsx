@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { onAuthStateChanged, sendPasswordResetEmail, signInWithEmailAndPassword } from "firebase/auth";
+import { onAuthStateChanged, sendPasswordResetEmail, signInWithEmailAndPassword, signOut } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { useRouter } from "next/navigation";
 import { logActivity } from "@/lib/admin/activity";
-import { getAdminRole, getAdminRoleMeta } from "@/lib/admin/nav";
+import { getAdminRoleMeta, resolveAdminRole } from "@/lib/admin/nav";
 
 const LAST_EMAIL_KEY = "mft.admin.lastEmail";
+const UNAUTHORIZED_ADMIN_MSG = "This account is not authorized to access the admin dashboard.";
 
 function authErrorMessage(err: unknown): string {
   const code = err && typeof err === "object" && "code" in err ? String((err as { code: unknown }).code) : "";
@@ -51,17 +52,41 @@ export default function AdminLoginPage() {
     }
   }, []);
 
-  // Already signed in? Go straight to the role's default dashboard tab.
+  // Already signed in? Verify strict admin role before navigating, or revoke unauthorized session.
   useEffect(() => {
+    let active = true;
     const unsub = onAuthStateChanged(auth, (u) => {
-      if (u && !submitting.current) {
-        const dest = getAdminRoleMeta(getAdminRole(u.email)).defaultHref;
-        router.replace(dest);
-      } else {
-        setChecking(false);
+      if (!u) {
+        if (active) setChecking(false);
+        return;
       }
+      if (submitting.current) return;
+      void (async () => {
+        try {
+          const tokenResult = await u.getIdTokenResult();
+          const role = resolveAdminRole(u.email, tokenResult.claims);
+          if (!active) return;
+          if (!role) {
+            await signOut(auth).catch(() => {});
+            if (!active) return;
+            setError(UNAUTHORIZED_ADMIN_MSG);
+            setChecking(false);
+            return;
+          }
+          router.replace(getAdminRoleMeta(role).defaultHref);
+        } catch {
+          await signOut(auth).catch(() => {});
+          if (active) {
+            setError(UNAUTHORIZED_ADMIN_MSG);
+            setChecking(false);
+          }
+        }
+      })();
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -72,13 +97,22 @@ export default function AdminLoginPage() {
     submitting.current = true;
     try {
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+      const tokenResult = await cred.user.getIdTokenResult();
+      const role = resolveAdminRole(cred.user.email ?? email.trim(), tokenResult.claims);
+      if (!role) {
+        await signOut(auth).catch(() => {});
+        setError(UNAUTHORIZED_ADMIN_MSG);
+        submitting.current = false;
+        setLoading(false);
+        return;
+      }
       try {
         localStorage.setItem(LAST_EMAIL_KEY, email.trim());
       } catch {
         /* ignore */
       }
       void logActivity({ action: "signed-in", entity: "auth", label: email.trim() });
-      const dest = getAdminRoleMeta(getAdminRole(cred.user.email ?? email.trim())).defaultHref;
+      const dest = getAdminRoleMeta(role).defaultHref;
       router.replace(dest);
       return;
     } catch (err) {

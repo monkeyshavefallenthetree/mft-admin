@@ -3,8 +3,9 @@
  *
  * Isolation rules:
  * - Uses caller's verified Firebase ID token via `createFirestoreRestClient` (Firestore rules reinforce scope).
- * - `ops_admin`: Projects, tasks, client submissions, client portal rollouts, and non-sensitive approved worker directory
- *   (id, name, department, role ONLY — NEVER hourlyRate, expectedSalary, workSessions, exceptions, reimbursements, payroll).
+ * - `ops_admin`: Strictly scoped to THIS Account Manager's own workspaceAccounts, own projects, own tasks,
+ *   and non-sensitive approved worker directory (id, name, department, role ONLY — NEVER other AMs' data,
+ *   client submissions, client portals, hourlyRate, expectedSalary, workSessions, exceptions, reimbursements, or payroll).
  * - `hr_admin`: Workers (approved/pending), today's workSessions (live active/late/idle/hours), pending exceptions,
  *   pending reimbursements, HR settings & HR-POL-2026 rules — NEVER projects, tasks, client leads, or client portal.
  * - `super_admin`: Full Ops + HR + recent activityLog highlights.
@@ -18,6 +19,11 @@ import { policyConfigFromSettings } from "@/lib/admin/hrPolicy2026";
 import { effectiveSessionWorkMs, type SessionLike } from "@/lib/admin/workTime";
 import { isMissionSession, toMillisSafe } from "@/lib/admin/shiftLifecycle";
 import {
+  getStaffRoleBadgeLabel,
+  isStaffShiftRole,
+  isVerifiedAdminStaffSession,
+} from "@/lib/admin/staffShiftLifecycle";
+import {
   createFirestoreRestClient,
   type FirestoreDocRecord,
   type ServerFirestoreClient,
@@ -29,15 +35,46 @@ export interface SafeWorkerRosterEntry {
   department: string;
   role: string;
   status: string;
+  emailPrefix?: string;
 }
 
 export interface OpsSnapshot {
   projectsTotal: number;
-  activeProjects: Array<{ id: string; name: string; client: string; status: string }>;
+  activeProjects: Array<{
+    id: string;
+    name: string;
+    client: string;
+    status: string;
+    accountId?: string;
+    accountManager?: string;
+  }>;
+  workspaceAccountsTotal: number;
+  workspaceAccounts: Array<{
+    id: string;
+    name: string;
+    ownerName: string;
+    ownerEmail: string;
+    status: string;
+    priority: string;
+    linkedProjectsCount: number;
+  }>;
+  taskAssignerCounts: Array<{ assigner: string; count: number }>;
   tasksTotal: number;
   openTasks: number;
-  pendingApprovalTasks: Array<{ id: string; title: string; assignee: string; project: string }>;
-  overdueTasks: Array<{ id: string; title: string; assignee: string; dueDate: string }>;
+  pendingApprovalTasks: Array<{
+    id: string;
+    title: string;
+    assignee: string;
+    assignedBy?: string;
+    project: string;
+  }>;
+  overdueTasks: Array<{
+    id: string;
+    title: string;
+    assignee: string;
+    assignedBy?: string;
+    dueDate: string;
+  }>;
   inProgressCount: number;
   newSubmissionsCount: number;
   latestSubmissions: Array<{ id: string; name: string; company: string; service: string; status: string }>;
@@ -108,13 +145,18 @@ function workerFullName(data: Record<string, unknown>, fallbackId: string): stri
 
 function toSafeRoster(docs: FirestoreDocRecord[]): SafeWorkerRosterEntry[] {
   return docs
-    .map((d) => ({
-      id: d.id,
-      name: workerFullName(d.data, d.id),
-      department: str(d.data.department, "general"),
-      role: str(d.data.role, "member"),
-      status: str(d.data.status, "pending"),
-    }))
+    .map((d) => {
+      const rawEmail = str(d.data.email).toLowerCase();
+      const emailPrefix = rawEmail.includes("@") ? rawEmail.split("@")[0].trim() : undefined;
+      return {
+        id: d.id,
+        name: workerFullName(d.data, d.id),
+        department: str(d.data.department, "general"),
+        role: str(d.data.role, "member"),
+        status: str(d.data.status, "pending"),
+        ...(emailPrefix ? { emailPrefix } : {}),
+      };
+    })
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -142,6 +184,7 @@ function buildPolicySummary(settings: HrSettings): string {
 
 export async function loadAdminAiContext(params: {
   role: AdminRole;
+  actorEmail?: string;
   pathname?: string;
   idToken?: string;
   firestore?: ServerFirestoreClient;
@@ -152,6 +195,7 @@ export async function loadAdminAiContext(params: {
   const todayCairoYmd = cairoYmd(nowMs);
   const cairoTimeLabel = formatCairoTime(nowMs);
   const pathname = (params.pathname || "/admin").slice(0, 120);
+  const cleanActorEmail = (params.actorEmail || "").trim().toLowerCase();
 
   const client =
     params.firestore ??
@@ -169,6 +213,7 @@ export async function loadAdminAiContext(params: {
   const canOps = params.role === "super_admin" || params.role === "ops_admin";
   const canHr = params.role === "super_admin" || params.role === "hr_admin";
   const isSuper = params.role === "super_admin";
+  const isOpsOnly = params.role === "ops_admin";
 
   const safeQuery = async (
     col: string,
@@ -194,6 +239,7 @@ export async function loadAdminAiContext(params: {
     tasksRes,
     submissionsRes,
     portalsRes,
+    workspaceAccountsRes,
     todaySessionsRes,
     approvedOtRes,
     pendingExceptionsRes,
@@ -204,8 +250,13 @@ export async function loadAdminAiContext(params: {
     safeQuery("workers"),
     canOps ? safeQuery("projects") : Promise.resolve([]),
     canOps ? safeQuery("tasks") : Promise.resolve([]),
-    canOps ? safeQuery("submissions") : Promise.resolve([]),
-    canOps ? safeDoc("settings/client_portals_v1") : Promise.resolve(null),
+    isSuper ? safeQuery("submissions") : Promise.resolve([]),
+    isSuper ? safeDoc("settings/client_portals_v1") : Promise.resolve(null),
+    isSuper
+      ? safeQuery("workspaceAccounts")
+      : isOpsOnly && cleanActorEmail
+        ? safeQuery("workspaceAccounts", [{ field: "ownerEmail", op: "EQUAL", value: cleanActorEmail }])
+        : Promise.resolve([]),
     canHr ? safeQuery("workSessions", [{ field: "date", op: "EQUAL", value: todayCairoYmd }]) : Promise.resolve([]),
     canHr
       ? safeQuery("exceptionRequests", [{ field: "type", op: "EQUAL", value: "overtime" }])
@@ -223,26 +274,77 @@ export async function loadAdminAiContext(params: {
   const approvedIdSet = new Set(approvedRoster.map((w) => w.id));
 
   if (canOps) {
-    const projectDocs = projectsRes.status === "fulfilled" ? projectsRes.value : [];
-    const taskDocs = tasksRes.status === "fulfilled" ? tasksRes.value : [];
-    const submissionDocs = submissionsRes.status === "fulfilled" ? submissionsRes.value : [];
-    const portalsDoc = portalsRes.status === "fulfilled" ? portalsRes.value : null;
+    const rawProjectDocs = projectsRes.status === "fulfilled" ? projectsRes.value : [];
+    const rawTaskDocs = tasksRes.status === "fulfilled" ? tasksRes.value : [];
+    const submissionDocs = isSuper && submissionsRes.status === "fulfilled" ? submissionsRes.value : [];
+    const portalsDoc = isSuper && portalsRes.status === "fulfilled" ? portalsRes.value : null;
+    const rawWorkspaceDocs = workspaceAccountsRes.status === "fulfilled" ? workspaceAccountsRes.value : [];
+
+    // Strict per-AM isolation for `ops_admin`: only their own accounts, projects, and tasks —
+    // zero visibility into other AMs, Super Admin's accounts/projects, submissions, or client portals.
+    const workspaceDocs = isOpsOnly
+      ? cleanActorEmail
+        ? rawWorkspaceDocs.filter((a) => str(a.data.ownerEmail).toLowerCase() === cleanActorEmail)
+        : []
+      : rawWorkspaceDocs;
+    const ownedAccountIdSet = new Set(workspaceDocs.map((a) => a.id));
+
+    const projectDocs = isOpsOnly
+      ? cleanActorEmail
+        ? rawProjectDocs.filter((p) => {
+            const amEmail = str(p.data.accountManagerEmail).toLowerCase();
+            const accId = str(p.data.accountId);
+            return amEmail === cleanActorEmail || (Boolean(accId) && ownedAccountIdSet.has(accId));
+          })
+        : []
+      : rawProjectDocs;
+    const ownedProjectIdSet = new Set(projectDocs.map((p) => p.id));
+
+    const taskDocs = isOpsOnly
+      ? cleanActorEmail
+        ? rawTaskDocs.filter((t) => {
+            const pId = str(t.data.projectId);
+            const aId = str(t.data.accountId);
+            const createdEmail = str(t.data.createdByEmail).toLowerCase();
+            const assignedEmail = str(t.data.assignedByEmail).toLowerCase();
+            return (
+              (Boolean(pId) && ownedProjectIdSet.has(pId)) ||
+              (Boolean(aId) && ownedAccountIdSet.has(aId)) ||
+              createdEmail === cleanActorEmail ||
+              assignedEmail === cleanActorEmail
+            );
+          })
+        : []
+      : rawTaskDocs;
+
+    const workspaceAccounts: OpsSnapshot["workspaceAccounts"] = workspaceDocs.slice(0, 25).map((acc) => ({
+      id: acc.id,
+      name: str(acc.data.name, "Account"),
+      ownerName: str(acc.data.ownerName || acc.data.ownerEmail, "Account Manager"),
+      ownerEmail: str(acc.data.ownerEmail).toLowerCase(),
+      status: str(acc.data.status, "active"),
+      priority: str(acc.data.priority, "normal"),
+      linkedProjectsCount: Array.isArray(acc.data.linkedProjectIds) ? acc.data.linkedProjectIds.length : 0,
+    }));
 
     const activeProjects = projectDocs
       .filter((p) => {
         const st = str(p.data.status, "active").toLowerCase();
         return st !== "completed" && st !== "archived";
       })
-      .slice(0, 12)
+      .slice(0, 30)
       .map((p) => ({
         id: p.id,
         name: str(p.data.name, "Untitled"),
         client: str(p.data.clientName || p.data.client, "—"),
         status: str(p.data.status, "active"),
+        accountId: str(p.data.accountId) || undefined,
+        accountManager: str(p.data.accountManagerName || p.data.accountManagerEmail) || undefined,
       }));
 
     const pendingApprovalTasks: OpsSnapshot["pendingApprovalTasks"] = [];
     const overdueTasks: OpsSnapshot["overdueTasks"] = [];
+    const assignerCountMap = new Map<string, number>();
     let openTasks = 0;
     let inProgressCount = 0;
 
@@ -256,19 +358,28 @@ export async function loadAdminAiContext(params: {
       const assignee =
         str(t.data.assignedWorkerName) ||
         (typeof t.data.assignedTo === "string" ? workerNameById.get(t.data.assignedTo) ?? t.data.assignedTo : "Unassigned");
+      const assignedBy = str(t.data.assignedByName || t.data.assignedByEmail || t.data.createdByName) || undefined;
+      if (assignedBy) {
+        assignerCountMap.set(assignedBy, (assignerCountMap.get(assignedBy) ?? 0) + 1);
+      }
       const project = str(t.data.projectName, "General");
 
       if (status === "pending-approval" && pendingApprovalTasks.length < 8) {
-        pendingApprovalTasks.push({ id: t.id, title, assignee, project });
+        pendingApprovalTasks.push({ id: t.id, title, assignee, assignedBy, project });
       }
 
       if (status !== "completed" && overdueTasks.length < 8) {
         const dueYmd = parseDueYmd(t.data.dueDate);
         if (dueYmd && dueYmd < todayCairoYmd) {
-          overdueTasks.push({ id: t.id, title, assignee, dueDate: dueYmd });
+          overdueTasks.push({ id: t.id, title, assignee, assignedBy, dueDate: dueYmd });
         }
       }
     }
+
+    const taskAssignerCounts = Array.from(assignerCountMap.entries())
+      .map(([assigner, count]) => ({ assigner, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
 
     const newSubs = submissionDocs.filter((s) => {
       const st = str(s.data.status);
@@ -298,6 +409,9 @@ export async function loadAdminAiContext(params: {
     ctx.ops = {
       projectsTotal: projectDocs.length,
       activeProjects,
+      workspaceAccountsTotal: workspaceDocs.length,
+      workspaceAccounts,
+      taskAssignerCounts,
       tasksTotal: taskDocs.length,
       openTasks,
       pendingApprovalTasks,
@@ -346,16 +460,26 @@ export async function loadAdminAiContext(params: {
       const sData = { id: sDoc.id, ...sDoc.data } as SessionLike & {
         workerId?: string;
         workerName?: string;
+        workerEmail?: string;
+        staffRole?: string;
         presenceStatus?: string;
       };
       const wId = str(sData.workerId);
-      if (!wId || !approvedIdSet.has(wId)) continue;
+      const isApprovedWorker = Boolean(wId && approvedIdSet.has(wId));
+      const isVerifiedStaff = isVerifiedAdminStaffSession(sDoc.data);
+      if (!wId || (!isApprovedWorker && !isVerifiedStaff)) continue;
       const startMs = toMillisSafe(sData.startTime) ?? toMillisSafe(sData.loginTime);
       if (startMs == null) continue;
       validTodaySessions += 1;
 
-      const wName = str(sData.workerName) || workerNameById.get(wId) || wId;
-      const dept = allRoster.find((w) => w.id === wId)?.department || "general";
+      const staffBadge =
+        isVerifiedStaff && isStaffShiftRole(sData.staffRole)
+          ? getStaffRoleBadgeLabel(sData.staffRole)
+          : null;
+      const wName = str(sData.workerName) || workerNameById.get(wId) || str(sData.workerEmail) || wId;
+      const dept = staffBadge
+        ? staffBadge
+        : allRoster.find((w) => w.id === wId)?.department || "general";
       const clockIn = formatCairoTime(startMs);
       const approvedOt = approvedTodayOtByWorker.get(wId) ?? 0;
 
@@ -367,11 +491,14 @@ export async function loadAdminAiContext(params: {
         const hours = Math.round((ms / 3_600_000) * 10) / 10;
         const isIdle = sData.presenceStatus === "idle";
         liveOnlineWorkers.push({ name: wName, department: dept, idle: isIdle, hours, clockIn });
-        if (isIdle) idleTodayWorkers.push(wName);
+        if (isIdle) idleTodayWorkers.push(staffBadge ? `${wName} (${staffBadge})` : wName);
       }
 
       if (!isMissionSession(sData) && isLateTodayHtml(sData, hrSettingsMerged)) {
-        lateTodayWorkers.push({ name: wName, clockIn });
+        lateTodayWorkers.push({
+          name: staffBadge ? `${wName} (${staffBadge})` : wName,
+          clockIn,
+        });
       }
     }
 
@@ -448,14 +575,30 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
 
   if (ctx.ops) {
     const o = ctx.ops;
+    const isOpsOnly = ctx.role === "ops_admin";
     lines.push(
-      `[OPS] Projects: ${o.projectsTotal} total, ${o.activeProjects.length} active. Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue. New client submissions: ${o.newSubmissionsCount}. Client portals: ${o.clientPortalsCount}.`,
+      isOpsOnly
+        ? `[MY WORKSPACE] My Accounts: ${o.workspaceAccountsTotal}. My Projects: ${o.projectsTotal} total, ${o.activeProjects.length} active. My Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue.`
+        : `[OPS] Workspace Accounts: ${o.workspaceAccountsTotal}. Projects: ${o.projectsTotal} total, ${o.activeProjects.length} active. Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue. New client submissions: ${o.newSubmissionsCount}. Client portals: ${o.clientPortalsCount}.`,
     );
+    if (o.workspaceAccounts.length > 0) {
+      lines.push(
+        `AM Workspaces (who works on what): ${o.workspaceAccounts
+          .slice(0, 16)
+          .map((a) => `${a.name} -> AM: ${a.ownerName} [${a.status}, ${a.linkedProjectsCount} proj] [id:${a.id}]`)
+          .join("; ")}`,
+      );
+    }
+    if (o.taskAssignerCounts.length > 0) {
+      lines.push(
+        `Tasks Assigned By: ${o.taskAssignerCounts.map((x) => `${x.assigner} (${x.count})`).join(", ")}`,
+      );
+    }
     if (o.activeProjects.length > 0) {
       lines.push(
         `Active Projects: ${o.activeProjects
-          .slice(0, 8)
-          .map((p) => `${p.name} (${p.client}, ${p.status}) [id:${p.id}]`)
+          .slice(0, 25)
+          .map((p) => `${p.name} (${p.client}${p.accountManager ? `, AM:${p.accountManager}` : ""}, ${p.status}) [id:${p.id}]`)
           .join("; ")}`,
       );
     }
@@ -463,7 +606,7 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
       lines.push(
         `Pending-Approval Tasks: ${o.pendingApprovalTasks
           .slice(0, 6)
-          .map((t) => `"${t.title}" by ${t.assignee} (${t.project})`)
+          .map((t) => `"${t.title}" -> ${t.assignee}${t.assignedBy ? ` (assigned by ${t.assignedBy})` : ""} (${t.project})`)
           .join("; ")}`,
       );
     }
@@ -471,7 +614,7 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
       lines.push(
         `Overdue Tasks: ${o.overdueTasks
           .slice(0, 6)
-          .map((t) => `"${t.title}" (${t.assignee}, due ${t.dueDate})`)
+          .map((t) => `"${t.title}" (${t.assignee}${t.assignedBy ? `, by ${t.assignedBy}` : ""}, due ${t.dueDate})`)
           .join("; ")}`,
       );
     }
@@ -489,7 +632,7 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
     if (!ctx.hr && o.approvedWorkerRoster.length > 0) {
       lines.push(
         `Team Directory (approved): ${o.approvedWorkerRoster
-          .slice(0, 18)
+          .slice(0, 40)
           .map((w) => `${w.name} (${w.department}) [id:${w.id}]`)
           .join(", ")}`,
       );
@@ -538,7 +681,7 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
     if (h.approvedWorkerRoster.length > 0) {
       lines.push(
         `Approved Roster: ${h.approvedWorkerRoster
-          .slice(0, 18)
+          .slice(0, 40)
           .map((w) => `${w.name} (${w.department}) [id:${w.id}]`)
           .join(", ")}`,
       );

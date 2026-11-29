@@ -266,7 +266,7 @@ export async function recordClientPortalInteraction(
     };
 
     void notifyAdmins(activeDb, {
-      targetRoles: ["super_admin", "ops_admin"],
+      targetRoles: ["super_admin"],
       category: "project",
       eventType: `client_portal_${event.actionType}`,
       title: `🏢 بوابة العميل (${event.portalId.toUpperCase()}): ${actionLabels[event.actionType]}`,

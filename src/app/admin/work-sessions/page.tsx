@@ -13,6 +13,7 @@ import {
   type ApprovedRequestRow,
 } from "@/lib/admin/hrSettings";
 import { DEPARTMENTS } from "@/lib/admin/constants";
+import { getStaffRoleBadgeLabel, isStaffShiftRole, type StaffShiftRole } from "@/lib/admin/staffShiftLifecycle";
 import { useUrlState } from "@/lib/admin/useUrlState";
 import { toast } from "@/lib/admin/feedback";
 import { EmptyState, PageHeader, SkeletonRows, STATE_ICONS } from "@/components/admin/ui/States";
@@ -42,6 +43,7 @@ interface WorkSession {
   attendanceStatus?: string;
   department?: string;
   role?: string;
+  staffRole?: StaffShiftRole;
   isLate?: boolean;
   latePenalty?: number;
   presenceStatus?: "active" | "idle" | "offline";
@@ -187,6 +189,28 @@ export default function AdminWorkSessionsPage() {
     });
   }, []);
 
+  // Merge workers directory with unique HR / Account Manager staff seen in `sessions`
+  const workerFilterOptions = useMemo(() => {
+    const map = new Map<string, { id: string; label: string; isStaff: boolean }>();
+    for (const w of workers) {
+      map.set(w.id, { id: w.id, label: `${w.firstName} ${w.lastName}`.trim(), isStaff: false });
+    }
+    for (const s of sessions) {
+      if (!s.workerId || map.has(s.workerId)) continue;
+      const baseName = (s.workerName || s.workerEmail || s.workerId).trim();
+      const suffix = isStaffShiftRole(s.staffRole) ? ` (${getStaffRoleBadgeLabel(s.staffRole)})` : "";
+      map.set(s.workerId, {
+        id: s.workerId,
+        label: `${baseName}${suffix}`,
+        isStaff: isStaffShiftRole(s.staffRole),
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.isStaff !== b.isStaff) return a.isStaff ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+  }, [workers, sessions]);
+
   const applyQuick = (key: string) => {
     const today = cairoYmd();
     if (key === "") {
@@ -270,10 +294,11 @@ export default function AdminWorkSessionsPage() {
   }, [filtered, liveNowMs, hrSettings, stdHours, todayCairo, approvedOtByKey]);
 
   const totalsByWorker = useMemo(() => {
-    const map: Record<string, { name: string; dept?: string; role?: string; hours: number; sessions: number; late: number; ot: number }> = {};
+    const map: Record<string, { name: string; dept?: string; role?: string; staffRole?: StaffShiftRole; hours: number; sessions: number; late: number; ot: number }> = {};
     for (const s of filtered) {
       const id = s.workerId || "unknown";
-      if (!map[id]) map[id] = { name: s.workerName || id, dept: s.department, role: s.role, hours: 0, sessions: 0, late: 0, ot: 0 };
+      if (!map[id]) map[id] = { name: s.workerName || id, dept: s.department, role: s.role, staffRole: isStaffShiftRole(s.staffRole) ? s.staffRole : undefined, hours: 0, sessions: 0, late: 0, ot: 0 };
+      if (!map[id].staffRole && isStaffShiftRole(s.staffRole)) map[id].staffRole = s.staffRole;
       const approvedOtMins = s.workerId && s.date ? (approvedOtByKey.get(`${s.workerId}|${s.date}`) ?? 0) : 0;
       const h = sessionHours(s, liveNowMs, {
         standardHours: stdHours,
@@ -510,10 +535,10 @@ export default function AdminWorkSessionsPage() {
         </div>
         <div className="flex flex-col gap-2 md:flex-row md:items-center">
           <select value={workerFilter} onChange={(e) => setWorkerFilter(e.target.value)} aria-label="Filter by worker" className="brutal-input md:w-56 text-xs">
-            <option value="">All workers</option>
-            {workers.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.firstName} {w.lastName}
+            <option value="">All workers &amp; staff</option>
+            {workerFilterOptions.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
               </option>
             ))}
           </select>
@@ -596,7 +621,20 @@ export default function AdminWorkSessionsPage() {
                       <tr key={s.id} className="transition-colors hover:bg-zinc-50">
                         <td className="px-4 py-3">
                           <button type="button" onClick={() => s.workerId && setWorkerFilter(s.workerId)} className="text-left cursor-pointer" title="Filter by this worker">
-                            <p className="font-medium text-zinc-900 hover:text-red-600">{s.workerName || "Unknown worker"}</p>
+                            <div className="flex items-center gap-1.5">
+                              <p className="font-medium text-zinc-900 hover:text-red-600">{s.workerName || "Unknown worker"}</p>
+                              {isStaffShiftRole(s.staffRole) && (
+                                <span
+                                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                                    s.staffRole === "hr_admin"
+                                      ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                      : "border-sky-200 bg-sky-50 text-sky-700"
+                                  }`}
+                                >
+                                  {getStaffRoleBadgeLabel(s.staffRole)}
+                                </span>
+                              )}
+                            </div>
                             <p className="text-[11px] text-zinc-500">{[formatRole(s.role), s.department].filter(Boolean).join(" · ")}</p>
                           </button>
                         </td>
@@ -719,7 +757,20 @@ export default function AdminWorkSessionsPage() {
               <div key={id} className="flex flex-wrap items-center gap-4 px-5 py-3.5 transition-colors hover:bg-zinc-50">
                 <span className="w-6 text-right text-xs font-semibold text-zinc-400">{i + 1}</span>
                 <div className="min-w-[180px] flex-1">
-                  <p className="font-medium text-zinc-900">{t.name}</p>
+                  <div className="flex items-center gap-1.5">
+                    <p className="font-medium text-zinc-900">{t.name}</p>
+                    {isStaffShiftRole(t.staffRole) && (
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                          t.staffRole === "hr_admin"
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                            : "border-sky-200 bg-sky-50 text-sky-700"
+                        }`}
+                      >
+                        {getStaffRoleBadgeLabel(t.staffRole)}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[11px] text-zinc-500">{[formatRole(t.role), t.dept].filter(Boolean).join(" · ")}</p>
                 </div>
                 <div className="flex min-w-[200px] flex-1 items-center gap-3">

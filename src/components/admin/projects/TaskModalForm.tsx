@@ -2,7 +2,8 @@
 
 import { toast } from "@/lib/admin/feedback";
 import { useState } from "react";
-import { TaskRow, Worker, parseDate, getAssigneeIds, SubtaskItem, sanitizeSubtask, sanitizeSubtasks } from "./types";
+import { Project, TaskRow, Worker, parseDate, getAssigneeIds, SubtaskItem, sanitizeSubtask, sanitizeSubtasks } from "./types";
+import type { WorkspaceAccount } from "@/lib/admin/workspace";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import LinkifiedText from "@/components/admin/ui/LinkifiedText";
@@ -12,6 +13,9 @@ interface Props {
   initialTask?: TaskRow | null;
   projectId?: string;
   projectName?: string;
+  selectableProjects?: Project[];
+  selectableAccounts?: WorkspaceAccount[];
+  initialAccountId?: string;
   prefillStatus?: string;
   prefillPriority?: string;
   prefillStartDate?: string;
@@ -30,12 +34,18 @@ interface Props {
     workerIds: string[];
     notificationMessage: string;
     subtasks?: SubtaskItem[];
+    projectId?: string | null;
+    accountId?: string | null;
   }) => Promise<void>;
 }
 
 export default function TaskModalForm({
   initialTask,
+  projectId,
   projectName,
+  selectableProjects,
+  selectableAccounts,
+  initialAccountId = "",
   prefillStatus = "assigned",
   prefillPriority = "medium",
   prefillStartDate = "",
@@ -64,6 +74,12 @@ export default function TaskModalForm({
 
   const [title, setTitle] = useState(initialTask?.title || "");
   const [description, setDescription] = useState(initialTask?.description || "");
+  const [selectedProjectId, setSelectedProjectId] = useState(
+    initialTask?.projectId || projectId || "",
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState(
+    initialTask?.accountId || initialAccountId || "",
+  );
   const [department, setDepartment] = useState(initialTask?.department || "general");
   const [priority, setPriority] = useState(initialTask?.priority || prefillPriority);
   const [status, setStatus] = useState(initialTask?.status || prefillStatus);
@@ -129,6 +145,8 @@ export default function TaskModalForm({
         workerIds,
         notificationMessage: notificationMessage.trim(),
         subtasks: sanitizeSubtasks(subtasks),
+        ...(selectableProjects !== undefined ? { projectId: selectedProjectId || null } : {}),
+        ...(selectableAccounts !== undefined ? { accountId: selectedAccountId || null } : {}),
       });
       onClose();
     } catch {
@@ -175,6 +193,56 @@ export default function TaskModalForm({
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="space-y-4">
+          {(selectableProjects !== undefined || selectableAccounts !== undefined) && (
+            <div className="grid grid-cols-1 gap-3 rounded-xl border border-zinc-200 bg-zinc-50/70 p-3 sm:grid-cols-2">
+              {selectableProjects !== undefined && (
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-zinc-600 mb-1">
+                    Project (Optional)
+                  </label>
+                  <select
+                    value={selectedProjectId}
+                    onChange={(e) => {
+                      const nextPid = e.target.value;
+                      setSelectedProjectId(nextPid);
+                      const proj = selectableProjects.find((p) => p.id === nextPid);
+                      if (proj?.accountId && selectableAccounts?.some((a) => a.id === proj.accountId)) {
+                        setSelectedAccountId(proj.accountId);
+                      }
+                    }}
+                    className="w-full px-2.5 py-2 bg-white border border-zinc-300 rounded text-xs text-zinc-950 cursor-pointer"
+                  >
+                    <option value="">No project (Standalone task)</option>
+                    {selectableProjects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {selectableAccounts !== undefined && (
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-zinc-600 mb-1">
+                    Workspace Account (Optional)
+                  </label>
+                  <select
+                    value={selectedAccountId}
+                    onChange={(e) => setSelectedAccountId(e.target.value)}
+                    className="w-full px-2.5 py-2 bg-white border border-zinc-300 rounded text-xs text-zinc-950 cursor-pointer"
+                  >
+                    <option value="">No linked account</option>
+                    {selectableAccounts.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="block text-[10px] font-bold uppercase text-zinc-600 mb-1">
               Title *

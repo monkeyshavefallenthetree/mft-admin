@@ -5,7 +5,17 @@ import Link from "next/link";
 import { collection, onSnapshot } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { FILTERED_LINKS, ICONS, STRAPI_CMS_ADMIN } from "@/lib/admin/nav";
+import {
+  WORKSPACE_ACCOUNTS_COLLECTION,
+  computeAmWorkloads,
+  type WorkspaceAccount,
+} from "@/lib/admin/workspace";
 import { effectiveSessionWorkMs, type SessionLike } from "@/lib/admin/workTime";
+import {
+  getStaffRoleBadgeLabel,
+  isStaffShiftRole,
+  type StaffShiftRole,
+} from "@/lib/admin/staffShiftLifecycle";
 import {
   CAIRO_TZ,
   addDaysToYmd,
@@ -47,6 +57,9 @@ interface Project {
   name: string;
   clientName?: string;
   status?: string;
+  accountId?: string | null;
+  accountManagerEmail?: string | null;
+  accountManagerName?: string | null;
   createdAt?: TS;
 }
 interface Task {
@@ -55,6 +68,9 @@ interface Task {
   status: string;
   priority?: string;
   projectId?: string;
+  accountId?: string | null;
+  assignedByEmail?: string | null;
+  assignedByName?: string | null;
   dueDate?: TS;
   createdAt?: TS;
   updatedAt?: TS;
@@ -62,6 +78,8 @@ interface Task {
 }
 interface Session extends SessionLike {
   id: string;
+  workerEmail?: string;
+  staffRole?: StaffShiftRole;
   isLate?: boolean;
   department?: string;
   presenceStatus?: "active" | "idle" | "offline";
@@ -192,6 +210,7 @@ export default function AdminOverviewPage() {
   const [sessions] = useCollection<Session>("workSessions");
   const [exceptions] = useCollection<ExceptionReq>("exceptionRequests");
   const [submissions] = useCollection<Submission>("submissions");
+  const [workspaceAccounts] = useCollection<WorkspaceAccount>(WORKSPACE_ACCOUNTS_COLLECTION);
   const [hrSettings, setHrSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
   const [portalData, setPortalData] = useState<ClientRolloutPortal>(ARC_DEFAULT_PORTAL);
 
@@ -270,6 +289,17 @@ export default function AdminOverviewPage() {
     const idleSessions = activeSessions.filter((x) => x.presenceStatus === "idle");
     const activeTodayWorkerIds = new Set(activeSessions.map((x) => x.workerId).filter(Boolean));
     const onlineWorkers = workers.filter((w) => activeTodayWorkerIds.has(w.id));
+    const activeStaffSessions = activeSessions.filter((x) => isStaffShiftRole(x.staffRole));
+    const todayStaffByEmail = new Map<string, Session>();
+    for (const sess of todaySessions) {
+      if (!isStaffShiftRole(sess.staffRole)) continue;
+      const emailKey = (sess.workerEmail || "").trim().toLowerCase();
+      if (!emailKey) continue;
+      const existing = todayStaffByEmail.get(emailKey);
+      if (!existing || (sess.isActive && !existing.isActive)) {
+        todayStaffByEmail.set(emailKey, sess);
+      }
+    }
 
     // Build 28-day daily series for charts, sparklines & week-over-week deltas (strictly Cairo calendar days)
     const days28: {
@@ -446,6 +476,8 @@ export default function AdminOverviewPage() {
       approvedWorkers,
       pendingWorkers,
       onlineWorkers,
+      activeStaffSessions,
+      todayStaffByEmail,
       idleSessions,
       pendingApproval,
       openTasks,
@@ -568,7 +600,30 @@ export default function AdminOverviewPage() {
     },
   ].filter((a) => a.n > 0);
 
+  const amOverview = useMemo(
+    () =>
+      computeAmWorkloads({
+        accounts: workspaceAccounts,
+        projects,
+        tasks,
+        todayYmd: ymd(now),
+      }),
+    [workspaceAccounts, projects, tasks, now],
+  );
+
   const modules = [
+    {
+      title: "My Workspace",
+      href: "/admin/workspace",
+      icon: ICONS.workspace,
+      tone: "sky" as KpiTone,
+      desc: "Account Managers, owned accounts & who assigned tasks",
+      stats: [
+        ["Accounts", workspaceAccounts.length],
+        ["AMs", amOverview.workloads.filter((w) => w.profile.role === "ops_admin").length],
+        ["Unassigned", amOverview.unassignedProjects.length],
+      ],
+    },
     {
       title: "Projects",
       href: "/admin/projects",
@@ -1332,13 +1387,68 @@ export default function AdminOverviewPage() {
           <div className="ui-card p-5">
             <SectionHeader
               title="Online Team Roster"
-              subtitle={`${s.onlineWorkers.length} of ${s.approvedWorkers.length} members active`}
+              subtitle={`${s.onlineWorkers.length} of ${s.approvedWorkers.length} members active${s.activeStaffSessions.length > 0 ? ` · ${s.activeStaffSessions.length} staff on shift` : ""}`}
               href="/admin/workers"
             />
-            {s.onlineWorkers.length === 0 ? (
+            {s.onlineWorkers.length === 0 && s.activeStaffSessions.length === 0 ? (
               <p className="py-6 text-center text-xs text-zinc-400">No active shifts right now.</p>
             ) : (
               <ul className="space-y-1.5">
+                {s.activeStaffSessions.map((st) => {
+                  const staffName = st.workerName || st.workerEmail || "Staff";
+                  const initials = staffName
+                    .split(" ")
+                    .map((p) => p[0])
+                    .join("")
+                    .slice(0, 2)
+                    .toUpperCase();
+                  const isHr = st.staffRole === "hr_admin";
+                  const isIdle = st.presenceStatus === "idle";
+                  return (
+                    <li key={st.id} className="flex items-center gap-3 rounded-xl px-2 py-1.5 hover:bg-zinc-50">
+                      <span className="relative">
+                        <span
+                          className={`flex h-8 w-8 items-center justify-center rounded-full font-code text-[11px] font-bold uppercase text-white ${
+                            isHr ? "bg-emerald-600" : "bg-sky-600"
+                          }`}
+                        >
+                          {initials}
+                        </span>
+                        <span
+                          className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
+                            isIdle ? "bg-red-500" : "bg-emerald-500"
+                          }`}
+                        />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-zinc-900">{staffName}</span>
+                          {isStaffShiftRole(st.staffRole) && (
+                            <span
+                              className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[9.5px] font-bold ${
+                                isHr
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                  : "border-sky-200 bg-sky-50 text-sky-700"
+                              }`}
+                            >
+                              {getStaffRoleBadgeLabel(st.staffRole)}
+                            </span>
+                          )}
+                        </span>
+                        <span className="block truncate text-[11px] text-zinc-500">
+                          {isIdle ? "Idle · Missed 2h check-in" : "On shift now"}
+                        </span>
+                      </span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-code text-[10px] font-semibold ${
+                          isIdle ? "bg-red-50 text-red-700" : "bg-emerald-50 text-emerald-700"
+                        }`}
+                      >
+                        {isIdle ? "Idle" : "Active"}
+                      </span>
+                    </li>
+                  );
+                })}
                 {s.onlineWorkers.slice(0, 5).map((w) => {
                   const openForWorker = s.openTasks.filter((t) =>
                     (Array.isArray(t.assignedTo) ? t.assignedTo : [t.assignedTo]).includes(w.id),
@@ -1400,6 +1510,121 @@ export default function AdminOverviewPage() {
               </ol>
             )}
           </div>
+        </div>
+      </section>
+
+      {/* ── Account Managers & Workspaces Oversight Summary ── */}
+      <section className="ui-card p-5">
+        <SectionHeader
+          title="Account Managers & Workspaces"
+          subtitle="Live ownership of client accounts, linked projects, and who assigned team directives"
+          href="/admin/workspace"
+          cta="Open Workspace Matrix"
+        />
+        <div className="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
+          {amOverview.workloads.map((wl) => {
+            const staffSess = s.todayStaffByEmail.get(wl.profile.email.toLowerCase());
+            const shiftState = !staffSess
+              ? "offline"
+              : staffSess.isActive
+                ? staffSess.presenceStatus === "idle"
+                  ? "idle"
+                  : "on-shift"
+                : "done";
+            return (
+              <Link
+                key={wl.profile.email}
+                href={`/admin/workspace?am=${encodeURIComponent(wl.profile.email)}`}
+                className="group rounded-2xl border border-zinc-200/80 bg-zinc-50/60 p-4 transition-all hover:border-zinc-300 hover:bg-white"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl font-code text-xs font-bold ${wl.profile.accentClass}`}>
+                    {wl.profile.initials}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <p className="truncate text-sm font-bold text-zinc-950 group-hover:text-red-600 transition-colors">
+                        {wl.profile.name}
+                      </p>
+                      {wl.profile.role === "ops_admin" && (
+                        <span
+                          className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9.5px] font-bold ${
+                            shiftState === "on-shift"
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                              : shiftState === "idle"
+                                ? "border-red-200 bg-red-50 text-red-700"
+                                : shiftState === "done"
+                                  ? "border-blue-200 bg-blue-50 text-blue-700"
+                                  : "border-zinc-200 bg-white text-zinc-500"
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              shiftState === "on-shift"
+                                ? "bg-emerald-500"
+                                : shiftState === "idle"
+                                  ? "bg-red-500"
+                                  : shiftState === "done"
+                                    ? "bg-blue-500"
+                                    : "bg-zinc-400"
+                            }`}
+                          />
+                          {shiftState === "on-shift"
+                            ? "On Shift"
+                            : shiftState === "idle"
+                              ? "Idle"
+                              : shiftState === "done"
+                                ? "Shift Done"
+                                : "Offline"}
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate font-code text-[10.5px] text-zinc-500">{wl.profile.email}</p>
+                  </div>
+                </div>
+              <div className="mt-3.5 grid grid-cols-3 divide-x divide-zinc-200/70 rounded-xl border border-zinc-200/70 bg-white py-2 text-center">
+                <div className="px-1">
+                  <p className="font-code text-sm font-bold tabular-nums text-zinc-950">{wl.ownedAccounts.length}</p>
+                  <p className="text-[9.5px] font-semibold uppercase tracking-wide text-zinc-500">Accounts</p>
+                </div>
+                <div className="px-1">
+                  <p className="font-code text-sm font-bold tabular-nums text-zinc-950">{wl.linkedProjectsCount}</p>
+                  <p className="text-[9.5px] font-semibold uppercase tracking-wide text-zinc-500">Projects</p>
+                </div>
+                <div className="px-1">
+                  <p className="font-code text-sm font-bold tabular-nums text-sky-700">{wl.tasksAssignedByCount}</p>
+                  <p className="text-[9.5px] font-semibold uppercase tracking-wide text-zinc-500">Assigned</p>
+                </div>
+              </div>
+            </Link>
+            );
+          })}
+
+          <Link
+            href="/admin/workspace?am=unassigned"
+            className={`group rounded-2xl border p-4 transition-all ${
+              amOverview.unassignedProjects.length > 0
+                ? "border-amber-200 bg-amber-50/50 hover:bg-amber-50"
+                : "border-zinc-200/80 bg-zinc-50/60 hover:bg-white"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-800">
+                Unassigned Projects
+              </span>
+              <span className="font-code text-xs font-bold text-amber-700">
+                {amOverview.unassignedProjects.length}
+              </span>
+            </div>
+            <p className="mt-2 text-xs text-zinc-600 leading-relaxed">
+              {amOverview.unassignedProjects.length > 0
+                ? `${amOverview.unassignedProjects.length} project(s) have no Account Manager assigned yet.`
+                : "Every project is linked to an Account Manager workspace."}
+            </p>
+            <span className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-red-600 group-hover:translate-x-0.5 transition-transform">
+              Manage ownership →
+            </span>
+          </Link>
         </div>
       </section>
 

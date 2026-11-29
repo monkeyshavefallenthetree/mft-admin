@@ -36,7 +36,7 @@ export function resolveStrictAdminRole(
 ): AdminRole | null {
   const cleanEmail = (email || "").trim().toLowerCase();
   const superEmails = parseEmailSet(env.ADMIN_SUPER_EMAILS, ["admin@mft.com"]);
-  const opsEmails = parseEmailSet(env.ADMIN_OPS_EMAILS, ["mayamahmoud@mft.com"]);
+  const opsEmails = parseEmailSet(env.ADMIN_OPS_EMAILS, ["doaa@mft.com", "gloria@mft.com"]);
   const hrEmails = parseEmailSet(env.ADMIN_HR_EMAILS, ["hr@mft.com"]);
 
   let claims: { admin?: boolean; role?: string } | null = null;

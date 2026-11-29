@@ -6,6 +6,11 @@ import {
   toMillisSafe,
   type ShiftSessionInput,
 } from "@/lib/admin/shiftLifecycle";
+import {
+  isStaffShiftRole,
+  isVerifiedAdminStaffSession,
+  type StaffShiftRole,
+} from "@/lib/admin/staffShiftLifecycle";
 import type { Policy2026SettingsFields } from "@/lib/admin/hrPolicy2026";
 import type { FirestoreDocRecord, ServerFirestoreClient } from "@/lib/server/firestoreRest";
 import {
@@ -51,6 +56,7 @@ export interface ReconcileShiftsSummary {
 export interface ReconcileDeps {
   firestore: ServerFirestoreClient;
   nowMs?: number;
+  env?: Record<string, string | undefined>;
   sendWebPush?: (subs: StoredPushSubscription[], payload: WebPushPayload) => Promise<WebPushBatchResult>;
   sendExpoPush?: (messages: ExpoPushInputMessage[]) => Promise<ExpoPushBatchResult>;
 }
@@ -103,6 +109,7 @@ function extractWorkerChannels(workerData: Record<string, unknown> | undefined):
 function collectAdminSubscriptions(
   docs: FirestoreDocRecord[],
   targetRoles: string[],
+  excludeUid?: string | null,
 ): {
   subs: StoredPushSubscription[];
   docsByEndpoint: Map<string, FirestoreDocRecord[]>;
@@ -111,6 +118,14 @@ function collectAdminSubscriptions(
   const docsByEndpoint = new Map<string, FirestoreDocRecord[]>();
 
   for (const d of docs) {
+    if (
+      excludeUid &&
+      (d.data.uid === excludeUid ||
+        d.id === excludeUid ||
+        d.id === `admin_push_${excludeUid}`)
+    ) {
+      continue;
+    }
     const role = typeof d.data.role === "string" ? d.data.role : undefined;
     if (role && !targetRoles.includes(role)) continue;
 
@@ -256,9 +271,90 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
     workerId: string,
     payload: WebPushPayload,
     channelId: string,
+    staffRole?: StaffShiftRole | null,
   ): Promise<boolean> => {
     const workerDoc = await getWorker(workerId);
-    if (!workerDoc) return false;
+    if (!workerDoc) {
+      // Verified HR Admin & Account Manager staff have no `workers/{uid}` doc — fall back to
+      // their `adminPushSubscriptions/{uid}` (and legacy `alerts/admin_push_{uid}`) push subscriptions.
+      if (!staffRole) return false;
+      const [primarySub, fallbackSub] = await Promise.all([
+        deps.firestore.getDocument(`adminPushSubscriptions/${workerId}`).catch(() => null),
+        deps.firestore.getDocument(`alerts/admin_push_${workerId}`).catch(() => null),
+      ]);
+      const staffPushDocs = [primarySub, fallbackSub].filter(
+        (d): d is FirestoreDocRecord => d !== null,
+      );
+      if (staffPushDocs.length === 0) return false;
+
+      const subMap = new Map<string, StoredPushSubscription>();
+      const docsByEndpoint = new Map<string, FirestoreDocRecord[]>();
+      for (const d of staffPushDocs) {
+        const addSub = (s: StoredPushSubscription) => {
+          subMap.set(s.endpoint, s);
+          const list = docsByEndpoint.get(s.endpoint) ?? [];
+          list.push(d);
+          docsByEndpoint.set(s.endpoint, list);
+        };
+        if (Array.isArray(d.data.subscriptions)) {
+          for (const s of d.data.subscriptions) {
+            if (s && typeof s.endpoint === "string" && s.keys?.p256dh && s.keys?.auth) {
+              addSub(s as StoredPushSubscription);
+            }
+          }
+        } else if (
+          d.data.subscription &&
+          typeof (d.data.subscription as StoredPushSubscription).endpoint === "string" &&
+          (d.data.subscription as StoredPushSubscription).keys?.p256dh &&
+          (d.data.subscription as StoredPushSubscription).keys?.auth
+        ) {
+          addSub(d.data.subscription as StoredPushSubscription);
+        }
+      }
+
+      const staffSubs = Array.from(subMap.values());
+      if (staffSubs.length === 0) return false;
+
+      const staffUrl = staffRole === "hr_admin" ? "/admin/hr" : "/admin/workspace";
+      const wpRes = await sendWeb(staffSubs, {
+        ...payload,
+        url: staffUrl,
+        requireInteraction: true,
+        dedupe: true,
+      });
+      summary.pushSent += wpRes.sent;
+      summary.pushFailed += wpRes.failed;
+
+      if (wpRes.goneEndpoints.length > 0) {
+        const goneSet = new Set(wpRes.goneEndpoints);
+        const touchedDocs = new Map<string, FirestoreDocRecord>();
+        for (const ep of wpRes.goneEndpoints) {
+          for (const d of docsByEndpoint.get(ep) ?? []) {
+            touchedDocs.set(d.path, d);
+          }
+        }
+        for (const d of touchedDocs.values()) {
+          const existing: StoredPushSubscription[] = Array.isArray(d.data.subscriptions)
+            ? (d.data.subscriptions as StoredPushSubscription[])
+            : d.data.subscription
+              ? [d.data.subscription as StoredPushSubscription]
+              : [];
+          const cleaned = existing.filter(
+            (s) => s && typeof s.endpoint === "string" && !goneSet.has(s.endpoint),
+          );
+          await deps.firestore
+            .patchDocument(d.path, {
+              subscriptions: cleaned,
+              subscription: cleaned[0] ?? null,
+              updatedAt: new Date(nowMs),
+            })
+            .catch(() => {});
+        }
+        summary.cleanedEndpoints += wpRes.goneEndpoints.length;
+      }
+
+      return wpRes.sent > 0;
+    }
     const { webSubs, expoToken } = extractWorkerChannels(workerDoc.data);
     let anyDelivered = false;
 
@@ -368,7 +464,7 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
       entityId: input.entityId,
       projectId: null,
       taskId: null,
-      readBy: [],
+      readBy: input.actorUid ? [input.actorUid] : [],
       createdAt: new Date(nowMs),
     };
 
@@ -386,7 +482,11 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
 
     try {
       const adminDocs = await getAdminPushDocs();
-      const { subs, docsByEndpoint } = collectAdminSubscriptions(adminDocs, targetRoles);
+      const { subs, docsByEndpoint } = collectAdminSubscriptions(
+        adminDocs,
+        targetRoles,
+        input.actorUid,
+      );
       if (subs.length === 0) return true;
 
       const wpRes = await sendWeb(subs, {
@@ -441,9 +541,12 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
     const fallbackStartMs = toMillisSafe(session.startTime) ?? toMillisSafe(session.loginTime);
     const workerDoc = workerId ? await getWorker(workerId) : null;
     const isApprovedWorker = Boolean(workerDoc && String(workerDoc.data.status || "") === "approved");
+    const isVerifiedStaff = isVerifiedAdminStaffSession(docRec.data, deps.env);
+    const verifiedStaffRole: StaffShiftRole | null =
+      isVerifiedStaff && isStaffShiftRole(docRec.data.staffRole) ? docRec.data.staffRole : null;
     const isInvalidOrGhost =
       !workerId ||
-      !isApprovedWorker ||
+      (!isApprovedWorker && !isVerifiedStaff) ||
       isMissionSession(session) ||
       fallbackStartMs == null;
 
@@ -543,13 +646,15 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
         );
         if (!patched) continue;
 
-        await deps.firestore
-          .patchDocument(`workers/${workerId}`, {
-            isOnline: false,
-            presenceStatus: "offline",
-            lastLogout: new Date(cappedLogoutMs),
-          })
-          .catch(() => {});
+        if (workerDoc) {
+          await deps.firestore
+            .patchDocument(`workers/${workerId}`, {
+              isOnline: false,
+              presenceStatus: "offline",
+              lastLogout: new Date(cappedLogoutMs),
+            })
+            .catch(() => {});
+        }
 
         let notified = false;
         // Both worker push & HR admin notification are strictly gated by `shouldSendAutoClockOutPush`
@@ -571,6 +676,7 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
               requireInteraction: true,
             },
             "alerts",
+            verifiedStaffRole,
           );
 
           await notifyHrAdmins({
@@ -629,6 +735,7 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
             requireInteraction: true,
           },
           "alerts",
+          verifiedStaffRole,
         );
 
         summary.shiftCompleteNotified += 1;
@@ -669,6 +776,7 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
             requireInteraction: true,
           },
           "alerts",
+          verifiedStaffRole,
         );
 
         summary.shiftWarningNotified += 1;
@@ -722,17 +830,20 @@ export async function reconcileActiveShifts(deps: ReconcileDeps): Promise<Reconc
                 requireInteraction: true,
               },
               "alerts",
+              verifiedStaffRole,
             );
             summary.checkInNotified += 1;
           }
 
           if (lifecycle.shouldMarkIdle) {
-            await deps.firestore
-              .patchDocument(`workers/${workerId}`, {
-                presenceStatus: "idle",
-                missedCheckInAt: new Date(nowMs),
-              })
-              .catch(() => {});
+            if (workerDoc) {
+              await deps.firestore
+                .patchDocument(`workers/${workerId}`, {
+                  presenceStatus: "idle",
+                  missedCheckInAt: new Date(nowMs),
+                })
+                .catch(() => {});
+            }
 
             await notifyHrAdmins({
               dedupeDocId: `shift_missed_checkin_${docRec.id}_${lifecycle.lastCheckInMs}`,

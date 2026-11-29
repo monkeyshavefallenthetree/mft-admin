@@ -1,3 +1,5 @@
+import type { TaskAssignmentHistoryEntry } from "@/lib/admin/taskAttribution";
+
 export interface Project {
   id: string;
   name: string;
@@ -8,11 +10,17 @@ export interface Project {
   startDate?: string | null;
   endDate?: string | null;
   memberIds?: string[];
-  lastMessageAt?: { toDate: () => Date } | any;
+  accountId?: string | null;
+  accountManagerEmail?: string | null;
+  accountManagerName?: string | null;
+  createdByUid?: string | null;
+  createdByEmail?: string | null;
+  createdByName?: string | null;
+  lastMessageAt?: { toDate?: () => Date } | Date | string | null;
   lastMessageText?: string;
   lastMessageSender?: string;
-  createdAt?: { toDate: () => Date } | any;
-  updatedAt?: { toDate: () => Date } | any;
+  createdAt?: { toDate?: () => Date } | Date | string | null;
+  updatedAt?: { toDate?: () => Date } | Date | string | null;
 }
 
 export interface Worker {
@@ -63,7 +71,20 @@ export interface TaskRow {
   description: string;
   department?: string;
   assignedTo: string | string[];
+  assignedWorkerIds?: string[];
   assignedWorkerName?: string;
+  createdBy?: string | null;
+  createdByEmail?: string | null;
+  createdByName?: string | null;
+  createdByRole?: string | null;
+  assignedBy?: string | null;
+  assignedByEmail?: string | null;
+  assignedByName?: string | null;
+  assignedByRole?: string | null;
+  assignedAt?: { toDate?: () => Date } | Date | string | null;
+  accountId?: string | null;
+  accountName?: string | null;
+  assignmentHistory?: TaskAssignmentHistoryEntry[];
   priority: string;
   status: string;
   startDate?: { toDate?: () => Date } | Date | string | null;

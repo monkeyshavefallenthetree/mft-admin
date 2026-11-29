@@ -373,6 +373,10 @@ export async function sendChatNotificationToWorkers(
     senderUid: string;
     senderName: string;
     messageText: string;
+    /** When an `ops_admin` sends a chat message, notify ONLY `super_admin` (zero cross-AM leak). */
+    senderIsOpsAdmin?: boolean;
+    /** Optional AM email allowlist when Super Admin sends a message on an AM-owned task. */
+    targetAdminEmails?: string[];
   },
 ): Promise<void> {
   const preview =
@@ -412,10 +416,26 @@ export async function sendChatNotificationToWorkers(
     }
   }
 
+  const scopedTargetEmails = Array.from(
+    new Set(
+      (params.targetAdminEmails ?? [])
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+  const notifyTarget = params.senderIsOpsAdmin
+    ? { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }
+    : scopedTargetEmails.length > 0
+      ? {
+          targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[],
+          targetEmails: scopedTargetEmails,
+        }
+      : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] };
+
   import("./adminNotifications")
     .then(({ notifyAdmins }) =>
       notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        ...notifyTarget,
         category: "chat",
         eventType: "task_chat_message",
         title: `💬 Task Chat: ${params.taskTitle}`,

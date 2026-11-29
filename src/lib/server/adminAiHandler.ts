@@ -23,9 +23,11 @@ import {
 } from "@/lib/server/adminAiContext";
 import {
   buildAdminSystemPrompt,
+  hasTaskCreationIntent,
+  parseTaskDraftsFromPrompt,
   runAdminAiLocal,
   sanitizeAdminAiActions,
-  sanitizeAdminAiDraft,
+  sanitizeAdminAiDrafts,
 } from "@/lib/server/adminAiLocal";
 import type { ServerFirestoreClient } from "@/lib/server/firestoreRest";
 
@@ -186,6 +188,7 @@ export async function handleAdminAiPost(
 
   const ctx: AdminAiWorkspaceContext = await loadAdminAiContext({
     role: authRes.role,
+    actorEmail: authRes.email,
     pathname,
     idToken: authRes.idToken,
     firestore: deps.firestore,
@@ -214,8 +217,24 @@ export async function handleAdminAiPost(
 
   if (gatewayRes.ok && gatewayRes.text) {
     const { cleanReply, parsed } = extractMftActionsBlock(gatewayRes.text);
-    const sanitizedActions = sanitizeAdminAiActions(parsed?.actions, authRes.role);
-    const sanitizedDraft = sanitizeAdminAiDraft(parsed?.draft, authRes.role, ctx);
+    let sanitizedActions = sanitizeAdminAiActions(parsed?.actions, authRes.role);
+    let sanitizedDrafts = sanitizeAdminAiDrafts(parsed?.drafts, parsed?.draft, authRes.role, ctx);
+
+    // CRITICAL FALLBACK: If the user asked to create task(s) and the external LLM replied
+    // in plain text (or with malformed JSON) without emitting valid create_task draft(s),
+    // synthesize structured editable task card(s) automatically from the prompt + live context!
+    const canCreateTasks = authRes.role === "super_admin" || authRes.role === "ops_admin";
+    if (canCreateTasks && sanitizedDrafts.length === 0 && hasTaskCreationIntent(message)) {
+      sanitizedDrafts = parseTaskDraftsFromPrompt(message, ctx);
+      if (sanitizedDrafts.length > 0 && sanitizedActions.length === 0) {
+        sanitizedActions = sanitizeAdminAiActions(
+          authRes.role === "ops_admin"
+            ? [{ label: "My Tasks", href: "/admin/workspace?tab=tasks", kind: "navigate" }]
+            : [{ label: "All Tasks", href: "/admin/tasks", kind: "navigate" }],
+          authRes.role,
+        );
+      }
+    }
 
     const payload: AdminAiChatResponse = {
       ok: true,
@@ -225,7 +244,8 @@ export async function handleAdminAiPost(
       mode: "llm",
       role: authRes.role,
       actions: sanitizedActions,
-      draft: sanitizedDraft,
+      draft: sanitizedDrafts[0] ?? null,
+      drafts: sanitizedDrafts,
       setupHint: false,
     };
     return { status: 200, body: payload as unknown as Record<string, unknown> };
@@ -240,6 +260,7 @@ export async function handleAdminAiPost(
   }
 
   const localRes = runAdminAiLocal(message, ctx);
+  const localDrafts = sanitizeAdminAiDrafts(localRes.drafts, localRes.draft, authRes.role, ctx);
   const payload: AdminAiChatResponse = {
     ok: true,
     reply: localRes.reply,
@@ -248,7 +269,8 @@ export async function handleAdminAiPost(
     mode: "local",
     role: authRes.role,
     actions: sanitizeAdminAiActions(localRes.actions, authRes.role),
-    draft: sanitizeAdminAiDraft(localRes.draft, authRes.role, ctx),
+    draft: localDrafts[0] ?? null,
+    drafts: localDrafts,
     setupHint: !anyExternalConfigured,
   };
   return { status: 200, body: payload as unknown as Record<string, unknown> };

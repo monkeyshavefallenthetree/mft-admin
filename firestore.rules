@@ -5,8 +5,8 @@
 // Role-Based Admin Accounts:
 //   1. Super Admin ("admin@mft.com" or custom claim {"admin": true} / {"role": "super_admin"})
 //      → Full access to all tabs & collections.
-//   2. Work & Clients Admin ("mayamahmoud@mft.com" or custom claim {"role": "ops_admin"})
-//      → Access to Projects, Tasks, Submissions, Chat Notifications & Strapi CMS.
+//   2. Work & Clients Admin / Account Managers ("doaa@mft.com", "gloria@mft.com", or custom claim {"role": "ops_admin"})
+//      → Private My Workspace (/admin/workspace): own Accounts, Projects, Tasks & Group Chats.
 //   3. People & HR Admin ("hr@mft.com" or custom claim {"role": "hr_admin"})
 //      → Access to Workers, Work Sessions, HR Dashboard, Exceptions, Reimbursements, Policy Lab & Reports.
 //
@@ -27,24 +27,31 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function authEmail() {
+      return isSignedIn() && request.auth.token.email is string
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
     // Super Admin: full access to everything (Overview, Activity Log, Work & Clients, People & HR).
     function isSuperAdmin() {
       return isSignedIn() && (
         request.auth.token.get('admin', false) == true
         || request.auth.token.get('role', '') == 'super_admin'
-        || request.auth.token.get('email', '') in [
+        || authEmail() in [
           "admin@mft.com"
         ]
       );
     }
 
-    // Work & Clients Admin: Projects, Tasks, Submissions, Chat Notifications.
+    // Work & Clients Admin (Account Managers): Projects, Tasks, Submissions, Chat Notifications.
     function isOpsAdmin() {
       return isSuperAdmin() || (
         isSignedIn() && (
           request.auth.token.get('role', '') == 'ops_admin'
-          || request.auth.token.get('email', '') in [
-            "mayamahmoud@mft.com"
+          || authEmail() in [
+            "doaa@mft.com",
+            "gloria@mft.com"
           ]
         )
       );
@@ -55,14 +62,14 @@ service cloud.firestore {
       return isSuperAdmin() || (
         isSignedIn() && (
           request.auth.token.get('role', '') == 'hr_admin'
-          || request.auth.token.get('email', '') in [
+          || authEmail() in [
             "hr@mft.com"
           ]
         )
       );
     }
 
-    // Any of the 3 admin accounts.
+    // Any authorized admin account.
     function isAdmin() {
       return isOpsAdmin() || isHrAdmin();
     }
@@ -71,16 +78,72 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    // Direct property predicate required by Firestore's static query prover for `allow list`
+    // (`where("workerId", "==", uid)`). Never replace with `.get()` on `allow list`!
     function ownsExisting() {
       return isSignedIn() && resource.data.workerId == request.auth.uid;
     }
 
+    // Null/missing-field-safe ownership predicate for `allow get`, `allow update`, and `allow delete`.
+    function ownsExistingSafe() {
+      return isSignedIn() && resource != null && resource.data.get('workerId', '') == request.auth.uid;
+    }
+
     function ownsIncoming() {
-      return isSignedIn() && request.resource.data.workerId == request.auth.uid;
+      return isSignedIn() && request.resource.data.get('workerId', '') == request.auth.uid;
     }
 
     function changedOnly(keys) {
       return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // Crash-proof CEL helpers: NEVER read `d.k` directly after `d.get('k', '') is string`,
+    // because absent keys return '' (which `is string`) and crash CEL with `Property k is undefined`.
+    function nonEmptyString(d, key) {
+      return d != null && d.get(key, null) is string && d.get(key, '') != '';
+    }
+
+    function lowerStr(d, key) {
+      return d != null && d.get(key, null) is string ? d.get(key, '').lower() : '';
+    }
+
+    function isOwnedWorkspaceAccount(accountId) {
+      return accountId is string
+        && accountId != ''
+        && exists(/databases/$(database)/documents/workspaceAccounts/$(accountId))
+        && lowerStr(get(/databases/$(database)/documents/workspaceAccounts/$(accountId)).data, 'ownerEmail') == authEmail();
+    }
+
+    function isOwnedProject(d) {
+      return d != null && (
+        lowerStr(d, 'accountManagerEmail') == authEmail()
+        || (
+          nonEmptyString(d, 'accountId')
+          && isOwnedWorkspaceAccount(d.get('accountId', ''))
+        )
+      );
+    }
+
+    function isUnassignedProject(d) {
+      return d != null
+        && !nonEmptyString(d, 'accountManagerEmail')
+        && !nonEmptyString(d, 'accountId');
+    }
+
+    function isAmOwnedTask(d) {
+      return d != null && (
+        (
+          nonEmptyString(d, 'projectId')
+          && exists(/databases/$(database)/documents/projects/$(d.get('projectId', '')))
+          && isOwnedProject(get(/databases/$(database)/documents/projects/$(d.get('projectId', ''))).data)
+        )
+        || (
+          nonEmptyString(d, 'accountId')
+          && isOwnedWorkspaceAccount(d.get('accountId', ''))
+        )
+        || lowerStr(d, 'createdByEmail') == authEmail()
+        || lowerStr(d, 'assignedByEmail') == authEmail()
+      );
     }
 
     // UTC midnight of a "YYYY-MM-DD" string.
@@ -126,28 +189,58 @@ service cloud.firestore {
 
     // ── Attendance (People & HR) ────────────────────────────────────────────
     match /workSessions/{id} {
-      allow read: if isSignedIn();
-      // Workers may create at most one deterministic daily regular session (`{uid}_{YYYY-MM-DD}`)
-      // with zero unapproved overtime; HR Admin retains full create/override power.
-      allow create: if isHrAdmin() || (
-        ownsIncoming()
-        && request.resource.data.date is string
-        && id == request.auth.uid + '_' + request.resource.data.date
-        && request.resource.data.get('overtimeMinutes', 0) == 0
-        && request.resource.data.get('isExternalMission', false) != true
-      );
-      // Workers may update their own active session (e.g. check-in / clock-out),
-      // but CANNOT reopen a closed shift (`isActive: false -> true`) and CANNOT
-      // mutate admin-controlled overtime/mission/identity fields.
-      allow update: if isHrAdmin() || (
-        ownsExisting()
-        && ownsIncoming()
-        && !(resource.data.get('isActive', false) == false && request.resource.data.get('isActive', false) == true)
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'overtimeMinutes', 'allowedShiftMs', 'isExternalMission', 'workerId', 'date'
-        ])
-      );
-      allow delete: if isHrAdmin();
+      // Super Admin & HR see all sessions; Account Managers & workers read ONLY their own.
+      // Split get/list so Firestore's query prover validates `where("workerId", "==", uid)` cleanly.
+      allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
+      allow list: if isHrAdmin() || ownsExisting();
+      // Workers & staff may create at most one deterministic daily regular session (`{uid}_{YYYY-MM-DD}`)
+      // with zero unapproved overtime. Regular workers CANNOT set `staffRole`; `ops_admin` and `hr_admin`
+      // may set their matching `staffRole` only with their authenticated email.
+      allow create: if isSuperAdmin()
+        || (
+          isHrAdmin()
+          && (
+            (!ownsIncoming() && !('staffRole' in request.resource.data))
+            || (
+              ownsIncoming()
+              && nonEmptyString(request.resource.data, 'date')
+              && id == request.auth.uid + '_' + request.resource.data.get('date', '')
+              && request.resource.data.get('staffRole', '') == 'hr_admin'
+              && lowerStr(request.resource.data, 'workerEmail') == authEmail()
+              && request.resource.data.get('overtimeMinutes', 0) == 0
+              && request.resource.data.get('isExternalMission', false) != true
+            )
+          )
+        )
+        || (
+          ownsIncoming()
+          && nonEmptyString(request.resource.data, 'date')
+          && id == request.auth.uid + '_' + request.resource.data.get('date', '')
+          && request.resource.data.get('overtimeMinutes', 0) == 0
+          && request.resource.data.get('isExternalMission', false) != true
+          && (
+            !('staffRole' in request.resource.data)
+            || (
+              isOpsAdmin()
+              && request.resource.data.get('staffRole', '') == 'ops_admin'
+              && lowerStr(request.resource.data, 'workerEmail') == authEmail()
+            )
+          )
+        );
+      // Super Admin can update any session; HR Admin can manage others' sessions;
+      // self-updates (workers, ops_admin, and hr_admin on their own shift) CANNOT reopen a
+      // closed shift (`isActive: false -> true`) and CANNOT mutate protected identity/overtime fields.
+      allow update: if isSuperAdmin()
+        || (isHrAdmin() && !ownsExistingSafe())
+        || (
+          ownsExistingSafe()
+          && ownsIncoming()
+          && !(resource.data.get('isActive', false) == false && request.resource.data.get('isActive', false) == true)
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'overtimeMinutes', 'allowedShiftMs', 'isExternalMission', 'workerId', 'date', 'staffRole', 'workerEmail'
+          ])
+        );
+      allow delete: if isSuperAdmin() || (isHrAdmin() && !ownsExistingSafe());
     }
 
     // ── HR-POL-2026 permission ledger (People & HR) ─────────────────────────
@@ -181,12 +274,13 @@ service cloud.firestore {
           || 'reappliedBy' in resource.data;
       }
 
-      allow read: if isHrAdmin() || ownsExisting() || (isSignedIn() && resource == null);
+      allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
+      allow list: if isHrAdmin() || ownsExisting();
 
       allow create: if isHrAdmin() || (isSignedIn() && validWorkerEntry(request.resource.data));
 
       allow update: if isHrAdmin() || (
-        ownsExisting()
+        ownsExistingSafe()
         && !hrLocked()
         && isCurrentDay(resource.data.date)
         && (
@@ -222,13 +316,19 @@ service cloud.firestore {
 
     // ── Requests, leave & payroll (People & HR) ─────────────────────────────
     match /exceptionRequests/{id} {
-      allow read: if isHrAdmin() || ownsExisting() || (isSignedIn() && resource == null);
-      allow create: if isHrAdmin() || (ownsIncoming() && request.resource.data.status == 'pending');
-      allow update, delete: if isHrAdmin();
+      allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
+      allow list: if isHrAdmin() || ownsExisting();
+      allow create: if isSuperAdmin()
+        || (isHrAdmin() && !ownsIncoming())
+        || (ownsIncoming() && request.resource.data.status == 'pending');
+      // Prevent HR Admin from self-approving, self-rejecting, or deleting their own requests;
+      // HR's own exception/overtime requests require Super Admin approval.
+      allow update, delete: if isSuperAdmin() || (isHrAdmin() && !ownsExistingSafe());
     }
 
     match /payrollAdjustments/{id} {
-      allow read: if isHrAdmin() || ownsExisting() || (isSignedIn() && resource == null);
+      allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
+      allow list: if isHrAdmin() || ownsExisting();
       allow write: if isHrAdmin();
     }
 
@@ -238,16 +338,17 @@ service cloud.firestore {
 
     match /settings/{id} {
       allow read: if isSignedIn();
-      allow write: if isAdmin();
+      allow write: if isSuperAdmin() || (isHrAdmin() && id == 'hr');
     }
 
     match /holidays/{id} {
       allow read: if isSignedIn();
-      allow write: if isAdmin();
+      allow write: if isHrAdmin();
     }
 
     match /penalties/{id} {
-      allow read: if isHrAdmin() || ownsExisting() || (isSignedIn() && resource == null);
+      allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
+      allow list: if isHrAdmin() || ownsExisting();
       allow write: if isHrAdmin();
     }
 
@@ -256,14 +357,15 @@ service cloud.firestore {
     // (a) attach image ids right after creating, and (b) upload the stage-2 invoice
     // while the claim is "pending_invoice".
     match /reimbursements/{id} {
-      allow read: if isHrAdmin() || ownsExisting() || (isSignedIn() && resource == null);
+      allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
+      allow list: if isHrAdmin() || ownsExisting();
       allow create: if isHrAdmin() || (
         ownsIncoming()
         && request.resource.data.stage in ['pre_approval', 'review']
         && request.resource.data.get('approvedAmount', null) == null
       );
       allow update: if isHrAdmin() || (
-        ownsExisting()
+        ownsExistingSafe()
         && (
           (
             resource.data.stage in ['pre_approval', 'review']
@@ -284,7 +386,8 @@ service cloud.firestore {
 
     // Compressed image data URLs (≤ ~300 KB each, Firestore doc limit is 1 MiB).
     match /reimbursementAttachments/{id} {
-      allow read: if isHrAdmin() || ownsExisting() || (isSignedIn() && resource == null);
+      allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
+      allow list: if isHrAdmin() || ownsExisting();
       allow create: if isHrAdmin() || (
         ownsIncoming()
         && request.resource.data.dataUrl is string
@@ -297,16 +400,18 @@ service cloud.firestore {
     // ── Tasks, projects & chat (Work & Clients) ─────────────────────────────
     match /tasks/{id} {
       function isAssignedWorker(d) {
-        return (d.get('assignedTo', null) is list && request.auth.uid in d.assignedTo)
-          || (d.get('assignedTo', null) is string && request.auth.uid == d.assignedTo)
-          || (d.get('assignedWorkerIds', null) is list && request.auth.uid in d.assignedWorkerIds)
-          || (d.get('workerId', null) is string && request.auth.uid == d.workerId);
+        return d != null && (
+          (d.get('assignedTo', null) is list && request.auth.uid in d.get('assignedTo', []))
+          || (d.get('assignedTo', null) is string && request.auth.uid == d.get('assignedTo', ''))
+          || (d.get('assignedWorkerIds', null) is list && request.auth.uid in d.get('assignedWorkerIds', []))
+          || (d.get('workerId', null) is string && request.auth.uid == d.get('workerId', ''))
+        );
       }
 
       function isUnassignedTask(d) {
-        return (
-          !(d.get('assignedTo', null) is list && d.assignedTo.size() > 0)
-          && !(d.get('assignedTo', null) is string && d.assignedTo != '' && d.assignedTo != 'unassigned')
+        return d != null && (
+          !(d.get('assignedTo', null) is list && d.get('assignedTo', []).size() > 0)
+          && !(d.get('assignedTo', null) is string && d.get('assignedTo', '') != '' && d.get('assignedTo', '') != 'unassigned')
         );
       }
 
@@ -320,56 +425,211 @@ service cloud.firestore {
       }
 
       allow read: if isSignedIn();
-      allow create: if isOpsAdmin() || (
-        isSignedIn()
-        && request.resource.data.get('createdBy', '') == request.auth.uid
-        && request.resource.data.get('status', '') == 'assigned'
-      );
-      allow delete: if isOpsAdmin() || (
-        isSignedIn()
-        && resource.data.get('createdBy', '') == request.auth.uid
-      );
-      allow update: if isOpsAdmin() || (
-        isSignedIn()
-        && validWorkerTaskStatus()
-        && isAssignedWorker(resource.data)
-        && changedOnly([
-             'title', 'description', 'department', 'priority', 'status',
-             'assignedTo', 'assignedWorkerName', 'assignedWorkerIds',
-             'startDate', 'dueDate', 'photo', 'subtasks', 'projectId', 'projectName',
-             'startedAt', 'submittedForApprovalAt', 'updatedAt'
-           ])
-      );
+      allow create: if isSuperAdmin()
+        || (
+          isOpsAdmin()
+          && request.resource.data.get('createdBy', '') == request.auth.uid
+          && lowerStr(request.resource.data, 'createdByEmail') == authEmail()
+          && request.resource.data.get('assignedBy', '') == request.auth.uid
+          && lowerStr(request.resource.data, 'assignedByEmail') == authEmail()
+          && (
+            !nonEmptyString(request.resource.data, 'projectId')
+            || (
+              exists(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', '')))
+              && isOwnedProject(get(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', ''))).data)
+            )
+          )
+          && (
+            !nonEmptyString(request.resource.data, 'accountId')
+            || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
+          )
+        )
+        || (
+          isSignedIn()
+          && !isOpsAdmin()
+          && request.resource.data.get('createdBy', '') == request.auth.uid
+          && request.resource.data.get('status', '') == 'assigned'
+          && (!('createdByEmail' in request.resource.data) || lowerStr(request.resource.data, 'createdByEmail') == authEmail())
+          && (!('assignedBy' in request.resource.data) || request.resource.data.get('assignedBy', '') == request.auth.uid)
+          && (!('assignedByEmail' in request.resource.data) || lowerStr(request.resource.data, 'assignedByEmail') == authEmail())
+        );
+      allow delete: if isSuperAdmin()
+        || (isOpsAdmin() && isAmOwnedTask(resource.data))
+        || (
+          isSignedIn()
+          && !isOpsAdmin()
+          && resource.data.get('createdBy', '') == request.auth.uid
+        );
+      allow update: if isSuperAdmin()
+        || (
+          isOpsAdmin()
+          && isAmOwnedTask(resource.data)
+          && lowerStr(request.resource.data, 'createdByEmail') == lowerStr(resource.data, 'createdByEmail')
+          && (
+            request.resource.data.get('projectId', null) == resource.data.get('projectId', null)
+            || !nonEmptyString(request.resource.data, 'projectId')
+            || (
+              exists(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', '')))
+              && isOwnedProject(get(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', ''))).data)
+            )
+          )
+          && (
+            request.resource.data.get('accountId', null) == resource.data.get('accountId', null)
+            || !nonEmptyString(request.resource.data, 'accountId')
+            || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
+          )
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'assignedBy', 'assignedByEmail', 'assignedByName', 'assignedByRole',
+              'assignedAt', 'assignmentHistory'
+            ])
+            || (
+              request.resource.data.get('assignedBy', '') == request.auth.uid
+              && lowerStr(request.resource.data, 'assignedByEmail') == authEmail()
+            )
+          )
+        )
+        || (
+          isSignedIn()
+          && validWorkerTaskStatus()
+          && isAssignedWorker(resource.data)
+          && (
+            !isOpsAdmin()
+            || (
+              request.resource.data.get('projectId', null) == resource.data.get('projectId', null)
+              && request.resource.data.get('accountId', null) == resource.data.get('accountId', null)
+            )
+          )
+          && changedOnly([
+               'title', 'description', 'department', 'priority', 'status',
+               'assignedTo', 'assignedWorkerName', 'assignedWorkerIds',
+               'assignedBy', 'assignedByEmail', 'assignedByName', 'assignedByRole',
+               'assignedAt', 'assignmentHistory',
+               'startDate', 'dueDate', 'photo', 'subtasks', 'projectId', 'projectName',
+               'accountId', 'accountName',
+               'startedAt', 'submittedForApprovalAt', 'updatedAt'
+             ])
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'assignedBy', 'assignedByEmail', 'assignedByName', 'assignedByRole',
+              'assignedAt', 'assignmentHistory'
+            ])
+            || (
+              request.resource.data.get('assignedBy', '') == request.auth.uid
+              && lowerStr(request.resource.data, 'assignedByEmail') == authEmail()
+            )
+          )
+        );
 
       match /messages/{msgId} {
+        function isAmOwnedTaskOrProjectChat() {
+          return (
+            exists(/databases/$(database)/documents/tasks/$(id))
+            && isAmOwnedTask(get(/databases/$(database)/documents/tasks/$(id)).data)
+          ) || (
+            id.size() > 8
+            && id[0:8] == 'project_'
+            && exists(/databases/$(database)/documents/projects/$(id[8:id.size()]))
+            && isOwnedProject(get(/databases/$(database)/documents/projects/$(id[8:id.size()])).data)
+          );
+        }
+
         allow read: if isSignedIn();
-        allow create: if isSignedIn();
-        allow update, delete: if isOpsAdmin();
+        allow create: if isSuperAdmin()
+          || (isOpsAdmin() && isAmOwnedTaskOrProjectChat())
+          || (
+            isOpsAdmin()
+            && exists(/databases/$(database)/documents/tasks/$(id))
+            && isAssignedWorker(get(/databases/$(database)/documents/tasks/$(id)).data)
+          )
+          || (isSignedIn() && !isOpsAdmin());
+        allow update, delete: if isSuperAdmin()
+          || (isOpsAdmin() && isAmOwnedTaskOrProjectChat());
       }
     }
 
     match /projects/{id} {
       allow read: if isSignedIn();
-      allow create, delete: if isOpsAdmin();
-      allow update: if isOpsAdmin() || (
-        isSignedIn()
-        && changedOnly(['lastMessageAt', 'lastMessageText', 'lastMessageSender', 'updatedAt'])
-      );
+      allow create: if isSuperAdmin()
+        || (
+          isOpsAdmin()
+          && lowerStr(request.resource.data, 'accountManagerEmail') == authEmail()
+          && lowerStr(request.resource.data, 'createdByEmail') == authEmail()
+          && (
+            !nonEmptyString(request.resource.data, 'accountId')
+            || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
+          )
+        );
+      allow delete: if isSuperAdmin() || (isOpsAdmin() && isOwnedProject(resource.data));
+      allow update: if isSuperAdmin()
+        || (
+          isOpsAdmin()
+          && isOwnedProject(resource.data)
+          && isOwnedProject(request.resource.data)
+          && lowerStr(request.resource.data, 'createdByEmail') == lowerStr(resource.data, 'createdByEmail')
+          && (
+            request.resource.data.get('accountId', null) == resource.data.get('accountId', null)
+            || !nonEmptyString(request.resource.data, 'accountId')
+            || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
+          )
+        )
+        || (
+          isOpsAdmin()
+          && isUnassignedProject(resource.data)
+          && isOwnedProject(request.resource.data)
+          && changedOnly(['accountId', 'accountManagerEmail', 'accountManagerName', 'updatedAt'])
+          && (
+            !nonEmptyString(request.resource.data, 'accountId')
+            || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
+          )
+        )
+        || (
+          isSignedIn()
+          && !isOpsAdmin()
+          && changedOnly(['lastMessageAt', 'lastMessageText', 'lastMessageSender', 'updatedAt'])
+        );
 
       match /messages/{msgId} {
         allow read: if isSignedIn();
-        allow create: if isSignedIn();
-        allow update, delete: if isOpsAdmin();
+        allow create: if isSuperAdmin()
+          || (isOpsAdmin() && exists(/databases/$(database)/documents/projects/$(id)) && isOwnedProject(get(/databases/$(database)/documents/projects/$(id)).data))
+          || (isSignedIn() && !isOpsAdmin());
+        allow update, delete: if isSuperAdmin()
+          || (isOpsAdmin() && exists(/databases/$(database)/documents/projects/$(id)) && isOwnedProject(get(/databases/$(database)/documents/projects/$(id)).data));
       }
     }
 
+    // ── Account Manager Workspaces (Work & Clients) ─────────────────────────
+    match /workspaceAccounts/{accountId} {
+      // Split get/list so Firestore's query prover validates `where("ownerEmail", "==", email)`
+      // (direct property equality without `.lower()` / `.get()`).
+      allow get: if isSuperAdmin() || (isOpsAdmin() && (resource == null || lowerStr(resource.data, 'ownerEmail') == authEmail()));
+      allow list: if isSuperAdmin() || (isOpsAdmin() && resource.data.ownerEmail == authEmail());
+      allow create: if isSuperAdmin() || (
+        isOpsAdmin()
+        && nonEmptyString(request.resource.data, 'name')
+        && request.resource.data.ownerEmail == authEmail()
+        && lowerStr(request.resource.data, 'createdByEmail') == authEmail()
+      );
+      allow update: if isSuperAdmin() || (
+        isOpsAdmin()
+        && lowerStr(resource.data, 'ownerEmail') == authEmail()
+        && lowerStr(request.resource.data, 'ownerEmail') == lowerStr(resource.data, 'ownerEmail')
+        && lowerStr(request.resource.data, 'createdByEmail') == lowerStr(resource.data, 'createdByEmail')
+      );
+      allow delete: if isSuperAdmin() || (
+        isOpsAdmin()
+        && lowerStr(resource.data, 'ownerEmail') == authEmail()
+      );
+    }
+
     match /submissions/{id} {
-      allow read, write: if isOpsAdmin();
+      allow read, write: if isSuperAdmin();
     }
 
     match /alerts/{id} {
       allow read: if isSignedIn();
-      // Admins can create any alert; workers can only create non-penalty task schedule notifications.
+      // Admins can create alerts; workers can only create non-penalty task schedule notifications.
       allow create: if isAdmin() || (
         isSignedIn()
         && request.resource.data.get('type', '') == 'schedule'
@@ -377,37 +637,45 @@ service cloud.firestore {
         && request.resource.data.get('hasPenalty', false) == false
         && !('penaltyApplied' in request.resource.data)
       );
-      allow delete: if isAdmin();
-      // Workers can only mark their own alerts as read (cannot tamper with message or penalty fields).
-      allow update: if isAdmin() || (
-        isSignedIn()
-        && resource.data.get('recipients', null) is list
-        && request.auth.uid in resource.data.recipients
-        && changedOnly(['isRead', 'readBy'])
-      );
+      allow delete: if isSuperAdmin() || isHrAdmin();
+      // Only Super/HR Admins can update arbitrary alerts; ops_admin may only update their own
+      // push subscription fallback doc; workers can only mark their own alerts as read.
+      allow update: if isSuperAdmin()
+        || isHrAdmin()
+        || (isOpsAdmin() && id == 'admin_push_' + request.auth.uid)
+        || (
+          isSignedIn()
+          && resource.data.get('recipients', null) is list
+          && request.auth.uid in resource.data.get('recipients', [])
+          && changedOnly(['isRead', 'readBy'])
+        );
     }
 
     match /chatNotifications/{notifId} {
       allow create: if isSignedIn();
-      allow read: if isOpsAdmin() || isHrAdmin()
-        || (isSignedIn() && resource.data.get('recipientUid', null) == request.auth.uid);
-      allow update: if isOpsAdmin()
+      allow get: if isOpsAdmin() || isHrAdmin()
+        || (isSignedIn() && (resource == null || resource.data.get('recipientUid', null) == request.auth.uid));
+      allow list: if isOpsAdmin() || isHrAdmin()
+        || (isSignedIn() && resource.data.recipientUid == request.auth.uid);
+      allow update: if isSuperAdmin()
+        || (isOpsAdmin() && changedOnly(['isRead']))
         || (
           isSignedIn()
           && resource.data.get('recipientUid', null) == request.auth.uid
           && changedOnly(['isRead'])
         );
-      allow delete: if isOpsAdmin() || isHrAdmin();
+      allow delete: if isSuperAdmin() || isHrAdmin();
     }
 
     match /adminNotifications/{id} {
       allow create: if isSignedIn();
+      // Direct `resource.data.targetRoles` required by Firestore query prover for `array-contains` queries.
       allow list: if isSuperAdmin()
         || (isOpsAdmin() && resource.data.targetRoles is list && 'ops_admin' in resource.data.targetRoles)
         || (isHrAdmin() && resource.data.targetRoles is list && 'hr_admin' in resource.data.targetRoles);
       allow get: if isSuperAdmin()
-        || (isOpsAdmin() && resource != null && resource.data.targetRoles is list && 'ops_admin' in resource.data.targetRoles)
-        || (isHrAdmin() && resource != null && resource.data.targetRoles is list && 'hr_admin' in resource.data.targetRoles)
+        || (isOpsAdmin() && resource != null && resource.data.get('targetRoles', null) is list && 'ops_admin' in resource.data.get('targetRoles', []))
+        || (isHrAdmin() && resource != null && resource.data.get('targetRoles', null) is list && 'hr_admin' in resource.data.get('targetRoles', []))
         || (
           isSignedIn() && (
             id.matches('^shift_[a-z_]+_' + request.auth.uid + '_.*$')
@@ -415,8 +683,8 @@ service cloud.firestore {
           )
         );
       allow update: if isSuperAdmin()
-        || (isOpsAdmin() && resource.data.targetRoles is list && 'ops_admin' in resource.data.targetRoles)
-        || (isHrAdmin() && resource.data.targetRoles is list && 'hr_admin' in resource.data.targetRoles);
+        || (isOpsAdmin() && resource.data.get('targetRoles', null) is list && 'ops_admin' in resource.data.get('targetRoles', []) && changedOnly(['readBy']))
+        || (isHrAdmin() && resource.data.get('targetRoles', null) is list && 'hr_admin' in resource.data.get('targetRoles', []));
       allow delete: if isSuperAdmin() || isHrAdmin();
     }
 

@@ -48,6 +48,7 @@ const adminAiContext = await import("../src/lib/server/adminAiContext.ts");
 const adminAiLocal = await import("../src/lib/server/adminAiLocal.ts");
 const adminAiHandler = await import("../src/lib/server/adminAiHandler.ts");
 const cairoTime = await import("../src/lib/admin/cairoTime.ts");
+const navMod = await import("../src/lib/admin/nav.ts");
 
 let passed = 0;
 const failures: string[] = [];
@@ -132,14 +133,18 @@ function createMockFirestore(docs: Record<string, Record<string, unknown>>) {
 }
 
 const TOKEN_SUPER = "tok_super_admin_valid_1234567890";
-const TOKEN_OPS = "tok_ops_admin_valid_1234567890";
+const TOKEN_OPS_DOAA = "tok_ops_doaa_valid_1234567890";
+const TOKEN_OPS_GLORIA = "tok_ops_gloria_valid_1234567890";
+const TOKEN_REMOVED_MAYA = "tok_removed_maya_1234567890";
 const TOKEN_HR = "tok_hr_admin_valid_1234567890";
 const TOKEN_WORKER = "tok_regular_worker_valid_1234567890";
 const TOKEN_BAD = "tok_invalid_token_1234567890";
 
 const ACCOUNTS = {
   [TOKEN_SUPER]: { localId: "uid_super", email: "admin@mft.com" },
-  [TOKEN_OPS]: { localId: "uid_ops", email: "mayamahmoud@mft.com" },
+  [TOKEN_OPS_DOAA]: { localId: "uid_ops_doaa", email: "doaa@mft.com" },
+  [TOKEN_OPS_GLORIA]: { localId: "uid_ops_gloria", email: "gloria@mft.com" },
+  [TOKEN_REMOVED_MAYA]: { localId: "uid_removed_maya", email: "mayamahmoud@mft.com" },
   [TOKEN_HR]: { localId: "uid_hr", email: "hr@mft.com" },
   [TOKEN_WORKER]: { localId: "uid_worker", email: "sara.worker@mft.com" },
 };
@@ -173,13 +178,48 @@ const SAMPLE_DOCS: Record<string, Record<string, unknown>> = {
     role: "specialist",
     status: "pending",
   },
-  "projects/p1": { name: "ARC Launch", clientName: "ARC Motors", status: "active" },
+  "projects/p1": {
+    name: "ARC Launch",
+    clientName: "ARC Motors",
+    status: "active",
+    accountId: "acc1",
+    accountManagerEmail: "doaa@mft.com",
+    accountManagerName: "Doaa",
+  },
+  "projects/p2": {
+    name: "Cairo Reels",
+    clientName: "Cairo Coffee",
+    status: "active",
+    accountId: "acc2",
+    accountManagerEmail: "gloria@mft.com",
+    accountManagerName: "Gloria",
+  },
+  "workspaceAccounts/acc1": {
+    name: "ARC Motors",
+    ownerEmail: "doaa@mft.com",
+    ownerName: "Doaa",
+    status: "active",
+    priority: "high",
+    linkedProjectIds: ["p1"],
+  },
+  "workspaceAccounts/acc2": {
+    name: "Cairo Coffee",
+    ownerEmail: "gloria@mft.com",
+    ownerName: "Gloria",
+    status: "active",
+    priority: "normal",
+    linkedProjectIds: ["p2"],
+  },
   "tasks/t1": {
     title: "Finalize landing page",
     status: "pending-approval",
     assignedTo: "w1",
     assignedWorkerName: "Ahmed Ali",
+    assignedByName: "Doaa",
+    assignedByEmail: "doaa@mft.com",
+    projectId: "p1",
     projectName: "ARC Launch",
+    accountId: "acc1",
     dueDate: "2026-11-24",
   },
   "tasks/t2": {
@@ -187,8 +227,22 @@ const SAMPLE_DOCS: Record<string, Record<string, unknown>> = {
     status: "in-progress",
     assignedTo: "w2",
     assignedWorkerName: "Mona Hassan",
+    projectId: "p1",
     projectName: "ARC Launch",
+    accountId: "acc1",
     dueDate: "2026-11-20",
+  },
+  "tasks/t3": {
+    title: "Shoot Gloria coffee reel",
+    status: "pending-approval",
+    assignedTo: "w2",
+    assignedWorkerName: "Mona Hassan",
+    assignedByName: "Gloria",
+    assignedByEmail: "gloria@mft.com",
+    projectId: "p2",
+    projectName: "Cairo Reels",
+    accountId: "acc2",
+    dueDate: "2026-11-22",
   },
   "submissions/sub1": { name: "Karim Client", company: "Nile Co", service: "branding", status: "new" },
   "settings/client_portals_v1": {
@@ -257,24 +311,49 @@ await test("401 on missing or invalid Firebase ID token", async () => {
   assert.equal(rBad.status, 401);
 });
 
-await test("403 on valid non-admin worker token (NEVER defaults to super_admin!)", async () => {
+await test("403 on valid non-admin worker & removed mayamahmoud@mft.com tokens (NEVER defaults to super_admin!)", async () => {
   const mockFetch = createAuthMockFetch(ACCOUNTS);
-  const rPost = await adminAiHandler.handleAdminAiPost(
-    `Bearer ${TOKEN_WORKER}`,
-    { message: "Give me studio briefing" },
-    { fetchImpl: mockFetch, env: {} },
-  );
-  assert.equal(rPost.status, 403);
+  for (const deniedToken of [TOKEN_WORKER, TOKEN_REMOVED_MAYA]) {
+    const rPost = await adminAiHandler.handleAdminAiPost(
+      `Bearer ${deniedToken}`,
+      { message: "Give me studio briefing" },
+      { fetchImpl: mockFetch, env: {} },
+    );
+    assert.equal(rPost.status, 403);
 
-  const rGet = await adminAiHandler.handleAdminAiGet(`Bearer ${TOKEN_WORKER}`, { fetchImpl: mockFetch, env: {} });
-  assert.equal(rGet.status, 403);
+    const rGet = await adminAiHandler.handleAdminAiGet(`Bearer ${deniedToken}`, { fetchImpl: mockFetch, env: {} });
+    assert.equal(rGet.status, 403);
+  }
 });
 
-await test("Strict role resolution supports default emails, custom claims, and env allowlists", () => {
+await test("Strict role resolution accepts doaa@mft.com & gloria@mft.com as ops_admin, rejects mayamahmoud@mft.com, & supports claims/env", async () => {
   assert.equal(adminAiAuth.resolveStrictAdminRole("admin@mft.com"), "super_admin");
-  assert.equal(adminAiAuth.resolveStrictAdminRole("mayamahmoud@mft.com"), "ops_admin");
+  assert.equal(adminAiAuth.resolveStrictAdminRole("doaa@mft.com"), "ops_admin");
+  assert.equal(adminAiAuth.resolveStrictAdminRole("gloria@mft.com"), "ops_admin");
+  assert.equal(adminAiAuth.resolveStrictAdminRole("DOAA@MFT.COM"), "ops_admin");
+  assert.equal(adminAiAuth.resolveStrictAdminRole("GLORIA@MFT.COM"), "ops_admin");
+  assert.equal(adminAiAuth.resolveStrictAdminRole("mayamahmoud@mft.com"), null);
   assert.equal(adminAiAuth.resolveStrictAdminRole("hr@mft.com"), "hr_admin");
   assert.equal(adminAiAuth.resolveStrictAdminRole("random.worker@mft.com"), null);
+  assert.equal(navMod.ADMIN_ACCOUNTS["doaa@mft.com"], "ops_admin");
+  assert.equal(navMod.ADMIN_ACCOUNTS["gloria@mft.com"], "ops_admin");
+  assert.equal(navMod.ADMIN_ACCOUNTS["mayamahmoud@mft.com"], undefined);
+  assert.deepEqual([...navMod.ACCOUNT_MANAGER_EMAILS], ["doaa@mft.com", "gloria@mft.com"]);
+
+  // AM-1: Strict client-side resolveAdminRole MUST NEVER default unknown/removed emails to super_admin
+  assert.equal(navMod.resolveAdminRole("mayamahmoud@mft.com"), null);
+  assert.equal(navMod.resolveAdminRole("worker@mft.com"), null);
+  assert.equal(navMod.resolveAdminRole(""), null);
+  assert.equal(navMod.resolveAdminRole(null), null);
+  assert.equal(navMod.resolveAdminRole("doaa@mft.com"), "ops_admin");
+  assert.equal(navMod.resolveAdminRole("GLORIA@MFT.COM"), "ops_admin");
+  assert.equal(navMod.resolveAdminRole("hr@mft.com"), "hr_admin");
+  assert.equal(navMod.resolveAdminRole("admin@mft.com"), "super_admin");
+  assert.equal(navMod.resolveAdminRole("custom.super@mft.com", { admin: true }), "super_admin");
+  assert.equal(navMod.resolveAdminRole("custom.super@mft.com", { role: "super_admin" }), "super_admin");
+  assert.equal(navMod.resolveAdminRole("custom.ops@mft.com", { role: "ops_admin" }), "ops_admin");
+  assert.equal(navMod.resolveAdminRole("custom.hr@mft.com", { role: "hr_admin" }), "hr_admin");
+  assert.equal(navMod.resolveAdminRole("worker@mft.com", { role: "worker" }), null);
   assert.equal(
     adminAiAuth.resolveStrictAdminRole("custom.hr@mft.com", JSON.stringify({ role: "hr_admin" })),
     "hr_admin",
@@ -283,39 +362,93 @@ await test("Strict role resolution supports default emails, custom claims, and e
     adminAiAuth.resolveStrictAdminRole("extra.ops@mft.com", null, { ADMIN_OPS_EMAILS: "extra.ops@mft.com" }),
     "ops_admin",
   );
+
+  // End-to-end auth check: both Doaa and Gloria authenticate as ops_admin and stay blocked from HR data
+  const mockFetch = createAuthMockFetch(ACCOUNTS);
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const limiter = new adminAiHandler.AdminAiRateLimiter();
+  for (const opsTok of [TOKEN_OPS_DOAA, TOKEN_OPS_GLORIA]) {
+    const rGet = await adminAiHandler.handleAdminAiGet(`Bearer ${opsTok}`, { fetchImpl: mockFetch, env: {} });
+    assert.equal(rGet.status, 200);
+    assert.equal(rGet.body.role, "ops_admin");
+
+    const rPost = await adminAiHandler.handleAdminAiPost(
+      `Bearer ${opsTok}`,
+      { message: "Who is late today and what is payroll?", pathname: "/admin/projects" },
+      { fetchImpl: mockFetch, firestore: mockDb.client, env: {}, rateLimiter: limiter, nowMs: NOW_MS },
+    );
+    assert.equal(rPost.status, 200);
+    assert.match(String(rPost.body.reply), /ops_admin|restricted/i);
+  }
 });
 
 console.log("\n[2] Role isolation (ops_admin vs hr_admin vs super_admin)");
 
-await test("ops_admin never fetches HR collections, never sees hourlyRate/salary, and strips HR hrefs & drafts", async () => {
+await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips submissions/portals/HR, and allows ONLY /admin/workspace hrefs", async () => {
   const mockDb = createMockFirestore(SAMPLE_DOCS);
   const ctx = await adminAiContext.loadAdminAiContext({
     role: "ops_admin",
-    pathname: "/admin/projects",
+    actorEmail: "doaa@mft.com",
+    pathname: "/admin/workspace",
     firestore: mockDb.client,
     nowMs: NOW_MS,
   });
 
-  assert.ok(ctx.ops, "ops_admin should receive Ops snapshot");
+  assert.ok(ctx.ops, "ops_admin should receive scoped My Workspace snapshot");
+  assert.equal(ctx.ops!.workspaceAccountsTotal, 1, "Doaa must ONLY see her own account (not Gloria's)");
+  assert.equal(ctx.ops!.workspaceAccounts[0].name, "ARC Motors");
+  assert.equal(ctx.ops!.workspaceAccounts[0].ownerName, "Doaa");
+  assert.equal(ctx.ops!.projectsTotal, 1, "Doaa must ONLY see her own project (not Gloria's)");
+  assert.equal(ctx.ops!.activeProjects.length, 1);
+  assert.equal(ctx.ops!.activeProjects[0].id, "p1");
+  assert.equal(ctx.ops!.pendingApprovalTasks.length, 1, "Doaa must ONLY see her own pending review task");
+  assert.equal(ctx.ops!.pendingApprovalTasks[0].assignedBy, "Doaa");
+  assert.equal(ctx.ops!.newSubmissionsCount, 0, "ops_admin must NOT see submissions");
+  assert.equal(ctx.ops!.clientPortalsCount, 0, "ops_admin must NOT see client portals");
   assert.equal(ctx.hr, undefined, "ops_admin MUST NOT receive HR snapshot");
   assert.equal(ctx.recentActivity, undefined, "ops_admin MUST NOT receive activityLog");
   assert.equal(mockDb.queriedCollections.includes("workSessions"), false);
   assert.equal(mockDb.queriedCollections.includes("exceptionRequests"), false);
   assert.equal(mockDb.queriedCollections.includes("reimbursements"), false);
+  assert.equal(mockDb.queriedCollections.includes("submissions"), false);
+  assert.equal(mockDb.fetchedDocs.includes("settings/client_portals_v1"), false);
 
   const serialized = adminAiContext.serializeAdminContext(ctx);
   assert.equal(serialized.includes("hourlyRate"), false);
   assert.equal(serialized.includes("25000"), false);
+  assert.equal(serialized.includes("Cairo Coffee"), false, "Gloria's account MUST NEVER appear in Doaa's context");
+  assert.equal(serialized.includes("Cairo Reels"), false, "Gloria's project MUST NEVER appear in Doaa's context");
+  assert.equal(serialized.includes("Shoot Gloria"), false, "Gloria's task MUST NEVER appear in Doaa's context");
+
+  // Verify symmetric isolation for Gloria
+  const gloriaDb = createMockFirestore(SAMPLE_DOCS);
+  const gloriaCtx = await adminAiContext.loadAdminAiContext({
+    role: "ops_admin",
+    actorEmail: "gloria@mft.com",
+    pathname: "/admin/workspace",
+    firestore: gloriaDb.client,
+    nowMs: NOW_MS,
+  });
+  assert.equal(gloriaCtx.ops!.workspaceAccountsTotal, 1);
+  assert.equal(gloriaCtx.ops!.workspaceAccounts[0].name, "Cairo Coffee");
+  assert.equal(gloriaCtx.ops!.activeProjects[0].id, "p2");
+  const gloriaSerialized = adminAiContext.serializeAdminContext(gloriaCtx);
+  assert.equal(gloriaSerialized.includes("ARC Motors"), false, "Doaa's account MUST NEVER appear in Gloria's context");
+  assert.equal(gloriaSerialized.includes("ARC Launch"), false, "Doaa's project MUST NEVER appear in Gloria's context");
 
   // Role-boundary denial on HR query
   const localHrAttempt = adminAiLocal.runAdminAiLocal("Who is late today and what is payroll?", ctx);
   assert.match(localHrAttempt.reply, /ops_admin|restricted/i);
   assert.equal(localHrAttempt.draft, null);
 
-  // Action & draft sanitizers block HR paths & HR drafts for ops_admin
+  // Action & draft sanitizers allow ONLY /admin/workspace hrefs for ops_admin
   const filteredActions = adminAiLocal.sanitizeAdminAiActions(
     [
-      { label: "Projects", href: "/admin/projects" },
+      { label: "Workspace Projects", href: "/admin/workspace?tab=projects" },
+      { label: "Studio Projects", href: "/admin/projects" },
+      { label: "Studio Tasks", href: "/admin/tasks" },
+      { label: "Submissions", href: "/admin/submissions" },
+      { label: "Client Portal", href: "/admin/client-portal" },
       { label: "HR Secret", href: "/admin/hr" },
       { label: "Exceptions", href: "/admin/exceptions?status=pending" },
       { label: "Evil", href: "https://evil.example/phish" },
@@ -324,7 +457,7 @@ await test("ops_admin never fetches HR collections, never sees hourlyRate/salary
   );
   assert.deepEqual(
     filteredActions.map((a) => a.href),
-    ["/admin/projects"],
+    ["/admin/workspace?tab=projects"],
   );
   assert.equal(
     adminAiLocal.sanitizeAdminAiDraft(
@@ -334,13 +467,22 @@ await test("ops_admin never fetches HR collections, never sees hourlyRate/salary
     ),
     null,
   );
-  assert.ok(
-    adminAiLocal.sanitizeAdminAiDraft(
-      { type: "create_task", title: "Ship hero", description: "Update copy", department: "design", priority: "high" },
-      "ops_admin",
-      ctx,
-    ),
+  // Creating a task draft with a foreign projectId (p2 owned by Gloria) MUST strip projectId!
+  const foreignProjDraft = adminAiLocal.sanitizeAdminAiDraft(
+    { type: "create_task", title: "Ship hero", description: "Update copy", department: "design", priority: "high", projectId: "p2" },
+    "ops_admin",
+    ctx,
   );
+  assert.ok(foreignProjDraft && foreignProjDraft.type === "create_task");
+  assert.equal(foreignProjDraft.projectId, undefined, "Foreign projectId MUST be stripped for ops_admin");
+
+  const ownProjDraft = adminAiLocal.sanitizeAdminAiDraft(
+    { type: "create_task", title: "Ship hero", description: "Update copy", department: "design", priority: "high", projectId: "p1" },
+    "ops_admin",
+    ctx,
+  );
+  assert.ok(ownProjDraft && ownProjDraft.type === "create_task");
+  assert.equal(ownProjDraft.projectId, "p1", "Own projectId should be preserved for ops_admin");
 });
 
 await test("hr_admin never fetches Ops/Client Portal collections and strips Ops hrefs & drafts", async () => {
@@ -355,6 +497,7 @@ await test("hr_admin never fetches Ops/Client Portal collections and strips Ops 
   assert.ok(ctx.hr, "hr_admin should receive HR snapshot");
   assert.equal(ctx.ops, undefined, "hr_admin MUST NOT receive Ops snapshot");
   assert.equal(mockDb.queriedCollections.includes("projects"), false);
+  assert.equal(mockDb.queriedCollections.includes("workspaceAccounts"), false);
   assert.equal(mockDb.queriedCollections.includes("tasks"), false);
   assert.equal(mockDb.queriedCollections.includes("submissions"), false);
   assert.equal(mockDb.fetchedDocs.includes("settings/client_portals_v1"), false);
@@ -756,6 +899,237 @@ await test("Per-UID rate limiter enforces 25 req/min and returns 429 on 26th req
   );
   assert.equal(r26.status, 429);
   assert.ok(r26.headers?.["Retry-After"]);
+});
+
+console.log("\n[6] Prompt-to-Task Creation (EN / AR / Franco-Arabic, Multi-Task Batch, LLM Fallback, Alias Sanitization & Role Isolation)");
+
+await test("Prompt-to-Task parser handles English single task with worker, project, account, urgent priority, Cairo tomorrow & inline subtasks", async () => {
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const ctx = await adminAiContext.loadAdminAiContext({
+    role: "super_admin",
+    pathname: "/admin/tasks",
+    firestore: mockDb.client,
+    nowMs: NOW_MS, // 2026-11-26 14:00 Cairo
+  });
+
+  const res = adminAiLocal.runAdminAiLocal(
+    "Create an urgent task for Ahmed Ali on ARC Launch due tomorrow: Build checkout funnel. subtasks: wireframe, API wiring, QA review",
+    ctx,
+  );
+  assert.ok(res.draft && res.draft.type === "create_task", "Expected single create_task draft");
+  assert.equal(res.drafts?.length, 1);
+  assert.deepEqual(res.draft.workerIds, ["w1"]);
+  assert.deepEqual(res.draft.assignedWorkerNames, ["Ahmed Ali"]);
+  assert.equal(res.draft.projectId, "p1");
+  assert.equal(res.draft.projectName, "ARC Launch");
+  assert.equal(res.draft.accountId, "acc1");
+  assert.equal(res.draft.priority, "urgent");
+  assert.equal(res.draft.dueDate, "2026-11-27");
+  assert.equal(res.draft.department, "development");
+  assert.deepEqual(res.draft.subtasks, ["wireframe", "API wiring", "QA review"]);
+});
+
+await test("Prompt-to-Task parser handles Arabic & Franco-Arabic prompts accurately", async () => {
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const ctx = await adminAiContext.loadAdminAiContext({
+    role: "ops_admin",
+    actorEmail: "doaa@mft.com",
+    pathname: "/admin/workspace",
+    firestore: mockDb.client,
+    nowMs: NOW_MS, // 2026-11-26 Cairo
+  });
+
+  const arRes = adminAiLocal.runAdminAiLocal(
+    "اعمل تاسك عاجل لـ Mona على مشروع ARC Launch بكرة: تصميم بوستات مايو",
+    ctx,
+  );
+  assert.ok(arRes.draft && arRes.draft.type === "create_task");
+  assert.deepEqual(arRes.draft.workerIds, ["w2"]);
+  assert.equal(arRes.draft.projectId, "p1");
+  assert.equal(arRes.draft.accountId, "acc1");
+  assert.equal(arRes.draft.priority, "urgent");
+  assert.equal(arRes.draft.dueDate, "2026-11-27");
+  assert.equal(arRes.draft.department, "design");
+  assert.match(arRes.draft.title, /تصميم بوستات مايو/);
+
+  const francoRes = adminAiLocal.runAdminAiLocal(
+    "e3mel task l Ahmed 3an ARC Launch bokra: Fix mobile navbar",
+    ctx,
+  );
+  assert.ok(francoRes.draft && francoRes.draft.type === "create_task");
+  assert.deepEqual(francoRes.draft.workerIds, ["w1"]);
+  assert.equal(francoRes.draft.projectId, "p1");
+  assert.equal(francoRes.draft.dueDate, "2026-11-27");
+  assert.match(francoRes.draft.title, /Fix mobile navbar/i);
+});
+
+await test("Multi-task batch prompt generates multiple create_task drafts inheriting shared project & dueDate", async () => {
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const ctx = await adminAiContext.loadAdminAiContext({
+    role: "super_admin",
+    pathname: "/admin/projects",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+
+  const batchRes = adminAiLocal.runAdminAiLocal(
+    "Create 3 tasks for ARC Launch due 2026-12-05:\n1. Design hero banner for Mona\n2. Build landing page for Ahmed\n3. Run Meta ads campaign",
+    ctx,
+  );
+  assert.equal(batchRes.drafts?.length, 3, `Expected 3 task drafts, got ${batchRes.drafts?.length}`);
+  const d0 = batchRes.drafts![0];
+  const d1 = batchRes.drafts![1];
+  const d2 = batchRes.drafts![2];
+  assert.equal(d0.type, "create_task");
+  assert.equal(d1.type, "create_task");
+  assert.equal(d2.type, "create_task");
+  if (d0.type === "create_task" && d1.type === "create_task" && d2.type === "create_task") {
+    assert.deepEqual(d0.workerIds, ["w2"]);
+    assert.equal(d0.department, "design");
+    assert.equal(d0.projectId, "p1");
+    assert.equal(d0.dueDate, "2026-12-05");
+
+    assert.deepEqual(d1.workerIds, ["w1"]);
+    assert.equal(d1.department, "development");
+    assert.equal(d1.projectId, "p1");
+    assert.equal(d1.dueDate, "2026-12-05");
+
+    assert.equal(d2.department, "marketing");
+    assert.equal(d2.projectId, "p1");
+    assert.equal(d2.dueDate, "2026-12-05");
+  }
+});
+
+await test("External LLM fallback auto-attaches editable create_task draft(s) when LLM replies in prose without mft-actions JSON", async () => {
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const authMock = createAuthMockFetch(ACCOUNTS);
+  const limiter = new adminAiHandler.AdminAiRateLimiter();
+
+  const combinedFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("identitytoolkit.googleapis.com")) {
+      return authMock(input, init);
+    }
+    if (url.includes("generativelanguage.googleapis.com")) {
+      // Simulate an LLM that forgets the ```mft-actions``` block completely!
+      return makeJsonResponse(200, {
+        candidates: [{ content: { parts: [{ text: "Sure! I have prepared a task for Ahmed on ARC Launch due tomorrow." }] } }],
+      });
+    }
+    return makeJsonResponse(500, {});
+  };
+
+  const res = await adminAiHandler.handleAdminAiPost(
+    `Bearer ${TOKEN_OPS_DOAA}`,
+    {
+      message: "Create a high priority task for Ahmed on ARC Launch due tomorrow: Optimize hero images",
+      pathname: "/admin/workspace",
+    },
+    {
+      fetchImpl: combinedFetch,
+      firestore: mockDb.client,
+      env: { GEMINI_API_KEY: "AIzaSyMockStudioKey67890" },
+      rateLimiter: limiter,
+      nowMs: NOW_MS,
+    },
+  );
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.mode, "llm");
+  assert.equal(res.body.provider, "gemini");
+  assert.ok(res.body.draft && res.body.draft.type === "create_task", "LLM fallback MUST attach create_task draft");
+  assert.equal(res.body.drafts?.length, 1);
+  if (res.body.draft && res.body.draft.type === "create_task") {
+    assert.deepEqual(res.body.draft.workerIds, ["w1"]);
+    assert.equal(res.body.draft.projectId, "p1");
+    assert.equal(res.body.draft.priority, "high");
+    assert.equal(res.body.draft.dueDate, "2026-11-27");
+  }
+  // ops_admin actions MUST stay strictly scoped to /admin/workspace
+  const actions = Array.isArray(res.body.actions) ? res.body.actions : [];
+  assert.ok(actions.every((a) => a.href.startsWith("/admin/workspace")));
+});
+
+await test("Alias normalization & strict ops_admin isolation + hr_admin rejection for AI task creation", async () => {
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const doaaCtx = await adminAiContext.loadAdminAiContext({
+    role: "ops_admin",
+    actorEmail: "doaa@mft.com",
+    pathname: "/admin/workspace",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+
+  // LLM emits type/field aliases AND references Gloria's foreign project "Cairo Reels"
+  const normalized = adminAiLocal.sanitizeAdminAiDraft(
+    {
+      type: "task",
+      name: "Fix CTA button",
+      assignee: "Ahmed",
+      project: "Cairo Reels",
+      due: "tomorrow",
+      steps: ["Audit color contrast", "Deploy fix"],
+    },
+    "ops_admin",
+    doaaCtx,
+  );
+  assert.ok(normalized && normalized.type === "create_task");
+  assert.equal(normalized.title, "Fix CTA button");
+  assert.deepEqual(normalized.workerIds, ["w1"]);
+  assert.deepEqual(normalized.assignedWorkerNames, ["Ahmed Ali"]);
+  assert.equal(normalized.dueDate, "2026-11-27");
+  assert.deepEqual(normalized.subtasks, ["Audit color contrast", "Deploy fix"]);
+  assert.equal(normalized.projectId, undefined, "Gloria's project MUST be stripped for Doaa");
+  assert.equal(normalized.accountId, undefined, "Gloria's account MUST be stripped for Doaa");
+
+  // Also accept trailing ```json``` fenced blocks containing drafts[]
+  const jsonExtracted = aiGateway.extractMftActionsBlock(
+    'Done!\n```json\n{"drafts":[{"type":"new_task","name":"Banner A"},{"type":"add_task","name":"Banner B"}]}\n```',
+  );
+  assert.equal(jsonExtracted.cleanReply, "Done!");
+  assert.equal(jsonExtracted.parsed?.drafts?.length, 2);
+
+  // hr_admin MUST be rejected on EN, AR, and Franco-Arabic task-creation prompts
+  const hrCtx = await adminAiContext.loadAdminAiContext({
+    role: "hr_admin",
+    pathname: "/admin/hr",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+  for (const hrPrompt of [
+    "Create task for Mona on ARC Launch",
+    "اعمل تاسك لـ Ahmed بكرة",
+    "e3mel task l Mona",
+  ]) {
+    const denied = adminAiLocal.runAdminAiLocal(hrPrompt, hrCtx);
+    assert.equal(denied.draft, null, `hr_admin must NOT get a task draft for "${hrPrompt}"`);
+    assert.equal(denied.drafts?.length ?? 0, 0);
+    assert.match(denied.reply, /hr_admin|restricted/i);
+  }
+});
+
+await test("AdminAiDrawer.tsx supports 1-click single & batch task creation, real worker names, multi-picker & worker alerts", () => {
+  const drawerSrc = fs.readFileSync(
+    path.join(rootDir, "src/components/admin/AdminAiDrawer.tsx"),
+    "utf8",
+  );
+  assert.match(drawerSrc, /async function executeCreateTaskFromDraft/);
+  assert.match(drawerSrc, /function CreateTaskDraftCard/);
+  assert.match(drawerSrc, /function TaskDraftBatchBlock/);
+  assert.match(drawerSrc, /Create All \(\$\{remainingIndices\.length\}\) Tasks/);
+  assert.doesNotMatch(drawerSrc, /\$\{workerIds\.length\} assigned/, "Must store real worker names, never 'N assigned'");
+  assert.match(drawerSrc, /collection\(db, "alerts"\)/, "Must write real worker in-app alerts docs");
+  assert.match(drawerSrc, /sendExpoPushToWorkers/);
+  assert.match(drawerSrc, /buildTaskCreateAttribution/);
+  assert.match(drawerSrc, /sanitizeSubtasks/);
+  // Async picker hydration safety: preserves server-validated project/account/workerNames even if clicked before getDocs settle
+  assert.match(drawerSrc, /workerNamesById:\s*Record<string,\s*string>/);
+  assert.match(drawerSrc, /\{\s*id:\s*state\.projectId,\s*name:\s*state\.projectName \|\| ""\s*\}/);
+  assert.match(drawerSrc, /\{\s*id:\s*chosenAccountId,\s*name:\s*state\.accountName \|\| ""\s*\}/);
+  // Ensure executeCreateTaskFromDraft does NOT invoke confirmDialog (1-click execution)
+  const execFnMatch = drawerSrc.match(/async function executeCreateTaskFromDraft[\s\S]*?\n\}/);
+  assert.ok(execFnMatch, "executeCreateTaskFromDraft function must exist");
+  assert.doesNotMatch(execFnMatch![0], /confirmDialog/, "Task creation must execute in 1 click without double confirm popup");
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

@@ -9,7 +9,14 @@ import {
   subscribeAdminNotifications,
   type AdminNotificationDoc,
 } from "@/lib/adminNotifications";
-import { FILTERED_LINKS, getAdminRole, navigateTo, type AdminRole, type BadgeKey } from "@/lib/admin/nav";
+import {
+  FILTERED_LINKS,
+  navigateTo,
+  resolveAdminRole,
+  resolveHrefForRole,
+  type AdminRole,
+  type BadgeKey,
+} from "@/lib/admin/nav";
 import { toast } from "@/lib/admin/feedback";
 import { initSoundUnlock, playAdminSound } from "@/lib/admin/sound";
 
@@ -90,7 +97,9 @@ async function persistAdminPushSubscription(entry: StoredPushSubscription): Prom
   const u = auth.currentUser;
   if (!u) return false;
 
-  const role = getAdminRole(u.email);
+  const tokenResult = await u.getIdTokenResult().catch(() => null);
+  const role = resolveAdminRole(u.email, tokenResult?.claims);
+  if (!role) return false;
   const fallbackRef = doc(db, "alerts", `admin_push_${u.uid}`);
   const primaryRef = doc(db, "adminPushSubscriptions", u.uid);
   const existingPrimary = await getDoc(primaryRef).catch(() => null);
@@ -389,8 +398,10 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
     };
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
 
-    const canOps = role === "super_admin" || role === "ops_admin";
+    const isSuper = role === "super_admin";
+    const isOpsOnly = role === "ops_admin";
     const canHr = role === "super_admin" || role === "hr_admin";
+    const currentEmail = (auth.currentUser?.email || "").trim().toLowerCase();
 
     const set = (patch: Partial<AdminBadges>) =>
       setScopedBadges((cur) => ({
@@ -435,9 +446,127 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
       }
     };
 
+    // Ownership caches used to strictly isolate `ops_admin` badges & notifications to their own workspace
+    const ownedAccountIds = new Set<string>();
+    const ownedProjectIds = new Set<string>();
+    const ownedTaskIds = new Set<string>();
+    let accountsReady = false;
+    let projectsReady = false;
+    let tasksReady = false;
+    let latestRawAdminNotifs: AdminNotificationDoc[] = [];
+    let latestAdminNotifMeta = { ready: false, fromCache: true };
+    let latestRawChats: ChatNotification[] = [];
+    let latestChatsFromCache = true;
+    let latestTasksSnapDocs: Array<{
+      id: string;
+      status: string;
+      projectId: string;
+      accountId: string;
+      createdByEmail: string;
+      assignedByEmail: string;
+    }> = [];
+    let latestTasksFromCache = true;
+
+    const taskOwnedByAm = (t: {
+      projectId: string;
+      accountId: string;
+      createdByEmail: string;
+      assignedByEmail: string;
+    }) =>
+      Boolean(
+        (t.projectId && ownedProjectIds.has(t.projectId)) ||
+          (t.accountId && ownedAccountIds.has(t.accountId)) ||
+          (currentEmail && t.createdByEmail === currentEmail) ||
+          (currentEmail && t.assignedByEmail === currentEmail),
+      );
+
+    const recomputeOpsScopedStreams = () => {
+      if (!isOpsOnly) return;
+
+      ownedTaskIds.clear();
+      let pendingApprovalsCount = 0;
+      for (const t of latestTasksSnapDocs) {
+        if (taskOwnedByAm(t)) {
+          ownedTaskIds.add(t.id);
+          if (t.status === "pending-approval") pendingApprovalsCount += 1;
+        }
+      }
+      track("pendingApprovals", pendingApprovalsCount, undefined, latestTasksFromCache);
+
+      const scopedChats = latestRawChats.filter((n) => {
+        const nAny = n as ChatNotification & { projectId?: string };
+        const projId =
+          nAny.projectId ||
+          (typeof n.taskId === "string" && n.taskId.startsWith("project:")
+            ? n.taskId.slice("project:".length)
+            : null);
+        if (projId) return ownedProjectIds.has(projId);
+        if (n.taskId) return ownedTaskIds.has(n.taskId);
+        return false;
+      });
+      track("unreadChats", scopedChats.length, { chatNotifications: scopedChats }, latestChatsFromCache);
+
+      const currentUid = auth.currentUser?.uid || currentEmail || "admin";
+      const scopedAdminNotifs = latestRawAdminNotifs
+        .filter((ev) => {
+          if (ev.category === "client" || ev.category === "hr") return false;
+          if (Array.isArray(ev.targetEmails) && ev.targetEmails.length > 0) {
+            const allowed = ev.targetEmails.map((e) => e.trim().toLowerCase());
+            if (!currentEmail || !allowed.includes(currentEmail)) return false;
+          }
+          if (ev.projectId) return ownedProjectIds.has(ev.projectId);
+          if (ev.taskId) return ownedTaskIds.has(ev.taskId);
+          if (ev.actorUid && auth.currentUser?.uid && ev.actorUid === auth.currentUser.uid) return true;
+          return false;
+        })
+        .map((ev) => ({ ...ev, href: resolveHrefForRole(ev.href || "/admin/workspace", role) }));
+
+      const unread = scopedAdminNotifs.filter(
+        (n) => !Array.isArray(n.readBy) || !n.readBy.includes(currentUid),
+      );
+      // Wait for ALL ownership sets (accounts, projects, tasks) + settled server adminNotifications
+      // before locking the initial baseline so out-of-order hydration never fires a false toast burst.
+      const opsOwnershipReady = accountsReady && projectsReady && tasksReady;
+      if (seenNotifIds.current === null) {
+        if (opsOwnershipReady && latestAdminNotifMeta.ready && !latestAdminNotifMeta.fromCache) {
+          seenNotifIds.current = new Set(scopedAdminNotifs.map((i) => i.id));
+        }
+      } else if (opsOwnershipReady && !latestAdminNotifMeta.fromCache) {
+        for (const item of scopedAdminNotifs) {
+          if (!seenNotifIds.current.has(item.id)) {
+            seenNotifIds.current.add(item.id);
+            const alreadyRead = Array.isArray(item.readBy) && item.readBy.includes(currentUid);
+            const createdMs = getAdminNotificationCreatedMs(item);
+            const isFresh = createdMs !== null && createdMs >= mountedAtMs - ALERT_RECENCY_WINDOW_MS;
+            if (item.actorUid !== auth.currentUser?.uid && !alreadyRead && isFresh) {
+              playAdminSound();
+              toast.info(item.title, {
+                description: item.body,
+                action: { label: "View", onClick: () => navigateTo(item.href) },
+              });
+              if (desktopNotifyEnabled() && isTabHidden() && !hasStoredWebPushSub()) {
+                void showSwOrDesktopNotification(item.title, item.body, `mft-ev-${item.id}`, item.href, true);
+              }
+            }
+          }
+        }
+      }
+      set({
+        adminNotifications: scopedAdminNotifs,
+        unreadAdminNotifs: unread.length,
+      });
+    };
+
     // Role-scoped real-time event stream (messages, projects, tasks started/claimed/submitted, new hires, excuses, HR events)
     safe(() =>
       subscribeAdminNotifications(db, role, (items, meta) => {
+        if (isOpsOnly) {
+          latestRawAdminNotifs = items;
+          latestAdminNotifMeta = meta;
+          recomputeOpsScopedStreams();
+          return;
+        }
+
         const currentUid = auth.currentUser?.uid || auth.currentUser?.email || "admin";
         const unread = items.filter((n) => !Array.isArray(n.readBy) || !n.readBy.includes(currentUid));
 
@@ -477,7 +606,7 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
       }),
     );
 
-    if (canOps) {
+    if (isSuper) {
       unsubs.push(
         subscribeAdminChatNotifications(db, (notifs, meta) => {
           track("unreadChats", notifs.length, { chatNotifications: notifs }, Boolean(meta?.fromCache));
@@ -504,6 +633,73 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
           },
           () => {},
         ),
+      );
+    } else if (isOpsOnly && currentEmail) {
+      // Strictly scoped AM listeners (NEVER subscribes to `submissions`)
+      safe(() =>
+        onSnapshot(
+          query(collection(db, "workspaceAccounts"), where("ownerEmail", "==", currentEmail)),
+          (s) => {
+            ownedAccountIds.clear();
+            s.forEach((d) => ownedAccountIds.add(d.id));
+            accountsReady = true;
+            recomputeOpsScopedStreams();
+          },
+          () => {
+            accountsReady = true;
+            recomputeOpsScopedStreams();
+          },
+        ),
+      );
+      safe(() =>
+        onSnapshot(
+          collection(db, "projects"),
+          (s) => {
+            ownedProjectIds.clear();
+            s.forEach((d) => {
+              const owner = String(d.data().accountManagerEmail || "").trim().toLowerCase();
+              if (owner === currentEmail) ownedProjectIds.add(d.id);
+            });
+            projectsReady = true;
+            recomputeOpsScopedStreams();
+          },
+          () => {
+            projectsReady = true;
+            recomputeOpsScopedStreams();
+          },
+        ),
+      );
+      safe(() =>
+        onSnapshot(
+          collection(db, "tasks"),
+          (s) => {
+            latestTasksFromCache = s.metadata.fromCache;
+            latestTasksSnapDocs = s.docs.map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                status: String(data.status || ""),
+                projectId: String(data.projectId || ""),
+                accountId: String(data.accountId || ""),
+                createdByEmail: String(data.createdByEmail || "").trim().toLowerCase(),
+                assignedByEmail: String(data.assignedByEmail || "").trim().toLowerCase(),
+              };
+            });
+            tasksReady = true;
+            recomputeOpsScopedStreams();
+          },
+          () => {
+            tasksReady = true;
+            recomputeOpsScopedStreams();
+          },
+        ),
+      );
+      unsubs.push(
+        subscribeAdminChatNotifications(db, (notifs, meta) => {
+          latestRawChats = notifs;
+          latestChatsFromCache = Boolean(meta?.fromCache);
+          recomputeOpsScopedStreams();
+        }),
       );
     }
 

@@ -43,6 +43,8 @@ interface WorkerTask {
   status: string;
   dueDate?: { toDate?: () => Date } | Date | string | null;
   photo?: string | null;
+  assignedByEmail?: string | null;
+  createdByEmail?: string | null;
   createdAt?: { toDate?: () => Date } | Date | string | null;
 }
 
@@ -88,6 +90,7 @@ interface Worker {
 interface ProjectOption {
   id: string;
   name: string;
+  accountManagerEmail?: string | null;
 }
 
 function formatRole(role: string | undefined) {
@@ -257,7 +260,12 @@ export default function AdminWorkersPage() {
       const list: ProjectOption[] = [];
       snap.forEach((d) => {
         const data = d.data();
-        list.push({ id: d.id, name: data.name || "Untitled Project" });
+        list.push({
+          id: d.id,
+          name: data.name || "Untitled Project",
+          accountManagerEmail:
+            typeof data.accountManagerEmail === "string" ? data.accountManagerEmail : null,
+        });
       });
       setProjects(list);
     });
@@ -408,8 +416,28 @@ export default function AdminWorkersPage() {
         }).catch(() => {});
       }
 
+      const matchedEditProject = editTaskForm.projectId
+        ? projects.find((p) => p.id === editTaskForm.projectId) ?? null
+        : null;
+      const editOwnerEmail = (
+        matchedEditProject?.accountManagerEmail ||
+        editingTask.assignedByEmail ||
+        editingTask.createdByEmail ||
+        ""
+      )
+        .trim()
+        .toLowerCase();
+      const actorEmailLower = (auth.currentUser?.email || "").trim().toLowerCase();
+      const editNotifyTarget =
+        editOwnerEmail && editOwnerEmail !== actorEmailLower
+          ? {
+              targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[],
+              targetEmails: [editOwnerEmail],
+            }
+          : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] };
+
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        ...editNotifyTarget,
         category: "task",
         eventType: "task_updated",
         title: `✏️ Task Updated: ${editTaskForm.title.trim()}`,
@@ -661,8 +689,21 @@ export default function AdminWorkersPage() {
       tab: "tasks",
     }).catch(() => {});
 
+    const matchedAssignProject = taskForm.projectId
+      ? projects.find((p) => p.id === taskForm.projectId) ?? null
+      : null;
+    const assignOwnerEmail = (matchedAssignProject?.accountManagerEmail || "").trim().toLowerCase();
+    const assignActorEmail = (auth.currentUser?.email || "").trim().toLowerCase();
+    const assignNotifyTarget =
+      assignOwnerEmail && assignOwnerEmail !== assignActorEmail
+        ? {
+            targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[],
+            targetEmails: [assignOwnerEmail],
+          }
+        : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] };
+
     void notifyAdmins(db, {
-      targetRoles: ["super_admin", "ops_admin"],
+      ...assignNotifyTarget,
       category: "task",
       eventType: "task_created",
       title: `📋 New Task Assigned: ${taskForm.title}`,

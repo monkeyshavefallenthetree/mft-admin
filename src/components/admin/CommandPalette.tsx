@@ -59,7 +59,8 @@ export default function CommandPalette({
   const listRef = useRef<HTMLUListElement>(null);
 
   const commands: Command[] = useMemo(() => {
-    const canOps = role === "super_admin" || role === "ops_admin";
+    const isSuper = role === "super_admin";
+    const isOpsOnly = role === "ops_admin";
     const canHr = role === "super_admin" || role === "hr_admin";
     const navItems = getNavItemsForRole(role);
 
@@ -78,7 +79,7 @@ export default function CommandPalette({
     };
 
     const attention: Command[] = [
-      ...(canOps
+      ...(isSuper
         ? [
             {
               id: "att-approvals",
@@ -103,6 +104,26 @@ export default function CommandPalette({
               icon: ICONS.projects,
               count: badges.unreadChats,
               run: nav(FILTERED_LINKS.unreadChats),
+            },
+          ]
+        : []),
+      ...(isOpsOnly
+        ? [
+            {
+              id: "att-my-approvals",
+              label: "Review my task approvals",
+              hint: "My Workspace → Tasks awaiting review",
+              icon: "M5 13l4 4L19 7",
+              count: badges.pendingApprovals,
+              run: nav("/admin/workspace?tab=tasks&status=pending-approval"),
+            },
+            {
+              id: "att-my-chats",
+              label: "Read unread project messages",
+              hint: "My Workspace → Projects",
+              icon: ICONS.projects,
+              count: badges.unreadChats,
+              run: nav("/admin/workspace?tab=projects"),
             },
           ]
         : []),
@@ -152,7 +173,7 @@ export default function CommandPalette({
             },
           ]
         : []),
-      ...(canOps
+      ...(isSuper
         ? [
             {
               id: "new-project",
@@ -189,6 +210,37 @@ export default function CommandPalette({
               icon: ICONS.tasks,
               keywords: "active working",
               run: nav("/admin/tasks?status=in-progress"),
+            },
+          ]
+        : []),
+      ...(isOpsOnly
+        ? [
+            {
+              id: "ws-my-accounts",
+              group: "Actions" as Group,
+              label: "Open My Accounts",
+              hint: "My Workspace → Client accounts",
+              icon: ICONS.workspace,
+              keywords: "accounts clients workspace",
+              run: nav("/admin/workspace?tab=accounts"),
+            },
+            {
+              id: "ws-new-project",
+              group: "Actions" as Group,
+              label: "Create new project in My Workspace",
+              hint: "My Workspace → My Projects",
+              icon: "M12 4v16m8-8H4",
+              keywords: "add new project",
+              run: nav("/admin/workspace?tab=projects&new=1"),
+            },
+            {
+              id: "ws-my-tasks",
+              group: "Actions" as Group,
+              label: "Open My Tasks",
+              hint: "My Workspace → My Tasks",
+              icon: ICONS.tasks,
+              keywords: "tasks directives active",
+              run: nav("/admin/workspace?tab=tasks"),
             },
           ]
         : []),

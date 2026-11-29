@@ -181,7 +181,7 @@ export default function AdminSubmissionsPage() {
           const s = submissions.find((x) => x.id === id);
           void logActivity({ action: "status", entity: "submission", entityId: id, label: s?.fullName ?? "Submission", detail: `→ ${statusMeta(status).label}` });
           void notifyAdmins(db, {
-            targetRoles: ["super_admin", "ops_admin"],
+            targetRoles: ["super_admin"],
             category: "client",
             eventType: "submission_status_updated",
             title: `📩 Lead Updated: ${s?.fullName ?? "Client"}`,
@@ -227,7 +227,7 @@ export default function AdminSubmissionsPage() {
         const label = PHASES.find((p) => p.key === phase)?.label ?? phase;
         void logActivity({ action: "updated", entity: "submission", entityId: id, label: sub?.fullName ?? "Submission", detail: `${label} → ${status}` });
         void notifyAdmins(db, {
-          targetRoles: ["super_admin", "ops_admin"],
+          targetRoles: ["super_admin"],
           category: "client",
           eventType: "submission_phase_updated",
           title: `📩 Lead Phase Updated: ${sub?.fullName ?? "Client"}`,

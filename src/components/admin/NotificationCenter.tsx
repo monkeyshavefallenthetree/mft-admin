@@ -13,6 +13,7 @@ import {
 } from "@/lib/adminNotifications";
 import type { ChatNotification } from "@/lib/chatNotifications";
 import type { AdminBadges } from "@/lib/admin/useAdminBadges";
+import { resolveHrefForRole, type AdminRole } from "@/lib/admin/nav";
 
 export interface NotificationAlertRow {
   key: string;
@@ -28,6 +29,7 @@ interface Props {
   onToggleOpen: () => void;
   onClose: () => void;
   onNavigate: (href: string) => void;
+  role?: AdminRole;
   roleLabel: string;
   defaultHref: string;
   readerKey: string;
@@ -117,16 +119,19 @@ function groupByCairoDay<T>(
     .map((k) => ({ key: k, label: TIME_GROUP_LABELS[k], items: buckets[k] }));
 }
 
-function resolveChatHref(n: ChatNotification): string {
+function resolveChatHref(n: ChatNotification, role: AdminRole = "super_admin"): string {
   const nAny = n as ChatNotification & { projectId?: string };
   const projId =
     nAny.projectId ||
     (typeof n.taskId === "string" && n.taskId.startsWith("project:")
       ? n.taskId.slice("project:".length)
       : null);
-  if (projId) return `/admin/projects?project=${encodeURIComponent(projId)}&view=chat`;
-  if (n.taskId) return `/admin/tasks?task=${encodeURIComponent(n.taskId)}`;
-  return "/admin/tasks";
+  const baseHref = projId
+    ? `/admin/projects?project=${encodeURIComponent(projId)}&view=chat`
+    : n.taskId
+      ? `/admin/tasks?task=${encodeURIComponent(n.taskId)}`
+      : "/admin/tasks";
+  return resolveHrefForRole(baseHref, role);
 }
 
 function categoryMeta(ev: AdminNotificationDoc): { icon: string; bg: string; label: string } {
@@ -201,6 +206,7 @@ export default function NotificationCenter({
   onToggleOpen,
   onClose,
   onNavigate,
+  role = "super_admin",
   roleLabel,
   defaultHref,
   readerKey,
@@ -375,7 +381,7 @@ export default function NotificationCenter({
   );
 
   const renderChatRow = (n: ChatNotification) => {
-    const chatHref = resolveChatHref(n);
+    const chatHref = resolveChatHref(n, role);
     const ms = n.createdAt?.toDate?.()?.getTime() ?? null;
     const rtl = isRtlText(n.messagePreview) || isRtlText(n.taskTitle);
     return (
@@ -441,7 +447,7 @@ export default function NotificationCenter({
           onClick={() => {
             if (unread) void markAdminNotificationRead(db, ev.id, readerKey);
             onClose();
-            onNavigate(ev.href || defaultHref);
+            onNavigate(resolveHrefForRole(ev.href || defaultHref, role));
           }}
           className={`flex min-w-0 flex-1 items-start gap-3 py-3 pl-4 text-left cursor-pointer ${
             unread ? "pr-2" : "pr-4"

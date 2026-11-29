@@ -14,6 +14,7 @@ import {
   writeBatch,
   addDoc,
 } from "firebase/firestore";
+import { onAuthStateChanged } from "firebase/auth";
 import { auth, db } from "@/lib/firebase";
 import { downloadCsv } from "@/lib/admin/csv";
 import { useUrlState } from "@/lib/admin/useUrlState";
@@ -22,7 +23,12 @@ import { logActivity } from "@/lib/admin/activity";
 import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import { BulkBar, BulkButton, EmptyState, PageHeader, SkeletonRows, STATE_ICONS } from "@/components/admin/ui/States";
-import { ICONS } from "@/lib/admin/nav";
+import { ICONS, resolveAdminRole, type AdminRole } from "@/lib/admin/nav";
+import {
+  getStaffRoleBadgeLabel,
+  isStaffShiftRole,
+  type StaffShiftRole,
+} from "@/lib/admin/staffShiftLifecycle";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import ExceptionPolicyInsight, { checkAnnualLeave, checkMonthlyPermission, type InsightWorker } from "@/components/admin/hr/ExceptionPolicyInsight";
 import { chargeableMinutes, policyConfigFromSettings } from "@/lib/admin/hrPolicy2026";
@@ -36,6 +42,7 @@ interface ExceptionRequest {
   workerId?: string;
   workerName?: string;
   workerEmail?: string;
+  staffRole?: StaffShiftRole;
   type?: string;
   lateMinutes?: number;
   leaveDays?: number;
@@ -202,7 +209,40 @@ export default function AdminExceptionsPage() {
   const [previewScreenshot, setPreviewScreenshot] = useState<string | null>(null);
   const [workersById, setWorkersById] = useState<Map<string, InsightWorker>>(new Map());
   const [hrSettings, setHrSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
+  const [currentUser, setCurrentUser] = useState<{ uid: string; role: AdminRole } | null>(null);
   const policyCfg = useMemo(() => policyConfigFromSettings(hrSettings), [hrSettings]);
+
+  useEffect(() => {
+    let active = true;
+    const unsub = onAuthStateChanged(auth, (u) => {
+      if (!u) {
+        if (active) setCurrentUser(null);
+        return;
+      }
+      void u
+        .getIdTokenResult()
+        .then((res) => {
+          if (!active) return;
+          const resolved = resolveAdminRole(u.email, res.claims);
+          setCurrentUser(resolved ? { uid: u.uid, role: resolved } : null);
+        })
+        .catch(() => {
+          if (active) setCurrentUser(null);
+        });
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  const isSelfLockedRequest = (req: ExceptionRequest | undefined | null): boolean =>
+    Boolean(
+      req?.workerId &&
+        currentUser &&
+        currentUser.role !== "super_admin" &&
+        req.workerId === currentUser.uid,
+    );
 
   useEffect(() => subscribeHrSettings(setHrSettings), []);
   useEffect(() => {
@@ -299,8 +339,13 @@ export default function AdminExceptionsPage() {
       else n.add(id);
       return n;
     });
-  const allSelected = filtered.length > 0 && filtered.every((f) => selected.has(f.id));
-  const toggleAll = () => setSelected(allSelected ? new Set() : new Set(filtered.map((f) => f.id)));
+  const selectableFiltered = useMemo(
+    () => filtered.filter((f) => !(currentUser && currentUser.role !== "super_admin" && f.workerId === currentUser.uid)),
+    [filtered, currentUser],
+  );
+  const allSelected = selectableFiltered.length > 0 && selectableFiltered.every((f) => selected.has(f.id));
+  const toggleAll = () =>
+    setSelected(allSelected ? new Set() : new Set(selectableFiltered.map((f) => f.id)));
 
   const byId = (id: string) => items.find((i) => i.id === id);
 
@@ -323,9 +368,19 @@ export default function AdminExceptionsPage() {
   };
 
   const approve = async (requestedIds: string[]) => {
+    // Self-approval guard: HR Admin CANNOT approve their own exception/overtime requests.
+    const selfBlockedCount = requestedIds.filter((id) => isSelfLockedRequest(byId(id))).length;
+    const allowedByRoleIds = requestedIds.filter((id) => !isSelfLockedRequest(byId(id)));
+    if (selfBlockedCount > 0) {
+      toast.warning("Self-approval blocked", {
+        description: "Your own exception/overtime requests require Super Admin approval.",
+      });
+    }
+    if (!allowedByRoleIds.length) return;
+
     // HR-POL-2026: validate annual/emergency leave and monthly permission quotas before approving.
     const blocked: string[] = [];
-    const ids = requestedIds.filter((id) => {
+    const ids = allowedByRoleIds.filter((id) => {
       const e = byId(id);
       if (!e || !e.workerId) return true;
       if (e.type === "annual_leave" || e.type === "emergency_leave") {
@@ -463,8 +518,15 @@ export default function AdminExceptionsPage() {
   };
 
   const openRejectModal = (ids: string[], workerName: string) => {
+    const allowedIds = ids.filter((id) => !isSelfLockedRequest(byId(id)));
+    if (allowedIds.length === 0) {
+      toast.warning("Self-action blocked", {
+        description: "Your own exception/overtime requests require Super Admin review.",
+      });
+      return;
+    }
     setModalText("");
-    setResponseModal({ ids, workerName, mode: "reject" });
+    setResponseModal({ ids: allowedIds, workerName, mode: "reject" });
   };
 
   const openResponseModal = (id: string, workerName: string) => {
@@ -475,11 +537,19 @@ export default function AdminExceptionsPage() {
   const submitModalAction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!responseModal) return;
+    const safeIds = responseModal.ids.filter((id) => !isSelfLockedRequest(byId(id)));
+    if (safeIds.length === 0) {
+      toast.warning("Self-action blocked", {
+        description: "Your own requests require Super Admin review.",
+      });
+      setResponseModal(null);
+      return;
+    }
     setBusy(true);
     try {
       if (responseModal.mode === "reject") {
         const batch = writeBatch(db);
-        responseModal.ids.forEach((id) => {
+        safeIds.forEach((id) => {
           const u: Record<string, unknown> = { status: "rejected", rejectedAt: serverTimestamp(), rejectedBy: adminId() };
           if (modalText.trim()) u.adminResponse = modalText.trim();
           batch.update(doc(db, "exceptionRequests", id), u);
@@ -502,8 +572,8 @@ export default function AdminExceptionsPage() {
           }
         });
         await batch.commit();
-        await syncOvertimeSessionsForIds(responseModal.ids);
-        responseModal.ids.forEach((id) => {
+        await syncOvertimeSessionsForIds(safeIds);
+        safeIds.forEach((id) => {
           const x = byId(id);
           void logActivity({ action: "rejected", entity: "exception", entityId: id, label: `${formatExceptionType(x?.type)} · ${x?.workerName ?? "worker"}`, detail: modalText.trim() || undefined });
           if (x?.workerId) {
@@ -527,11 +597,11 @@ export default function AdminExceptionsPage() {
             urgent: true,
           });
         });
-        toast.success(responseModal.ids.length === 1 ? "Request rejected" : `${responseModal.ids.length} requests rejected`);
+        toast.success(safeIds.length === 1 ? "Request rejected" : `${safeIds.length} requests rejected`);
         setSelected(new Set());
       } else {
         if (!modalText.trim()) return;
-        const id = responseModal.ids[0];
+        const id = safeIds[0];
         const x = byId(id);
         await updateDoc(doc(db, "exceptionRequests", id), { adminResponse: modalText.trim(), responseAt: serverTimestamp(), responseBy: adminId() });
         void logActivity({ action: "updated", entity: "exception", entityId: id, label: `Response to ${responseModal.workerName}`, detail: modalText.trim().slice(0, 120) });
@@ -563,7 +633,14 @@ export default function AdminExceptionsPage() {
     }
   };
 
-  const revokeApproved = async (ids: string[]) => {
+  const revokeApproved = async (requestedIds: string[]) => {
+    const ids = requestedIds.filter((id) => !isSelfLockedRequest(byId(id)));
+    if (ids.length === 0) {
+      toast.warning("Self-action blocked", {
+        description: "Only Super Admin can modify your own requests.",
+      });
+      return;
+    }
     const ok = await confirmDialog({
       title:
         ids.length === 1
@@ -638,7 +715,14 @@ export default function AdminExceptionsPage() {
     }
   };
 
-  const remove = async (ids: string[]) => {
+  const remove = async (requestedIds: string[]) => {
+    const ids = requestedIds.filter((id) => !isSelfLockedRequest(byId(id)));
+    if (ids.length === 0) {
+      toast.warning("Self-action blocked", {
+        description: "Only Super Admin can delete your own requests.",
+      });
+      return;
+    }
     const ok = await confirmDialog({
       title: ids.length === 1 ? "Delete this request?" : `Delete ${ids.length} requests?`,
       message: "This permanently removes the request and restores any deducted leave or permission balance.",
@@ -842,13 +926,21 @@ export default function AdminExceptionsPage() {
           {filtered.map((e) => {
             const st = statusOf(e);
             const isSel = selected.has(e.id);
+            const selfLocked = isSelfLockedRequest(e);
             const isLeaveReq = ["annual_leave", "unpaid_leave", "sick_leave", "emergency_leave"].includes(e.type || "");
             const startStr = e.exceptionDate || "unspecified date";
             const endStr = e.endDate || startStr;
             return (
               <article key={e.id} className={`ui-card overflow-hidden transition-all ${isSel ? "ring-2 ring-red-500/40" : ""}`}>
                 <div className="flex items-start gap-4 p-5">
-                  <input type="checkbox" className="mft-check mt-1" checked={isSel} onChange={() => toggle(e.id)} aria-label={`Select request from ${e.workerName}`} />
+                  <input
+                    type="checkbox"
+                    className="mft-check mt-1 disabled:opacity-40"
+                    checked={isSel}
+                    disabled={selfLocked}
+                    onChange={() => !selfLocked && toggle(e.id)}
+                    aria-label={`Select request from ${e.workerName}`}
+                  />
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-xs font-bold text-zinc-600">
                     {(e.workerName || "?")
                       .split(" ")
@@ -860,6 +952,17 @@ export default function AdminExceptionsPage() {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-semibold text-zinc-900">{e.workerName || "Unknown worker"}</h3>
+                      {isStaffShiftRole(e.staffRole) && (
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                            e.staffRole === "hr_admin"
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                              : "border-sky-200 bg-sky-50 text-sky-700"
+                          }`}
+                        >
+                          {getStaffRoleBadgeLabel(e.staffRole)}
+                        </span>
+                      )}
                       <span className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                         e.type === "external_mission"
                           ? "border-purple-300 bg-purple-50 text-purple-900 font-bold"
@@ -998,55 +1101,64 @@ export default function AdminExceptionsPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 border-t border-zinc-100 bg-zinc-50 px-5 py-2.5">
-                  {st === "pending" && (
+                  {selfLocked ? (
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800">
+                      <Svg d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" className="h-3.5 w-3.5" />
+                      Requires Super Admin approval
+                    </span>
+                  ) : (
                     <>
+                      {st === "pending" && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void approve([e.id])}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Svg d="M5 13l4 4L19 7" className="h-3.5 w-3.5" /> Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => openRejectModal([e.id], e.workerName || "Worker")}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Svg d="M6 18L18 6M6 6l12 12" className="h-3.5 w-3.5" /> Reject
+                          </button>
+                        </>
+                      )}
+                      {st === "approved" && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void revokeApproved([e.id])}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-bold text-red-700 transition-colors hover:bg-red-600 hover:text-white disabled:opacity-50 cursor-pointer"
+                        >
+                          <Svg d="M3 10h10a5 5 0 015 5v2M3 10l4-4M3 10l4 4" className="h-3.5 w-3.5" />
+                          {isLeaveReq
+                            ? "إلغاء الإجازة وإرجاع الرصيد · Revoke & Restore Leave"
+                            : "إلغاء الاعتماد وإرجاع الرصيد · Revoke Approval"}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={() => void approve([e.id])}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                        onClick={() => openResponseModal(e.id, e.workerName || "Worker")}
+                        className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors hover:bg-white hover:text-zinc-900 cursor-pointer"
                       >
-                        <Svg d="M5 13l4 4L19 7" className="h-3.5 w-3.5" /> Approve
+                        <Svg d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" className="h-3.5 w-3.5" />
+                        {e.adminResponse ? "Edit note" : "Add note"}
                       </button>
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={() => openRejectModal([e.id], e.workerName || "Worker")}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                        onClick={() => void remove([e.id])}
+                        className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                        aria-label="Delete request"
                       >
-                        <Svg d="M6 18L18 6M6 6l12 12" className="h-3.5 w-3.5" /> Reject
+                        <Svg d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" className="h-3.5 w-3.5" />
                       </button>
                     </>
                   )}
-                  {st === "approved" && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void revokeApproved([e.id])}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-bold text-red-700 transition-colors hover:bg-red-600 hover:text-white disabled:opacity-50 cursor-pointer"
-                    >
-                      <Svg d="M3 10h10a5 5 0 015 5v2M3 10l4-4M3 10l4 4" className="h-3.5 w-3.5" />
-                      {isLeaveReq
-                        ? "إلغاء الإجازة وإرجاع الرصيد · Revoke & Restore Leave"
-                        : "إلغاء الاعتماد وإرجاع الرصيد · Revoke Approval"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => openResponseModal(e.id, e.workerName || "Worker")}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors hover:bg-white hover:text-zinc-900 cursor-pointer"
-                  >
-                    <Svg d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" className="h-3.5 w-3.5" />
-                    {e.adminResponse ? "Edit note" : "Add note"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void remove([e.id])}
-                    className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 cursor-pointer"
-                    aria-label="Delete request"
-                  >
-                    <Svg d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" className="h-3.5 w-3.5" />
-                  </button>
                 </div>
               </article>
             );

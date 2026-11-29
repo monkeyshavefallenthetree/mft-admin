@@ -21,8 +21,13 @@ export interface AdminAiCreateTaskDraft {
   priority: "low" | "medium" | "high" | "urgent";
   dueDate?: string;
   workerIds?: string[];
+  assignedTo?: string[];
+  assignedWorkerNames?: string[];
   projectId?: string;
   projectName?: string;
+  accountId?: string;
+  accountName?: string;
+  subtasks?: string[];
 }
 
 export interface AdminAiSendHrAlertDraft {
@@ -82,5 +87,6 @@ export interface AdminAiChatResponse {
   role: AdminRole;
   actions: AdminAiAction[];
   draft?: AdminAiDraft | null;
+  drafts?: AdminAiDraft[];
   setupHint?: boolean;
 }

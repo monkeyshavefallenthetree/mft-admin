@@ -194,6 +194,7 @@ export default function AdminHRPage() {
     currentCycleStatus,
     todayHoliday,
     todaysSessions,
+    staffTodaysSessions,
     presentWorkerIds,
     activeShiftWorkerIds,
     lateWorkerIds,
@@ -724,6 +725,7 @@ export default function AdminHRPage() {
           settings={settings}
           hrSummary={hrSummary}
           todaysSessions={todaysSessions}
+          staffTodaysSessions={staffTodaysSessions}
           liveNowMs={liveNowMs}
           presentWorkerIds={presentWorkerIds}
           lateWorkerIds={lateWorkerIds}

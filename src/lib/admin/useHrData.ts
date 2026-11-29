@@ -4,9 +4,12 @@ import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { collection, doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth, db } from "@/lib/firebase";
-import { sessionHours } from "@/lib/admin/workTime";
 import { cairoYmd } from "@/lib/admin/cairoTime";
 import { evaluateShiftLifecycle } from "@/lib/admin/shiftLifecycle";
+import {
+  computeScopedTodayHrKpis,
+  partitionTodaySessionsForHr,
+} from "@/lib/admin/staffShiftLifecycle";
 import {
   type HrSettings,
   type HolidayItem,
@@ -16,7 +19,6 @@ import {
   getPayrollCycleRange,
   getHrDateRange,
   isDateHoliday,
-  isLateTodayHtml,
   sessionDateYmd,
   workerSessionsInRange,
 } from "@/lib/admin/hrReports";
@@ -233,30 +235,12 @@ export function useHrData({
     );
   }, [sessions, today]);
 
-  // A worker is Present Today ONLY if they actually clocked in and created a workSession today.
-  // Never mark a worker as present based on a stale `w.isOnline` flag on their profile document.
-  const presentWorkerIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const s of todaysSessions) if (s.workerId) set.add(s.workerId);
-    return set;
-  }, [todaysSessions]);
+  const approvedWorkerIdSet = useMemo(() => new Set(approved.map((w) => w.id)), [approved]);
 
-  const activeShiftWorkerIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const s of todaysSessions) {
-      if (s.workerId && s.isActive && !s.isExternalMission && (s.loginTime || s.startTime)) {
-        set.add(s.workerId);
-      }
-    }
-    return set;
-  }, [todaysSessions]);
-
-  // Refresh live running shift hours every 30 seconds while any worker has an active shift today
-  useEffect(() => {
-    if (activeShiftWorkerIds.size === 0) return;
-    const id = window.setInterval(() => setLiveNowMs(Date.now()), 30_000);
-    return () => window.clearInterval(id);
-  }, [activeShiftWorkerIds.size]);
+  const { staffSessions: staffTodaysSessions } = useMemo(
+    () => partitionTodaySessionsForHr(todaysSessions, approvedWorkerIdSet),
+    [todaysSessions, approvedWorkerIdSet],
+  );
 
   const approvedOtByKey = useMemo(() => {
     const map = new Map<string, number>();
@@ -283,6 +267,33 @@ export function useHrData({
     return map;
   }, [approvedRequests, today]);
 
+  // Worker KPIs strictly scoped to approved `workers/{uid}` docs so HR & Account Manager
+  // staff shifts NEVER push attendanceRate > 100% or distort worker payroll hours.
+  const scopedKpis = useMemo(
+    () =>
+      computeScopedTodayHrKpis({
+        todaysSessions,
+        approvedWorkerIds: approvedWorkerIdSet,
+        settings,
+        liveNowMs,
+        approvedTodayOtByWorker,
+      }),
+    [todaysSessions, approvedWorkerIdSet, settings, liveNowMs, approvedTodayOtByWorker],
+  );
+
+  const presentWorkerIds = scopedKpis.presentWorkerIds;
+  const activeShiftWorkerIds = scopedKpis.activeShiftWorkerIds;
+  const lateWorkerIds = scopedKpis.lateWorkerIds;
+  const overtimeWorkerIds = scopedKpis.overtimeWorkerIds;
+  const hasAnyActiveStaffToday = staffTodaysSessions.some((s) => Boolean(s.isActive));
+
+  // Refresh live running shift hours every 30 seconds while any worker or staff member has an active shift today
+  useEffect(() => {
+    if (activeShiftWorkerIds.size === 0 && !hasAnyActiveStaffToday) return;
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [activeShiftWorkerIds.size, hasAnyActiveStaffToday]);
+
   // Auto-heal stale `isOnline: true` flags AND close unclosed past-day `workSessions` cleanly
   useEffect(() => {
     if (!workersLoaded || !sessionsLoaded) return;
@@ -302,9 +313,12 @@ export function useHrData({
     // closing stale past-day sessions so approved overtime is never prematurely wiped to 0.
     if (!approvedRequestsLoaded || !settingsLoaded) return;
 
+    const currentUid = auth.currentUser?.uid;
     const nowMs = Date.now();
     for (const s of sessions) {
       if (!s.isActive || s.isExternalMission || !s.id) continue;
+      // Leave current user's own past-day session to `StaffShiftManager` (respects self-update rule lock)
+      if (currentUid && s.workerId === currentUid) continue;
       const dKey = sessionDateYmd(s);
       if (!dKey || dKey >= today || cleanedStaleSessionsRef.current.has(s.id)) continue;
       cleanedStaleSessionsRef.current.add(s.id);
@@ -353,82 +367,18 @@ export function useHrData({
     approvedOtByKey,
   ]);
 
-  // Evaluate lateness ONLY against each worker's earliest clock-in of the day
-  const lateWorkerIds = useMemo(() => {
-    const earliestByWorker = new Map<string, { ms: number; session: WorkSession }>();
-    for (const s of todaysSessions) {
-      if (!s.workerId || s.isExternalMission) continue;
-      const startD = s.startTime?.toDate?.() ?? s.loginTime?.toDate?.();
-      if (!startD) continue;
-      const ms = startD.getTime();
-      const cur = earliestByWorker.get(s.workerId);
-      if (!cur || ms < cur.ms) {
-        earliestByWorker.set(s.workerId, { ms, session: s });
-      }
-    }
-    const set = new Set<string>();
-    for (const [wId, entry] of earliestByWorker.entries()) {
-      if (isLateTodayHtml(entry.session, settings)) set.add(wId);
-    }
-    return set;
-  }, [todaysSessions, settings]);
-
-  const overtimeWorkerIds = useMemo(() => {
-    const hoursByWorker = new Map<string, number>();
-    const std = settings.standardHours || 8;
-    for (const s of todaysSessions) {
-      if (!s.workerId || s.isExternalMission) continue;
-      const approvedOtMins = approvedTodayOtByWorker.get(s.workerId) ?? 0;
-      hoursByWorker.set(
-        s.workerId,
-        (hoursByWorker.get(s.workerId) ?? 0) +
-          sessionHours(s, liveNowMs, { standardHours: std, approvedOvertimeMinutes: approvedOtMins }),
-      );
-    }
-    const set = new Set<string>();
-    for (const [wId, hrs] of hoursByWorker.entries()) {
-      if ((approvedTodayOtByWorker.get(wId) ?? 0) > 0 && hrs > std) set.add(wId);
-    }
-    return set;
-  }, [todaysSessions, settings.standardHours, liveNowMs, approvedTodayOtByWorker]);
-
-  // Today KPI Metrics
-  const hrSummary = useMemo(() => {
-    const expectedWorkers = approved.length;
-    const presentToday = presentWorkerIds.size;
-    const absentToday = Math.max(0, expectedWorkers - presentToday);
-    const lateToday = lateWorkerIds.size;
-    const overtimeToday = overtimeWorkerIds.size;
-    const attendanceRate = expectedWorkers > 0 ? Math.round((presentToday / expectedWorkers) * 100) : 0;
-    const std = settings.standardHours || 8;
-    const payrollHoursToday = todaysSessions.reduce(
-      (sum, s) =>
-        sum +
-        sessionHours(s, liveNowMs, {
-          standardHours: std,
-          approvedOvertimeMinutes: s.workerId ? (approvedTodayOtByWorker.get(s.workerId) ?? 0) : 0,
-        }),
-      0,
-    );
-
-    return {
-      presentToday,
-      absentToday,
-      lateToday,
-      overtimeToday,
-      attendanceRate,
-      payrollHoursToday: Math.round(payrollHoursToday * 10) / 10,
-    };
-  }, [
-    approved.length,
-    presentWorkerIds.size,
-    lateWorkerIds.size,
-    overtimeWorkerIds.size,
-    todaysSessions,
-    settings.standardHours,
-    liveNowMs,
-    approvedTodayOtByWorker,
-  ]);
+  // Today KPI Metrics (strictly approved workers)
+  const hrSummary = useMemo(
+    () => ({
+      presentToday: scopedKpis.presentToday,
+      absentToday: scopedKpis.absentToday,
+      lateToday: scopedKpis.lateToday,
+      overtimeToday: scopedKpis.overtimeToday,
+      attendanceRate: scopedKpis.attendanceRate,
+      payrollHoursToday: scopedKpis.payrollHoursToday,
+    }),
+    [scopedKpis],
+  );
 
   const workerTaskStats = useMemo(() => {
     const m = new Map<string, { completed: number; total: number }>();
@@ -592,6 +542,7 @@ export function useHrData({
     currentCycleStatus,
     todayHoliday,
     todaysSessions,
+    staffTodaysSessions,
     presentWorkerIds,
     activeShiftWorkerIds,
     lateWorkerIds,

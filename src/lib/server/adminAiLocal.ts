@@ -1,22 +1,34 @@
 /**
- * Smart deterministic local analyzer, HR-POL-2026 advisor, action/draft sanitizer,
- * and system prompt builder for MFT Admin Super AI.
+ * Smart deterministic local analyzer, HR-POL-2026 advisor, bilingual prompt-to-task parser,
+ * action/draft sanitizer, and system prompt builder for MFT Admin Super AI.
  *
  * Guarantees:
- * - Works immediately out-of-the-box with zero API keys (Arabic + English).
- * - Strictly enforces role boundaries (`ops_admin` cannot view HR data/actions/drafts;
- *   `hr_admin` cannot view Ops/Client Portal data/actions/drafts; `super_admin` has full access).
+ * - Works immediately out-of-the-box with zero API keys (English, Arabic, Franco-Arabic).
+ * - Strictly enforces role boundaries (`ops_admin` cannot view HR data/actions/drafts or
+ *   other Account Managers' accounts/projects/tasks; `hr_admin` cannot view Ops/Client Portal
+ *   data/actions/drafts; `super_admin` has full access).
  * - Sanitizes every action `href` via `isPathAllowedForRole` and every draft `type` via role whitelist.
+ * - Extracts single or multi-task `create_task` drafts both locally AND as automatic fallback
+ *   when an external LLM answers a task-creation prompt without emitting a valid `mft-actions` block.
  */
 
 import { findNavItem, isPathAllowedForRole, type AdminRole } from "@/lib/admin/nav";
+import { addDaysToYmd } from "@/lib/admin/cairoTime";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
-import type { AdminAiAction, AdminAiDraft } from "@/lib/admin/adminAiTypes";
-import type { AdminAiWorkspaceContext } from "@/lib/server/adminAiContext";
+import type {
+  AdminAiAction,
+  AdminAiCreateTaskDraft,
+  AdminAiDraft,
+} from "@/lib/admin/adminAiTypes";
+import type {
+  AdminAiWorkspaceContext,
+  SafeWorkerRosterEntry,
+} from "@/lib/server/adminAiContext";
 
 const VALID_DEPARTMENTS = new Set<string>(TASK_DEPARTMENTS);
 const VALID_TASK_PRIORITIES = new Set(["low", "medium", "high", "urgent"]);
 const VALID_ALERT_PRIORITIES = new Set(["low", "medium", "high"]);
+const MAX_BATCH_DRAFTS = 8;
 
 const DRAFT_ROLE_ALLOWLIST: Record<AdminAiDraft["type"], AdminRole[]> = {
   create_task: ["super_admin", "ops_admin"],
@@ -27,6 +39,399 @@ const DRAFT_ROLE_ALLOWLIST: Record<AdminAiDraft["type"], AdminRole[]> = {
 
 export function isArabicText(text: string): boolean {
   return /[\u0600-\u06FF]/.test(text);
+}
+
+function normalizeDraftType(raw: unknown): AdminAiDraft["type"] | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (
+    clean === "create_task" ||
+    clean === "task" ||
+    clean === "new_task" ||
+    clean === "add_task" ||
+    clean === "assign_task" ||
+    clean === "create_tasks"
+  ) {
+    return "create_task";
+  }
+  if (clean === "send_hr_alert" || clean === "hr_alert" || clean === "alert") {
+    return "send_hr_alert";
+  }
+  if (clean === "client_reply_draft" || clean === "client_reply") {
+    return "client_reply_draft";
+  }
+  if (clean === "hr_notice_draft" || clean === "hr_notice") {
+    return "hr_notice_draft";
+  }
+  return null;
+}
+
+function normalizeDepartment(raw: unknown, fallbackText = ""): string {
+  const clean = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (VALID_DEPARTMENTS.has(clean)) return clean;
+
+  const probe = `${clean} ${fallbackText}`.toLowerCase();
+  if (
+    /\b(design|ui|ux|graphic|brand|branding|logo|figma|poster|banner|visual|creative)\b/i.test(probe) ||
+    /(تصميم|جرافيك|ديزاين|براند|لوجو|بوستر|بانر|فيجما)/.test(probe)
+  ) {
+    return "design";
+  }
+  if (
+    /\b(dev|develop|development|code|coding|web|website|app|mobile|frontend|backend|api|bug|fix|deploy|landing\s*page|seo\s*tech|engineer)\b/i.test(
+      probe,
+    ) ||
+    /(كود|موقع|برمجة|تطوير|تطبيق|ويب|لاندنج|باك اند|فرونت)/.test(probe)
+  ) {
+    return "development";
+  }
+  if (
+    /\b(market|marketing|social|media|reel|reels|video|shoot|content|copy|copywriting|ads|campaign|meta|tiktok|instagram|seo|post|posts|story|stories)\b/i.test(
+      probe,
+    ) ||
+    /(سوشيال|تسويق|ميديا|ريلز|ريل|فيديو|محتوى|كوبي|إعلان|اعلان|حملة|بوست|ستوري)/.test(probe)
+  ) {
+    return "marketing";
+  }
+  if (/\b(manage|management|account|client\s*call|meeting|strategy|proposal)\b/i.test(probe) || /(إدارة|اجتماع|عميل|خطة|عرض)/.test(probe)) {
+    return "management";
+  }
+  if (/\b(ops|operations|logistics|delivery|schedule|shoot\s*prep)\b/i.test(probe) || /(تشغيل|عمليات|تنسيق)/.test(probe)) {
+    return "operations";
+  }
+  return "general";
+}
+
+function normalizeTaskPriority(raw: unknown, fallbackText = ""): "low" | "medium" | "high" | "urgent" {
+  const clean = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (VALID_TASK_PRIORITIES.has(clean)) {
+    return clean as "low" | "medium" | "high" | "urgent";
+  }
+  if (clean === "normal" || clean === "med" || clean === "عادي") return "medium";
+  if (clean === "critical" || clean === "asap" || clean === "p0" || clean === "عاجل" || clean === "مستعجل") {
+    return "urgent";
+  }
+  if (clean === "important" || clean === "p1" || clean === "مهم") return "high";
+
+  const probe = `${clean} ${fallbackText}`;
+  if (/\b(urgent|asap|critical|immediately|rush)\b/i.test(probe) || /(عاجل|مستعجل|فورا|فوراً|ضروري جدا|حالا|حالاً)/.test(probe)) {
+    return "urgent";
+  }
+  if (/\b(high\s*priority|high|important|priority)\b/i.test(probe) || /(أولوية عالية|اولوية عالية|مهم جداً|مهم جدا|مهم)/.test(probe)) {
+    return "high";
+  }
+  if (/\b(low\s*priority|low|whenever|minor)\b/i.test(probe) || /(أولوية منخفضة|اولوية منخفضة|منخفض|غير عاجل)/.test(probe)) {
+    return "low";
+  }
+  return "medium";
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function containsToken(haystackLower: string, needleLower: string): boolean {
+  if (!needleLower || needleLower.length < 2) return false;
+  if (/[\u0600-\u06FF]/.test(needleLower)) {
+    return haystackLower.includes(needleLower);
+  }
+  const rx = new RegExp(`(^|[^a-z0-9])${escapeRegExp(needleLower)}($|[^a-z0-9])`, "i");
+  return rx.test(haystackLower);
+}
+
+/**
+ * Parses explicit (`YYYY-MM-DD`, `DD/MM/YYYY`) or relative (`today`, `tomorrow`, `بكرة`, `next week`, `in N days`)
+ * due dates anchored strictly to `todayCairoYmd`.
+ */
+export function parseCairoDueDateFromText(
+  text: string,
+  todayCairoYmd: string,
+): string | undefined {
+  if (!text) return undefined;
+  const trimmed = text.trim();
+
+  // Direct ISO date
+  const isoMatch = trimmed.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+  if (isoMatch) return isoMatch[1];
+
+  // DD/MM/YYYY or DD-MM-YYYY
+  const dmyMatch = trimmed.match(/\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b/);
+  if (dmyMatch) {
+    const dd = Number(dmyMatch[1]);
+    const mm = Number(dmyMatch[2]);
+    const yyyy = Number(dmyMatch[3]);
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      return `${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+    }
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(todayCairoYmd)) return undefined;
+  const lower = trimmed.toLowerCase();
+
+  // Day after tomorrow (must check BEFORE tomorrow!)
+  if (
+    /\b(day\s+after\s+tomorrow|ba3d\s+bokra)\b/i.test(lower) ||
+    /(بعد\s*بكرة|بعد\s*بكره|بعد\s*غد)/.test(trimmed)
+  ) {
+    return addDaysToYmd(todayCairoYmd, 2);
+  }
+  // Tomorrow
+  if (
+    /\b(tomorrow|tmrw|bokra|bukra)\b/i.test(lower) ||
+    /(بكرة|بكره|غداً|غدا)/.test(trimmed)
+  ) {
+    return addDaysToYmd(todayCairoYmd, 1);
+  }
+  // Today
+  if (
+    /\b(today|tonight|eod|el\s*naharda|elnaharda|naharda)\b/i.test(lower) ||
+    /(النهارده|النهاردة|اليوم)/.test(trimmed)
+  ) {
+    return todayCairoYmd;
+  }
+  // Next week
+  if (
+    /\bnext\s+week\b/i.test(lower) ||
+    /(الأسبوع\s*الجاي|الاسبوع\s*الجاي|الأسبوع\s*القادم|الاسبوع\s*القادم)/.test(trimmed)
+  ) {
+    return addDaysToYmd(todayCairoYmd, 7);
+  }
+  // In N days / خلال N يوم / بعد N أيام
+  const inDaysEn = lower.match(/\b(?:in|within|after)\s+(\d{1,2})\s+days?\b/i);
+  if (inDaysEn) {
+    const n = Number(inDaysEn[1]);
+    if (n >= 1 && n <= 60) return addDaysToYmd(todayCairoYmd, n);
+  }
+  const inDaysAr = trimmed.match(/(?:خلال|بعد)\s*(\d{1,2})\s*(?:أيام|ايام|يوم)/);
+  if (inDaysAr) {
+    const n = Number(inDaysAr[1]);
+    if (n >= 1 && n <= 60) return addDaysToYmd(todayCairoYmd, n);
+  }
+
+  return undefined;
+}
+
+function getAllRoster(ctx?: AdminAiWorkspaceContext): SafeWorkerRosterEntry[] {
+  const byId = new Map<string, SafeWorkerRosterEntry>();
+  for (const w of ctx?.ops?.approvedWorkerRoster ?? []) byId.set(w.id, w);
+  for (const w of ctx?.hr?.approvedWorkerRoster ?? []) byId.set(w.id, w);
+  return Array.from(byId.values());
+}
+
+function resolveWorkerMatchesFromRaw(
+  raw: unknown,
+  roster: SafeWorkerRosterEntry[],
+): { ids: string[]; names: string[] } {
+  const items: string[] = Array.isArray(raw)
+    ? raw.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    : typeof raw === "string" && raw.trim()
+      ? raw
+          .split(/[,،&+]+/)
+          .map((x) => x.trim())
+          .filter(Boolean)
+      : [];
+
+  if (items.length === 0) return { ids: [], names: [] };
+
+  const byId = new Map(roster.map((w) => [w.id, w]));
+  const ids: string[] = [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  for (const token of items) {
+    const clean = token.trim();
+    const direct = byId.get(clean);
+    if (direct) {
+      if (!seen.has(direct.id)) {
+        seen.add(direct.id);
+        ids.push(direct.id);
+        names.push(direct.name);
+      }
+      continue;
+    }
+
+    if (roster.length === 0) {
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        ids.push(clean);
+      }
+      continue;
+    }
+
+    // Fuzzy match by full name, email prefix, or first name
+    const lower = clean.toLowerCase();
+    const matched =
+      roster.find((w) => w.name.toLowerCase() === lower) ??
+      roster.find((w) => w.emailPrefix && w.emailPrefix.toLowerCase() === lower) ??
+      roster.find((w) => {
+        const first = w.name.toLowerCase().split(/\s+/)[0] ?? "";
+        return first.length >= 3 && (first === lower || lower === w.name.toLowerCase());
+      }) ??
+      roster.find(
+        (w) =>
+          lower.length >= 3 &&
+          (w.name.toLowerCase().includes(lower) ||
+            (w.emailPrefix && w.emailPrefix.toLowerCase().includes(lower))),
+      );
+
+    if (matched && !seen.has(matched.id)) {
+      seen.add(matched.id);
+      ids.push(matched.id);
+      names.push(matched.name);
+    }
+  }
+
+  return { ids: ids.slice(0, 20), names: names.slice(0, 20) };
+}
+
+function matchWorkersInText(
+  text: string,
+  roster: SafeWorkerRosterEntry[],
+): { ids: string[]; names: string[] } {
+  if (!text || roster.length === 0) return { ids: [], names: [] };
+  const lower = text.toLowerCase();
+  const ids: string[] = [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  for (const w of roster) {
+    const fullLower = w.name.toLowerCase();
+    const firstLower = fullLower.split(/\s+/)[0] ?? "";
+    const emailPref = (w.emailPrefix || "").toLowerCase();
+
+    const matched =
+      (fullLower.length >= 3 && containsToken(lower, fullLower)) ||
+      (emailPref.length >= 3 && containsToken(lower, emailPref)) ||
+      (firstLower.length >= 3 && containsToken(lower, firstLower));
+
+    if (matched && !seen.has(w.id)) {
+      seen.add(w.id);
+      ids.push(w.id);
+      names.push(w.name);
+    }
+  }
+  return { ids: ids.slice(0, 10), names: names.slice(0, 10) };
+}
+
+function matchProjectInContext(
+  rawId: string | undefined,
+  rawName: string | undefined,
+  probeText: string,
+  ctx?: AdminAiWorkspaceContext,
+): { id: string; name: string; accountId?: string } | null {
+  const projects = ctx?.ops?.activeProjects ?? [];
+  if (projects.length === 0) return null;
+
+  if (rawId) {
+    const byId = projects.find((p) => p.id === rawId);
+    if (byId) return { id: byId.id, name: byId.name, accountId: byId.accountId };
+  }
+
+  const nameClean = (rawName || "").trim().toLowerCase();
+  if (nameClean) {
+    const exact = projects.find((p) => p.name.toLowerCase() === nameClean);
+    if (exact) return { id: exact.id, name: exact.name, accountId: exact.accountId };
+    const partial = projects.find(
+      (p) =>
+        p.name.toLowerCase().includes(nameClean) ||
+        nameClean.includes(p.name.toLowerCase()) ||
+        (p.client && p.client !== "—" && p.client.toLowerCase() === nameClean),
+    );
+    if (partial) return { id: partial.id, name: partial.name, accountId: partial.accountId };
+  }
+
+  if (probeText) {
+    const lower = probeText.toLowerCase();
+    // 1. Exact full project name match (longest name first so "ARC Launch Q4" beats "ARC")
+    const sorted = [...projects].sort((a, b) => b.name.length - a.name.length);
+    for (const p of sorted) {
+      if (p.name.length >= 3 && containsToken(lower, p.name.toLowerCase())) {
+        return { id: p.id, name: p.name, accountId: p.accountId };
+      }
+    }
+    // 2. Client name match if unambiguous
+    for (const p of sorted) {
+      if (p.client && p.client !== "—" && p.client.length >= 3 && containsToken(lower, p.client.toLowerCase())) {
+        return { id: p.id, name: p.name, accountId: p.accountId };
+      }
+    }
+    // 3. Distinctive project token match (e.g. "ARC" for "ARC Launch")
+    const stopWords = new Set(["the", "for", "project", "campaign", "launch", "studio", "social", "web", "app", "new", "task", "tasks"]);
+    for (const p of sorted) {
+      const tokens = p.name
+        .toLowerCase()
+        .split(/[\s\-_/]+/)
+        .filter((tok) => tok.length >= 3 && !stopWords.has(tok));
+      if (tokens.some((tok) => containsToken(lower, tok))) {
+        return { id: p.id, name: p.name, accountId: p.accountId };
+      }
+    }
+  }
+
+  return null;
+}
+
+function matchAccountInContext(
+  rawId: string | undefined,
+  rawName: string | undefined,
+  probeText: string,
+  inheritedAccountId: string | undefined,
+  ctx?: AdminAiWorkspaceContext,
+): { id: string; name: string } | null {
+  const accounts = ctx?.ops?.workspaceAccounts ?? [];
+  if (accounts.length === 0) return null;
+
+  if (rawId) {
+    const byId = accounts.find((a) => a.id === rawId);
+    if (byId) return { id: byId.id, name: byId.name };
+  }
+  if (inheritedAccountId) {
+    const inherited = accounts.find((a) => a.id === inheritedAccountId);
+    if (inherited) return { id: inherited.id, name: inherited.name };
+  }
+
+  const nameClean = (rawName || "").trim().toLowerCase();
+  if (nameClean) {
+    const exact = accounts.find((a) => a.name.toLowerCase() === nameClean);
+    if (exact) return { id: exact.id, name: exact.name };
+    const partial = accounts.find(
+      (a) => a.name.toLowerCase().includes(nameClean) || nameClean.includes(a.name.toLowerCase()),
+    );
+    if (partial) return { id: partial.id, name: partial.name };
+  }
+
+  if (probeText) {
+    const lower = probeText.toLowerCase();
+    const sorted = [...accounts].sort((a, b) => b.name.length - a.name.length);
+    for (const a of sorted) {
+      if (a.name.length >= 3 && containsToken(lower, a.name.toLowerCase())) {
+        return { id: a.id, name: a.name };
+      }
+    }
+  }
+  return null;
+}
+
+function sanitizeSubtaskStrings(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const text =
+      typeof item === "string"
+        ? item.trim()
+        : item && typeof item === "object" && typeof (item as { title?: unknown }).title === "string"
+          ? ((item as { title: string }).title).trim()
+          : "";
+    if (!text) continue;
+    const clipped = text.slice(0, 140);
+    const key = clipped.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clipped);
+    if (out.length >= 10) break;
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /**
@@ -65,7 +470,8 @@ export function sanitizeAdminAiActions(rawActions: unknown, role: AdminRole): Ad
 }
 
 /**
- * Strictly validates a proposed confirmed-action draft against the caller's role & schema.
+ * Strictly validates a proposed confirmed-action draft against the caller's role & schema,
+ * tolerating common LLM field aliases while enforcing strict `ops_admin` project/account ownership.
  */
 export function sanitizeAdminAiDraft(
   rawDraft: unknown,
@@ -74,42 +480,84 @@ export function sanitizeAdminAiDraft(
 ): AdminAiDraft | null {
   if (!rawDraft || typeof rawDraft !== "object" || Array.isArray(rawDraft)) return null;
   const rec = rawDraft as Record<string, unknown>;
-  const type = typeof rec.type === "string" ? (rec.type.trim() as AdminAiDraft["type"]) : null;
+  const type = normalizeDraftType(rec.type);
   if (!type || !(type in DRAFT_ROLE_ALLOWLIST)) return null;
   if (!DRAFT_ROLE_ALLOWLIST[type].includes(role)) return null;
 
-  const rosterIds = new Set<string>([
-    ...(ctx?.ops?.approvedWorkerRoster ?? []).map((w) => w.id),
-    ...(ctx?.hr?.approvedWorkerRoster ?? []).map((w) => w.id),
-  ]);
-  const filterWorkerIds = (val: unknown): string[] | undefined => {
-    if (!Array.isArray(val)) return undefined;
-    const ids = val
-      .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-      .map((x) => x.trim())
-      .filter((id) => (rosterIds.size > 0 ? rosterIds.has(id) : true));
-    return ids.length > 0 ? Array.from(new Set(ids)).slice(0, 20) : undefined;
-  };
+  const roster = getAllRoster(ctx);
 
   if (type === "create_task") {
-    const title = typeof rec.title === "string" ? rec.title.trim().slice(0, 140) : "";
+    const rawTitle = rec.title ?? rec.name ?? rec.task ?? rec.taskTitle;
+    const title = typeof rawTitle === "string" ? rawTitle.trim().slice(0, 140) : "";
     if (!title) return null;
-    const description = typeof rec.description === "string" ? rec.description.trim().slice(0, 1000) : "";
-    const deptRaw = typeof rec.department === "string" ? rec.department.trim().toLowerCase() : "general";
-    const department = VALID_DEPARTMENTS.has(deptRaw) ? deptRaw : "general";
-    const prioRaw = typeof rec.priority === "string" ? rec.priority.trim().toLowerCase() : "medium";
-    const priority = (VALID_TASK_PRIORITIES.has(prioRaw) ? prioRaw : "medium") as
-      | "low"
-      | "medium"
-      | "high"
-      | "urgent";
+
+    const rawDesc = rec.description ?? rec.details ?? rec.notes ?? rec.brief;
+    const description = typeof rawDesc === "string" ? rawDesc.trim().slice(0, 1000) : "";
+    const department = normalizeDepartment(rec.department ?? rec.team, `${title} ${description}`);
+    const priority = normalizeTaskPriority(rec.priority ?? rec.urgency, `${title} ${description}`);
+
+    const rawDue = rec.dueDate ?? rec.due ?? rec.deadline ?? rec.due_date;
     const dueDate =
-      typeof rec.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.dueDate.trim())
-        ? rec.dueDate.trim()
+      typeof rawDue === "string" && rawDue.trim()
+        ? parseCairoDueDateFromText(rawDue, ctx?.todayCairoYmd ?? "")
         : undefined;
-    const projectId = typeof rec.projectId === "string" && rec.projectId.trim() ? rec.projectId.trim().slice(0, 80) : undefined;
+
+    const rawWorkers =
+      rec.workerIds ?? rec.assignedTo ?? rec.assignees ?? rec.assignee ?? rec.workers ?? rec.worker;
+    const resolvedWorkers = resolveWorkerMatchesFromRaw(rawWorkers, roster);
+
+    const rawProjectId =
+      typeof (rec.projectId ?? rec.project_id) === "string" &&
+      String(rec.projectId ?? rec.project_id).trim()
+        ? String(rec.projectId ?? rec.project_id).trim().slice(0, 80)
+        : undefined;
+    const rawProjectName =
+      typeof (rec.projectName ?? rec.project) === "string" &&
+      String(rec.projectName ?? rec.project).trim()
+        ? String(rec.projectName ?? rec.project).trim().slice(0, 100)
+        : undefined;
+
+    // Resolve project against loaded context. For `ops_admin`, `ctx.ops.activeProjects` contains
+    // ONLY this AM's owned projects, so any foreign projectId/projectName is strictly stripped.
+    const matchedProject = matchProjectInContext(rawProjectId, rawProjectName, "", ctx);
+    const projectId =
+      role === "ops_admin"
+        ? matchedProject?.id
+        : matchedProject?.id ?? (ctx?.ops ? undefined : rawProjectId);
     const projectName =
-      typeof rec.projectName === "string" && rec.projectName.trim() ? rec.projectName.trim().slice(0, 100) : undefined;
+      role === "ops_admin"
+        ? matchedProject?.name
+        : matchedProject?.name ?? rawProjectName;
+
+    const rawAccountId =
+      typeof (rec.accountId ?? rec.account_id) === "string" &&
+      String(rec.accountId ?? rec.account_id).trim()
+        ? String(rec.accountId ?? rec.account_id).trim().slice(0, 80)
+        : undefined;
+    const rawAccountName =
+      typeof (rec.accountName ?? rec.account ?? rec.client) === "string" &&
+      String(rec.accountName ?? rec.account ?? rec.client).trim()
+        ? String(rec.accountName ?? rec.account ?? rec.client).trim().slice(0, 100)
+        : undefined;
+
+    const matchedAccount = matchAccountInContext(
+      rawAccountId,
+      rawAccountName,
+      "",
+      matchedProject?.accountId,
+      ctx,
+    );
+    const accountId =
+      role === "ops_admin"
+        ? matchedAccount?.id
+        : matchedAccount?.id ?? (ctx?.ops ? undefined : rawAccountId);
+    const accountName =
+      role === "ops_admin"
+        ? matchedAccount?.name
+        : matchedAccount?.name ?? rawAccountName;
+
+    const subtasks = sanitizeSubtaskStrings(rec.subtasks ?? rec.checklist ?? rec.steps);
+
     return {
       type: "create_task",
       title,
@@ -117,9 +565,20 @@ export function sanitizeAdminAiDraft(
       department,
       priority,
       ...(dueDate ? { dueDate } : {}),
-      ...(filterWorkerIds(rec.workerIds) ? { workerIds: filterWorkerIds(rec.workerIds) } : {}),
+      ...(resolvedWorkers.ids.length > 0
+        ? {
+            workerIds: resolvedWorkers.ids,
+            assignedTo: resolvedWorkers.ids,
+            ...(resolvedWorkers.names.length > 0
+              ? { assignedWorkerNames: resolvedWorkers.names }
+              : {}),
+          }
+        : {}),
       ...(projectId ? { projectId } : {}),
       ...(projectName ? { projectName } : {}),
+      ...(accountId ? { accountId } : {}),
+      ...(accountName ? { accountName } : {}),
+      ...(subtasks ? { subtasks } : {}),
     };
   }
 
@@ -139,7 +598,8 @@ export function sanitizeAdminAiDraft(
     ) as "all" | "department" | "individual";
     const deptRaw = typeof rec.department === "string" ? rec.department.trim().toLowerCase() : "";
     const department = VALID_DEPARTMENTS.has(deptRaw) ? deptRaw : undefined;
-    const workerIds = filterWorkerIds(rec.workerIds);
+    const resolved = resolveWorkerMatchesFromRaw(rec.workerIds ?? rec.assignedTo, roster);
+    const workerIds = resolved.ids.length > 0 ? resolved.ids : undefined;
     return {
       type: "send_hr_alert",
       title,
@@ -176,6 +636,281 @@ export function sanitizeAdminAiDraft(
 }
 
 /**
+ * Sanitizes both batch `drafts[]` and single `draft` payloads into a clean, deduplicated array.
+ */
+export function sanitizeAdminAiDrafts(
+  rawDrafts: unknown,
+  rawSingleDraft: unknown,
+  role: AdminRole,
+  ctx?: AdminAiWorkspaceContext,
+): AdminAiDraft[] {
+  const candidates: unknown[] = [];
+  if (Array.isArray(rawDrafts)) candidates.push(...rawDrafts);
+  if (rawSingleDraft) candidates.push(rawSingleDraft);
+
+  const out: AdminAiDraft[] = [];
+  const seen = new Set<string>();
+  for (const item of candidates) {
+    const clean = sanitizeAdminAiDraft(item, role, ctx);
+    if (!clean) continue;
+    const key =
+      clean.type === "create_task"
+        ? `create_task:${clean.title.toLowerCase()}:${clean.projectId ?? ""}`
+        : clean.type === "send_hr_alert"
+          ? `send_hr_alert:${clean.title.toLowerCase()}`
+          : `${clean.type}:${JSON.stringify(clean).slice(0, 120)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= MAX_BATCH_DRAFTS) break;
+  }
+  return out;
+}
+
+/**
+ * Detects whether a user prompt is asking to create/assign one or more tasks
+ * across English, Arabic, and Franco-Arabic phrasings.
+ */
+export function hasTaskCreationIntent(message: string): boolean {
+  const trimmed = message.trim();
+  if (!trimmed) return false;
+  const q = trimmed.toLowerCase();
+
+  // Exclude pure read/query/reporting questions about existing tasks
+  if (
+    /^(show|list|what|which|how many|summarize|summary|status|count|check)\b/i.test(q) &&
+    !/\b(create|make|add|assign|draft|give|new|open|schedule)\b/i.test(q)
+  ) {
+    return false;
+  }
+  if (
+    /^(اعرض|عرض|ما هي|ايه|كم|لخص|ملخص|حالة)\b/.test(trimmed) &&
+    !/(اعمل|أنشئ|انشئ|ضيف|أضف|اضف|كلف|كلّف|ادي|إدي|جهز|إنشاء|انشاء)/.test(trimmed)
+  ) {
+    return false;
+  }
+
+  // English patterns
+  if (
+    /\b(create|make|add|draft|assign|give|schedule|open|log|set\s*up)\b[^.!?\n]{0,60}\b(a\s+|an\s+|new\s+|\d+\s+)?tasks?\b/i.test(
+      q,
+    ) ||
+    /\bnew\s+tasks?\b/i.test(q) ||
+    /\btasks?\s+(for|to)\s+\S+/i.test(q) ||
+    /\bassign\s+(?!the\s+client\b).{2,80}\bto\s+\S+/i.test(q)
+  ) {
+    return true;
+  }
+
+  // Arabic patterns
+  if (
+    /(اعمل|إعمل|أنشئ|انشئ|ضيف|أضف|اضف|جهز|جهّز|اكتب|إنشاء|انشاء|كلف|كلّف|ادي|ادّي|إدي|عايز|محتاج|اريد|أريد)\s*(لي|ل|لـ)?\s*.{0,45}?(مهمة|مهمه|مهام|تاسك|تاسكات)/.test(
+      trimmed,
+    ) ||
+    /(كلف|كلّف)\s+\S+\s+(بـ|ب|على)/.test(trimmed) ||
+    /^(تاسك|مهمة|مهمه)\s+(جديدة|جديد|لـ|ل|عن)/.test(trimmed)
+  ) {
+    return true;
+  }
+
+  // Franco-Arabic patterns
+  if (
+    /\b(e3mel|a3mel|3ayz|3ayez|deef|dif|2a3mel|kallef|eddi|e3mely|a3mely)\b[^.!?\n]{0,45}\b(task|tasks|taskat|mohema|maham)\b/i.test(
+      q,
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function cleanTaskTitle(raw: string, ar: boolean): string {
+  let s = raw.trim();
+  // Strip leading bullet / numbering
+  s = s.replace(/^\s*(?:[-*•]+|\d+[.)\-:])\s*/, "");
+  // Strip leading English command phrases
+  s = s.replace(
+    /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:create|make|add|draft|assign|give|schedule|open|log|set\s*up|new)\s+(?:a\s+|an\s+|me\s+a\s+|new\s+)?(?:tasks?|directive)\s*(?:for|to|about|on|:|-|—)?\s*/i,
+    "",
+  );
+  // Strip leading Franco-Arabic command phrases
+  s = s.replace(
+    /^(?:law\s+sama7t\s+)?(?:e3mel|a3mel|3ayz|3ayez|deef|dif|2a3mel|kallef|eddi|e3mely|a3mely)\s+(?:li\s+|l\s+)?(?:new\s+)?(?:task|tasks|taskat|mohema|maham)\s*(?:for|to|le|l|3an|:|-|—)?\s*/i,
+    "",
+  );
+  // Strip leading Arabic command phrases
+  s = s.replace(
+    /^(?:لو\s*سمحت\s+|من\s*فضلك\s+)?(?:اعمل|إعمل|أنشئ|انشئ|ضيف|أضف|اضف|جهز|جهّز|اكتب|إنشاء|انشاء|كلف|كلّف|ادي|ادّي|إدي|عايز|محتاج|اريد|أريد)\s*(?:لي\s+|ل\s+)?(?:مهمة|مهمه|تاسك)\s*(?:جديدة|جديد)?\s*(?:عن|لـ|ل|بـ|ب|:|-|—)?\s*/i,
+    "",
+  );
+  // Strip trailing inline priority/due modifiers so the title stays crisp
+  s = s
+    .replace(/\s*\b(?:due|deadline|by)\s+(?:20\d{2}-\d{2}-\d{2}|tomorrow|today|day\s+after\s+tomorrow|next\s+week|in\s+\d+\s+days?)\b.*$/i, "")
+    .replace(/\s*(?:بكرة|بكره|غداً|غدا|النهارده|النهاردة|اليوم|عاجل|مستعجل)\s*$/i, "")
+    .replace(/^[:\-—–,\s]+|[:\-—–,\s]+$/g, "")
+    .trim();
+
+  if (!s) return ar ? "مهمة تشغيل جديدة" : "New Studio Task";
+  // Capitalize first Latin letter cleanly
+  if (/^[a-z]/.test(s)) {
+    s = s.charAt(0).toUpperCase() + s.slice(1);
+  }
+  return s.slice(0, 120);
+}
+
+function extractInlineSubtasks(text: string): { mainText: string; subtasks: string[] } {
+  const markerRx = /\b(?:subtasks?|steps?|checklist)\s*[:\-]\s*([\s\S]+)$/i;
+  const arMarkerRx = /(?:مهام\s*فرعية|خطوات|تشيكلست)\s*[:\-]\s*([\s\S]+)$/;
+  const match = text.match(markerRx) ?? text.match(arMarkerRx);
+  if (!match || typeof match.index !== "number") {
+    return { mainText: text, subtasks: [] };
+  }
+  const mainText = text.slice(0, match.index).trim();
+  const tail = (match[1] ?? "").trim();
+  const rawParts = tail
+    .split(/\n|;|،|,/)
+    .map((x) => x.replace(/^\s*(?:[-*•]+|\d+[.)\-:])\s*/, "").trim())
+    .filter((x) => x.length >= 2);
+  return { mainText, subtasks: rawParts.slice(0, 10) };
+}
+
+function splitMultiTaskSegments(message: string): { header: string; items: string[] } {
+  const lines = message
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Case A: Explicit subtask section inside a single task — do NOT split into multiple top-level tasks
+  if (/(?:\b(?:subtasks?|steps?|checklist)\b|مهام\s*فرعية|خطوات)\s*[:\-]/i.test(message)) {
+    return { header: "", items: [message.trim()] };
+  }
+
+  // Case B: Multiple bullet or numbered lines
+  const bulletLines = lines.filter((l) => /^(?:[-*•]+|\d+[.)\-:])\s+\S/.test(l));
+  if (bulletLines.length >= 2) {
+    const firstBulletIdx = lines.findIndex((l) => /^(?:[-*•]+|\d+[.)\-:])\s+\S/.test(l));
+    const header = lines.slice(0, firstBulletIdx).join(" ").trim();
+    return { header, items: bulletLines.slice(0, MAX_BATCH_DRAFTS) };
+  }
+
+  // Case C: Single line with inline numbered items: "Create 2 tasks: 1. Design banner 2. Write copy"
+  const inlineNumbered = message.match(/(?:^|[\s:])1[.)\-]\s+[\s\S]+?\s+2[.)\-]\s+/);
+  if (inlineNumbered) {
+    const idx1 = message.search(/(?:^|[\s:])1[.)\-]\s+/);
+    const header = idx1 > 0 ? message.slice(0, idx1).trim() : "";
+    const tail = message.slice(Math.max(0, idx1)).trim();
+    const parts = tail
+      .split(/(?:^|\s+)\d+[.)\-]\s+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      return { header, items: parts.slice(0, MAX_BATCH_DRAFTS) };
+    }
+  }
+
+  // Case D: Explicit multi-task header + semicolon or newline list: "Create 3 tasks for ARC: Design hero; Shoot reel; Launch ads"
+  const multiHeaderRx =
+    /^([^:\n]*(?:\b(?:\d+\s+)?tasks\b|\b\d+\s+taskat\b|(?:مهام|تاسكات|\d+\s*(?:تاسك|مهمة|مهمه)))[^:\n]*):\s*([\s\S]+)$/i;
+  const multiMatch = message.match(multiHeaderRx);
+  if (multiMatch) {
+    const header = multiMatch[1].trim();
+    const body = multiMatch[2].trim();
+    const parts = body
+      .split(/\r?\n|;|؛/)
+      .map((p) => p.replace(/^\s*(?:[-*•]+|\d+[.)\-:])\s*/, "").trim())
+      .filter((p) => p.length >= 2);
+    if (parts.length >= 2) {
+      return { header, items: parts.slice(0, MAX_BATCH_DRAFTS) };
+    }
+  }
+
+  return { header: "", items: [message.trim()] };
+}
+
+/**
+ * Deterministic bilingual EN/AR/Franco-Arabic prompt-to-task extractor.
+ * Produces 1..8 sanitized `AdminAiCreateTaskDraft` objects strictly scoped to `ctx.role`.
+ */
+export function parseTaskDraftsFromPrompt(
+  message: string,
+  ctx: AdminAiWorkspaceContext,
+): AdminAiCreateTaskDraft[] {
+  const role = ctx.role;
+  if (!DRAFT_ROLE_ALLOWLIST.create_task.includes(role)) return [];
+
+  const ar = isArabicText(message);
+  const roster = getAllRoster(ctx);
+  const { header, items } = splitMultiTaskSegments(message);
+
+  // Shared defaults parsed from the batch header (if present)
+  const sharedWorkers = header ? matchWorkersInText(header, roster) : { ids: [], names: [] };
+  const sharedProject = header ? matchProjectInContext(undefined, undefined, header, ctx) : null;
+  const sharedAccount = header
+    ? matchAccountInContext(undefined, undefined, header, sharedProject?.accountId, ctx)
+    : null;
+  const sharedDue = header ? parseCairoDueDateFromText(header, ctx.todayCairoYmd) : undefined;
+  const sharedPrio = header ? normalizeTaskPriority("", header) : undefined;
+
+  const out: AdminAiCreateTaskDraft[] = [];
+  for (const rawItem of items) {
+    const { mainText, subtasks } = extractInlineSubtasks(rawItem);
+    const title = cleanTaskTitle(mainText, ar);
+    const probe = `${mainText} ${subtasks.join(" ")} ${header}`.trim();
+
+    const itemWorkers = matchWorkersInText(mainText, roster);
+    const workerIds = itemWorkers.ids.length > 0 ? itemWorkers.ids : sharedWorkers.ids;
+
+    const itemProject = matchProjectInContext(undefined, undefined, mainText, ctx) ?? sharedProject;
+    const itemAccount =
+      matchAccountInContext(undefined, undefined, mainText, itemProject?.accountId, ctx) ??
+      sharedAccount;
+
+    const dueDate = parseCairoDueDateFromText(mainText, ctx.todayCairoYmd) ?? sharedDue;
+    const itemPrioExplicit = normalizeTaskPriority("", mainText);
+    const priority =
+      itemPrioExplicit !== "medium"
+        ? itemPrioExplicit
+        : sharedPrio && sharedPrio !== "medium"
+          ? sharedPrio
+          : itemPrioExplicit;
+    let department = normalizeDepartment("", probe);
+    if (department === "general" && workerIds.length > 0) {
+      const primaryWorker = roster.find((w) => w.id === workerIds[0]);
+      if (primaryWorker?.department) {
+        department = normalizeDepartment(primaryWorker.department, "");
+      }
+    }
+
+    const candidate = sanitizeAdminAiDraft(
+      {
+        type: "create_task",
+        title,
+        description: ar
+          ? `تم تجهيز المهمة تلقائياً من طلب الأدمن: ${rawItem.trim()}`
+          : `Prepared from admin prompt: ${rawItem.trim()}`,
+        department,
+        priority,
+        ...(dueDate ? { dueDate } : {}),
+        ...(workerIds.length > 0 ? { workerIds } : {}),
+        ...(itemProject ? { projectId: itemProject.id, projectName: itemProject.name } : {}),
+        ...(itemAccount ? { accountId: itemAccount.id, accountName: itemAccount.name } : {}),
+        ...(subtasks.length > 0 ? { subtasks } : {}),
+      },
+      role,
+      ctx,
+    );
+
+    if (candidate && candidate.type === "create_task") {
+      out.push(candidate);
+    }
+    if (out.length >= MAX_BATCH_DRAFTS) break;
+  }
+
+  return out;
+}
+
+/**
  * Builds the concise role-scoped system prompt for external LLMs (keeps total prompt well inside Groq 8K TPM).
  */
 export function buildAdminSystemPrompt(role: AdminRole, serializedContext: string): string {
@@ -186,10 +921,29 @@ export function buildAdminSystemPrompt(role: AdminRole, serializedContext: strin
 
   const roleBoundary =
     role === "ops_admin"
-      ? "ROLE BOUNDARY (ops_admin): You ONLY handle Projects, Tasks, Client Submissions, and Client Portals. Politely decline HR payroll, salaries, attendance/workSessions, exceptions, or reimbursements."
+      ? "ROLE BOUNDARY (ops_admin): You ONLY handle this Account Manager's own My Workspace (/admin/workspace): their own client Accounts, their own Projects, and their own Tasks. Politely decline HR payroll/attendance/exceptions/reimbursements, Client Submissions/Leads, Client Portals, or any other Account Manager's accounts/projects/tasks."
       : role === "hr_admin"
         ? "ROLE BOUNDARY (hr_admin): You ONLY handle Workers, Attendance/Work Sessions, HR Dashboard, Exceptions, Reimbursements, Reports, and HR-POL-2026 Policy. Politely decline Client Portal, Submissions/Leads, or Ops-only Project/Task management."
         : "ROLE (super_admin): Full visibility across Operations, Clients, People, Attendance, HR-POL-2026, and Activity.";
+
+  const tasksHref = role === "ops_admin" ? "/admin/workspace?tab=tasks" : "/admin/tasks";
+  const taskSchemaGuidance =
+    role === "hr_admin"
+      ? [
+          "5. Optionally append at the very end a fenced JSON block:",
+          "```mft-actions",
+          '{"actions":[{"label":"HR Dashboard","href":"/admin/hr","kind":"navigate"}],"draft":null}',
+          "```",
+        ]
+      : [
+          "5. Whenever the user asks to create, add, or assign task(s) (in English, Arabic, or Franco-Arabic), ALWAYS append at the very end a valid `mft-actions` JSON block using exact IDs from the LIVE WORKSPACE SNAPSHOT:",
+          "Single task example:",
+          "```mft-actions",
+          `{"actions":[{"label":"Open Tasks","href":"${tasksHref}","kind":"navigate"}],"draft":{"type":"create_task","title":"Design May Reels Cover","description":"Create 5 reel covers for launch","department":"design","priority":"high","dueDate":"YYYY-MM-DD","workerIds":["<workerId>"],"projectId":"<projectId>","accountId":"<accountId>","subtasks":["Export 9:16","Send for review"]}}`,
+          "```",
+          'For 2+ tasks in one prompt, return `"drafts":[{...},{...}]` (each with `"type":"create_task"`).',
+          "Allowed departments: development, design, marketing, management, operations, general. Allowed priorities: low, medium, high, urgent.",
+        ];
 
   return [
     "You are MFT Super AI, the executive operations & HR copilot inside MFT Studio OS.",
@@ -197,12 +951,9 @@ export function buildAdminSystemPrompt(role: AdminRole, serializedContext: strin
     "RULES:",
     "1. Reply concisely in the SAME language as the user (Arabic RTL or English LTR) using clean markdown bullets.",
     "2. Base every number and name STRICTLY on the LIVE WORKSPACE SNAPSHOT below. Never invent workers, tasks, or metrics.",
-    "3. Never claim you modified Firestore directly — when asked to create a task, send an HR alert, or draft a client/HR message, propose it inside the `mft-actions` block so the admin can review and confirm.",
+    "3. Never claim you modified Firestore directly — when asked to create task(s), send an HR alert, or draft a client/HR message, ALWAYS emit the structured card inside the `mft-actions` block so the admin can create it in 1 click.",
     `4. Allowed draft types for this role: [${allowedDraftTypes}].`,
-    "5. Optionally append at the very end a fenced JSON block:",
-    "```mft-actions",
-    '{"actions":[{"label":"View Pending","href":"/admin/...","kind":"navigate"}],"draft":null}',
-    "```",
+    ...taskSchemaGuidance,
     "LIVE WORKSPACE SNAPSHOT:",
     serializedContext,
   ].join("\n");
@@ -222,10 +973,11 @@ function detectRoleBoundaryViolation(message: string, role: AdminRole): "hr_deni
   }
   if (role === "hr_admin") {
     const asksOps =
+      hasTaskCreationIntent(message) ||
       /\b(client\s*portal|rollout|submission|inbound\s*lead|leads|strapi|create\s+task|new\s+task|project\s*board|overdue\s*tasks?|pending[\s-]*approval\s*tasks?|client\s*reply)\b/i.test(
         q,
       ) ||
-      /(بورتال العميل|عملاء جدد|ليدز|طلبات العملاء|إنشاء مهمة|اعمل مهمة|تاسك جديد|المشاريع|مهام متأخرة|رد على عميل)/.test(
+      /(بورتال العميل|عملاء جدد|ليدز|طلبات العملاء|إنشاء مهمة|اعمل مهمة|اعمل تاسك|ضيف تاسك|تاسك جديد|المشاريع|مهام متأخرة|رد على عميل)/.test(
         message,
       );
     if (asksOps) return "ops_denied";
@@ -239,7 +991,12 @@ function detectRoleBoundaryViolation(message: string, role: AdminRole): "hr_deni
 export function runAdminAiLocal(
   message: string,
   ctx: AdminAiWorkspaceContext,
-): { reply: string; actions: AdminAiAction[]; draft: AdminAiDraft | null } {
+): {
+  reply: string;
+  actions: AdminAiAction[];
+  draft: AdminAiDraft | null;
+  drafts: AdminAiDraft[];
+} {
   const ar = isArabicText(message);
   const q = message.toLowerCase();
   const role = ctx.role;
@@ -251,17 +1008,18 @@ export function runAdminAiLocal(
   if (violation === "hr_denied") {
     return {
       reply: ar
-        ? "صلاحية حسابك الحالية هي **مدير الحسابات والعمليات (`ops_admin`)**، لذلك بيانات الحضور والرواتب والاستثناءات والمصاريف (HR) متاحة فقط لحساب **HR Admin** أو **Super Admin**.\n\nأقدر أساعدك فوراً في المشاريع، المهام، طلبات العملاء، وبورتال العملاء."
-        : "Your current role is **Operations / Account Manager (`ops_admin`)**, so HR attendance, payroll, exceptions, and reimbursements are restricted to **HR Admin** or **Super Admin**.\n\nI can help immediately with Projects, Tasks, Client Submissions, and Client Rollout Portals.",
+        ? "صلاحية حسابك الحالية هي **مدير الحسابات (`ops_admin`)**، لذلك بيانات الحضور والرواتب والاستثناءات والمصاريف (HR) متاحة فقط لحساب **HR Admin** أو **Super Admin**.\n\nأقدر أساعدك فوراً داخل **مساحة عملي (My Workspace)** في حساباتك، مشاريعك، ومهام فريقك."
+        : "Your current role is **Account Manager (`ops_admin`)**, so HR attendance, payroll, exceptions, and reimbursements are restricted to **HR Admin** or **Super Admin**.\n\nI can help immediately inside **My Workspace** with your own Accounts, Projects, and Tasks.",
       actions: sanitizeAdminAiActions(
         [
-          { label: ar ? "المشاريع" : "Projects", href: "/admin/projects" },
-          { label: ar ? "المهام" : "Tasks", href: "/admin/tasks" },
-          { label: ar ? "طلبات العملاء" : "Submissions", href: "/admin/submissions" },
+          { label: ar ? "مساحة عملي" : "My Workspace", href: "/admin/workspace" },
+          { label: ar ? "مشاريعي" : "My Projects", href: "/admin/workspace?tab=projects" },
+          { label: ar ? "مهامي" : "My Tasks", href: "/admin/workspace?tab=tasks" },
         ],
         role,
       ),
       draft: null,
+      drafts: [],
     };
   }
   if (violation === "ops_denied") {
@@ -278,62 +1036,36 @@ export function runAdminAiLocal(
         role,
       ),
       draft: null,
+      drafts: [],
     };
   }
 
-  // 2. Confirmed Draft Intents (never mutates DB directly)
-  if (
-    canOps &&
-    (/\b(create|draft|make|assign|new)\s+(a\s+)?task\b/i.test(q) ||
-      /(اعمل|أنشئ|انشئ|اكتب|جهز|إنشاء)\s*(لي\s*)?(مهمة|تاسك)/.test(message))
-  ) {
-    const cleanedTitle =
-      message
-        .replace(/^(please\s+)?(create|draft|make|assign|new)\s+(a\s+)?task(\s+(for|to|about))?\s*/i, "")
-        .replace(/^(لو سمحت\s+)?(اعمل|أنشئ|انشئ|اكتب|جهز|إنشاء)\s*(لي\s*)?(مهمة|تاسك)\s*(جديدة\s*)?(عن|لـ|ل)?\s*/i, "")
-        .trim()
-        .slice(0, 100) || (ar ? "مهمة تشغيل جديدة" : "New Studio Task");
-    const deptGuess = /design|تصميم|جرافيك/i.test(message)
-      ? "design"
-      : /market|سوشيال|تسويق|ميديا/i.test(message)
-        ? "marketing"
-        : /dev|كود|موقع|برمجة|web/i.test(message)
-          ? "development"
-          : "general";
-    const prioGuess = /urgent|عاجل|فورا/i.test(message)
-      ? "urgent"
-      : /high|مهم|أولوية عالية/i.test(message)
-        ? "high"
-        : "medium";
-    const matchedWorker = (ctx.ops?.approvedWorkerRoster ?? []).find((w) =>
-      message.toLowerCase().includes(w.name.toLowerCase().split(" ")[0]),
-    );
-    const matchedProject = (ctx.ops?.activeProjects ?? []).find((p) =>
-      message.toLowerCase().includes(p.name.toLowerCase()),
-    );
+  // 2. Confirmed Draft Intents (never mutates DB directly — produces 1-click cards)
+  if (canOps && hasTaskCreationIntent(message)) {
+    const taskDrafts = parseTaskDraftsFromPrompt(message, ctx);
+    if (taskDrafts.length > 0) {
+      const first = taskDrafts[0];
+      const reply =
+        taskDrafts.length === 1
+          ? ar
+            ? `جهزت لك المهمة أدناه (**${first.title}**). راجع التفاصيل أو عدّلها واضغط **إنشاء المهمة** لحفظها فوراً.`
+            : `I prepared your task card below (**${first.title}**). Review or edit any field and click **Create Task** to save it immediately.`
+          : ar
+            ? `جهزت لك **${taskDrafts.length} مهام** أدناه:\n${taskDrafts.map((t, i) => `${i + 1}. **${t.title}**`).join("\n")}\n\nراجعها واضغط **إنشاء الكل (${taskDrafts.length})** أو أنشئ كل مهمة على حدة.`
+            : `I prepared **${taskDrafts.length} task cards** below:\n${taskDrafts.map((t, i) => `${i + 1}. **${t.title}**`).join("\n")}\n\nReview or tweak any field and click **Create All (${taskDrafts.length}) Tasks** or create individually.`;
 
-    const draft = sanitizeAdminAiDraft(
-      {
-        type: "create_task",
-        title: cleanedTitle,
-        description: ar
-          ? `تم تجهيز المسودة من طلب الأدمن: ${message.trim()}`
-          : `Drafted from admin request: ${message.trim()}`,
-        department: deptGuess,
-        priority: prioGuess,
-        ...(matchedWorker ? { workerIds: [matchedWorker.id] } : {}),
-        ...(matchedProject ? { projectId: matchedProject.id, projectName: matchedProject.name } : {}),
-      },
-      role,
-      ctx,
-    );
-    return {
-      reply: ar
-        ? `جهزت لك مسودة المهمة أدناه (**${cleanedTitle}**). راجع التفاصيل أو عدّلها واضغط **تأكيد إنشاء المهمة** لحفظها في النظام.`
-        : `I prepared a task draft below (**${cleanedTitle}**). Review or edit the fields and click **Confirm & Create Task** to save it.`,
-      actions: sanitizeAdminAiActions([{ label: ar ? "كل المهام" : "All Tasks", href: "/admin/tasks" }], role),
-      draft,
-    };
+      return {
+        reply,
+        actions: sanitizeAdminAiActions(
+          role === "ops_admin"
+            ? [{ label: ar ? "مهامي" : "My Tasks", href: "/admin/workspace?tab=tasks" }]
+            : [{ label: ar ? "كل المهام" : "All Tasks", href: "/admin/tasks" }],
+          role,
+        ),
+        draft: first,
+        drafts: taskDrafts,
+      };
+    }
   }
 
   if (
@@ -361,6 +1093,7 @@ export function runAdminAiLocal(
         : "I drafted an HR alert below. Nothing is sent until you review it and click **Confirm & Send Alert**.",
       actions: sanitizeAdminAiActions([{ label: ar ? "لوحة HR" : "HR Dashboard", href: "/admin/hr" }], role),
       draft,
+      drafts: draft ? [draft] : [],
     };
   }
 
@@ -387,13 +1120,16 @@ export function runAdminAiLocal(
         ? "جهزت لك مسودة رد جاهزة للنسخ والتعديل للعميل."
         : "Here is a ready-to-copy client reply draft you can customize before sending.",
       actions: sanitizeAdminAiActions(
-        [
-          { label: ar ? "طلبات العملاء" : "Submissions", href: "/admin/submissions?status=new" },
-          { label: ar ? "بورتال العملاء" : "Client Portal", href: "/admin/client-portal" },
-        ],
+        role === "ops_admin"
+          ? [{ label: ar ? "حساباتي" : "My Accounts", href: "/admin/workspace?tab=accounts" }]
+          : [
+              { label: ar ? "طلبات العملاء" : "Submissions", href: "/admin/submissions?status=new" },
+              { label: ar ? "بورتال العملاء" : "Client Portal", href: "/admin/client-portal" },
+            ],
         role,
       ),
       draft,
+      drafts: draft ? [draft] : [],
     };
   }
 
@@ -421,6 +1157,7 @@ export function runAdminAiLocal(
         : "I prepared an HR policy notice draft aligned with HR-POL-2026 — you can copy it directly.",
       actions: sanitizeAdminAiActions([{ label: ar ? "مختبر اللائحة" : "Policy Lab", href: "/admin/hr/policy-lab" }], role),
       draft,
+      drafts: draft ? [draft] : [],
     };
   }
 
@@ -462,6 +1199,7 @@ export function runAdminAiLocal(
         role,
       ),
       draft: null,
+      drafts: [],
     };
   }
 
@@ -504,6 +1242,7 @@ export function runAdminAiLocal(
         role,
       ),
       draft: null,
+      drafts: [],
     };
   }
 
@@ -549,6 +1288,7 @@ export function runAdminAiLocal(
         role,
       ),
       draft: null,
+      drafts: [],
     };
   }
 
@@ -572,21 +1312,33 @@ export function runAdminAiLocal(
         : ar
           ? "- لا توجد مهام بانتظار المراجعة."
           : "- No tasks awaiting approval.";
-    const reply = ar
-      ? `**ملخص العمليات والمشاريع (${ctx.todayCairoYmd}):**\n- المشاريع النشطة: **${o.activeProjects.length}** من إجمالي **${o.projectsTotal}**\n- المهام المفتوحة: **${o.openTasks}** (${o.inProgressCount} قيد التنفيذ)\n- طلبات العملاء الجديدة: **${o.newSubmissionsCount}** | بورتالات العملاء: **${o.clientPortalsCount}**\n\n**مهام بانتظار الاعتماد (${o.pendingApprovalTasks.length}):**\n${approvalLines}\n\n**مهام متأخرة (${o.overdueTasks.length}):**\n${overdueLines}`
-      : `**Operations & Client Delivery Snapshot (${ctx.todayCairoYmd}):**\n- Active Projects: **${o.activeProjects.length}** / ${o.projectsTotal}\n- Open Tasks: **${o.openTasks}** (${o.inProgressCount} in-progress)\n- New Client Submissions: **${o.newSubmissionsCount}** | Client Portals: **${o.clientPortalsCount}**\n\n**Pending Approval (${o.pendingApprovalTasks.length}):**\n${approvalLines}\n\n**Overdue Tasks (${o.overdueTasks.length}):**\n${overdueLines}`;
+    const isOpsOnly = role === "ops_admin";
+    const reply = isOpsOnly
+      ? ar
+        ? `**ملخص مساحة عملي (${ctx.todayCairoYmd}):**\n- حساباتي: **${o.workspaceAccountsTotal}** | مشاريعي النشطة: **${o.activeProjects.length}** من **${o.projectsTotal}**\n- مهامي المفتوحة: **${o.openTasks}** (${o.inProgressCount} قيد التنفيذ)\n\n**مهام بانتظار الاعتماد (${o.pendingApprovalTasks.length}):**\n${approvalLines}\n\n**مهام متأخرة (${o.overdueTasks.length}):**\n${overdueLines}`
+        : `**My Workspace Snapshot (${ctx.todayCairoYmd}):**\n- My Accounts: **${o.workspaceAccountsTotal}** | My Active Projects: **${o.activeProjects.length}** / ${o.projectsTotal}\n- My Open Tasks: **${o.openTasks}** (${o.inProgressCount} in-progress)\n\n**Pending Approval (${o.pendingApprovalTasks.length}):**\n${approvalLines}\n\n**Overdue Tasks (${o.overdueTasks.length}):**\n${overdueLines}`
+      : ar
+        ? `**ملخص العمليات والمشاريع (${ctx.todayCairoYmd}):**\n- المشاريع النشطة: **${o.activeProjects.length}** من إجمالي **${o.projectsTotal}**\n- المهام المفتوحة: **${o.openTasks}** (${o.inProgressCount} قيد التنفيذ)\n- طلبات العملاء الجديدة: **${o.newSubmissionsCount}** | بورتالات العملاء: **${o.clientPortalsCount}**\n\n**مهام بانتظار الاعتماد (${o.pendingApprovalTasks.length}):**\n${approvalLines}\n\n**مهام متأخرة (${o.overdueTasks.length}):**\n${overdueLines}`
+        : `**Operations & Client Delivery Snapshot (${ctx.todayCairoYmd}):**\n- Active Projects: **${o.activeProjects.length}** / ${o.projectsTotal}\n- Open Tasks: **${o.openTasks}** (${o.inProgressCount} in-progress)\n- New Client Submissions: **${o.newSubmissionsCount}** | Client Portals: **${o.clientPortalsCount}**\n\n**Pending Approval (${o.pendingApprovalTasks.length}):**\n${approvalLines}\n\n**Overdue Tasks (${o.overdueTasks.length}):**\n${overdueLines}`;
     return {
       reply,
       actions: sanitizeAdminAiActions(
-        [
-          { label: ar ? "اعتماد المهام" : "Task Approvals", href: "/admin/tasks?status=pending-approval", kind: "filter" },
-          { label: ar ? "المشاريع" : "Projects", href: "/admin/projects", kind: "navigate" },
-          { label: ar ? "طلبات العملاء" : "New Leads", href: "/admin/submissions?status=new", kind: "filter" },
-          { label: ar ? "بورتال العملاء" : "Client Portal", href: "/admin/client-portal", kind: "navigate" },
-        ],
+        isOpsOnly
+          ? [
+              { label: ar ? "مهام بانتظار الاعتماد" : "My Task Approvals", href: "/admin/workspace?tab=tasks&status=pending-approval", kind: "filter" },
+              { label: ar ? "مشاريعي" : "My Projects", href: "/admin/workspace?tab=projects", kind: "navigate" },
+              { label: ar ? "حساباتي" : "My Accounts", href: "/admin/workspace?tab=accounts", kind: "navigate" },
+            ]
+          : [
+              { label: ar ? "اعتماد المهام" : "Task Approvals", href: "/admin/tasks?status=pending-approval", kind: "filter" },
+              { label: ar ? "المشاريع" : "Projects", href: "/admin/projects", kind: "navigate" },
+              { label: ar ? "طلبات العملاء" : "New Leads", href: "/admin/submissions?status=new", kind: "filter" },
+              { label: ar ? "بورتال العملاء" : "Client Portal", href: "/admin/client-portal", kind: "navigate" },
+            ],
         role,
       ),
       draft: null,
+      drafts: [],
     };
   }
 
@@ -612,26 +1364,38 @@ export function runAdminAiLocal(
   }
   if (ctx.ops) {
     const o = ctx.ops;
-    sections.push(
-      ar
-        ? `- **العمليات والعملاء:** ${o.activeProjects.length} مشروع نشط، ${o.openTasks} مهمة مفتوحة (${o.pendingApprovalTasks.length} بانتظار الاعتماد، ${o.overdueTasks.length} متأخرة)، ${o.newSubmissionsCount} طلب عميل جديد.`
-        : `- **Operations & Clients:** ${o.activeProjects.length} active projects, ${o.openTasks} open tasks (${o.pendingApprovalTasks.length} pending approval, ${o.overdueTasks.length} overdue), ${o.newSubmissionsCount} new client leads.`,
-    );
-    defaultActions.push(
-      { label: ar ? "المشاريع" : "Projects", href: "/admin/projects" },
-      { label: ar ? "اعتماد المهام" : "Pending Approvals", href: "/admin/tasks?status=pending-approval", kind: "filter" },
-    );
+    if (role === "ops_admin") {
+      sections.push(
+        ar
+          ? `- **مساحة عملي:** ${o.workspaceAccountsTotal} حساب، ${o.activeProjects.length} مشروع نشط، ${o.openTasks} مهمة مفتوحة (${o.pendingApprovalTasks.length} بانتظار الاعتماد، ${o.overdueTasks.length} متأخرة).`
+          : `- **My Workspace:** ${o.workspaceAccountsTotal} account(s), ${o.activeProjects.length} active project(s), ${o.openTasks} open task(s) (${o.pendingApprovalTasks.length} pending approval, ${o.overdueTasks.length} overdue).`,
+      );
+      defaultActions.push(
+        { label: ar ? "مشاريعي" : "My Projects", href: "/admin/workspace?tab=projects" },
+        { label: ar ? "مهام بانتظار الاعتماد" : "My Pending Approvals", href: "/admin/workspace?tab=tasks&status=pending-approval", kind: "filter" },
+      );
+    } else {
+      sections.push(
+        ar
+          ? `- **العمليات والعملاء:** ${o.activeProjects.length} مشروع نشط، ${o.openTasks} مهمة مفتوحة (${o.pendingApprovalTasks.length} بانتظار الاعتماد، ${o.overdueTasks.length} متأخرة)، ${o.newSubmissionsCount} طلب عميل جديد، ${o.clientPortalsCount} بورتال عميل.`
+          : `- **Operations & Clients:** ${o.activeProjects.length} active projects, ${o.openTasks} open tasks (${o.pendingApprovalTasks.length} pending approval, ${o.overdueTasks.length} overdue), ${o.newSubmissionsCount} new client leads, ${o.clientPortalsCount} client portals.`,
+      );
+      defaultActions.push(
+        { label: ar ? "اعتماد المهام" : "Pending Approvals", href: "/admin/tasks?status=pending-approval", kind: "filter" },
+        { label: ar ? "طلبات العملاء" : "Client Leads", href: "/admin/submissions?status=new", kind: "filter" },
+      );
+    }
   }
-
   sections.push(
     ar
-      ? "\nاسألني عن: **الحضور والمتأخرين**، **المهام المتأخرة**، **لائحة HR-POL-2026**، أو اطلب مني **إنشاء مسودة مهمة / تنبيه HR / رد على عميل**."
-      : "\nAsk me about: **live attendance & late staff**, **overdue/pending tasks**, **HR-POL-2026 rules**, or ask me to **draft a task, HR alert, or client reply**.",
+      ? "\nيمكنك أن تسألني عن الحضور اليوم، المهام المتأخرة، قواعد لائحة HR-POL-2026، أو تطلب مني إنشاء مهمة أو عدة مهام دفعة واحدة."
+      : "\nAsk me about today's attendance, overdue tasks, HR-POL-2026 rules, or prompt me to create a single task or multiple tasks at once.",
   );
 
   return {
     reply: sections.join("\n"),
     actions: sanitizeAdminAiActions(defaultActions, role),
     draft: null,
+    drafts: [],
   };
 }

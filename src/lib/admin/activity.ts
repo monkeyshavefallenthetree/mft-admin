@@ -4,6 +4,7 @@ import { addDoc, collection, serverTimestamp } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 
 export type ActivityEntity =
+  | "workspace"
   | "project"
   | "task"
   | "worker"

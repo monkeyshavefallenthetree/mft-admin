@@ -22,6 +22,12 @@ import {
 import { db } from "@/lib/firebase";
 import { getAuth } from "firebase/auth";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
+import { resolveAdminRole } from "@/lib/admin/nav";
+import {
+  getTaskAssignerLabel,
+  getTaskCreatorLabel,
+  hasDistinctCreator,
+} from "@/lib/admin/taskAttribution";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import LinkifiedText from "@/components/admin/ui/LinkifiedText";
 import RichDescriptionEditor from "@/components/admin/ui/RichDescriptionEditor";
@@ -101,6 +107,8 @@ export default function TaskDetailDrawer({
     setChatBusy(true);
     try {
       const admin = getAuth().currentUser;
+      const tokenRes = admin ? await admin.getIdTokenResult().catch(() => null) : null;
+      const callerRole = resolveAdminRole(admin?.email, tokenRes?.claims);
       const senderUid = admin?.uid ?? "admin";
       const senderName = admin?.displayName || admin?.email || "Admin";
 
@@ -112,6 +120,9 @@ export default function TaskDetailDrawer({
       });
 
       const recipientUids = getAssigneeIds(task.assignedTo);
+      const ownerCandidateEmails = [task.assignedByEmail, task.createdByEmail]
+        .filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+        .map((e) => e.trim().toLowerCase());
       void sendChatNotificationToWorkers(db, {
         recipientUids,
         taskId: task.id,
@@ -119,6 +130,8 @@ export default function TaskDetailDrawer({
         senderUid,
         senderName,
         messageText: chatInput,
+        senderIsOpsAdmin: callerRole === "ops_admin",
+        targetAdminEmails: ownerCandidateEmails.length > 0 ? ownerCandidateEmails : undefined,
       }).catch(() => {});
       setChatInput("");
     } finally {
@@ -416,6 +429,21 @@ export default function TaskDetailDrawer({
                   </span>
                 </div>
               )}
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2 py-0.5 font-semibold text-sky-800">
+                  Assigned by: {getTaskAssignerLabel(task)}
+                </span>
+                {hasDistinctCreator(task) && (
+                  <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-0.5 font-medium text-zinc-600">
+                    Created by: {getTaskCreatorLabel(task)}
+                  </span>
+                )}
+                {task.accountName && (
+                  <span className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-violet-50 px-2 py-0.5 font-semibold text-violet-700">
+                    Account: {task.accountName}
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* Pending Review Decision Banner */}

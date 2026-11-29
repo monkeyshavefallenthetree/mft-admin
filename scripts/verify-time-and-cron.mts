@@ -654,7 +654,7 @@ await test("PWA manifest, PNG icons, layout apple-mobile-web-app-capable meta, &
   assert.equal(vercel.crons[0].schedule, "0 22 * * *");
 });
 
-await test("verifyAdminFirebaseIdToken allows super_admin/hr_admin emails and rejects ops_admin (mayamahmoud@mft.com)", async () => {
+await test("verifyAdminFirebaseIdToken allows super_admin/hr_admin emails and rejects ops_admin (doaa, gloria) & removed (maya)", async () => {
   const mockLookup = (email: string) =>
     (async () =>
       new Response(JSON.stringify({ users: [{ localId: "u1", email }] }), {
@@ -662,11 +662,13 @@ await test("verifyAdminFirebaseIdToken allows super_admin/hr_admin emails and re
         headers: { "Content-Type": "application/json" },
       })) as typeof fetch;
 
-  const opsRes = await firestoreRest.verifyAdminFirebaseIdToken(
-    "fake-ops-token-12345678901234567890",
-    mockLookup("mayamahmoud@mft.com"),
-  );
-  assert.equal(opsRes.valid, false);
+  for (const deniedEmail of ["doaa@mft.com", "gloria@mft.com", "mayamahmoud@mft.com"]) {
+    const res = await firestoreRest.verifyAdminFirebaseIdToken(
+      "fake-ops-token-12345678901234567890",
+      mockLookup(deniedEmail),
+    );
+    assert.equal(res.valid, false, `${deniedEmail} must NOT pass HR/Super Admin cron auth`);
+  }
 
   const hrRes = await firestoreRest.verifyAdminFirebaseIdToken(
     "fake-hr-token-12345678901234567890",
@@ -1504,15 +1506,24 @@ await test("Cron: Optimistic updateTime conflict & deterministic dedupeDocId sup
   assert.equal(mockRace.store.has("adminNotifications/shift_autoclose_w_race_2026-11-25"), false);
 });
 
-await test("firestore.rules enforces 1-check-in/day deterministic IDs, approved-only OT lock, & admin-only list + worker shift_* get on adminNotifications", () => {
+await test("firestore.rules enforces 1-check-in/day deterministic IDs, approved-only OT lock, Account Managers (doaa & gloria, no maya), & adminNotifications", () => {
   const rules = fs.readFileSync(path.join(rootDir, "firestore.rules"), "utf8");
-  assert.match(rules, /id == request\.auth\.uid \+ '_' \+ request\.resource\.data\.date/);
+  assert.match(rules, /id == request\.auth\.uid \+ '_' \+ request\.resource\.data\.get\('date', ''\)/);
   assert.match(rules, /overtimeMinutes/);
   assert.match(rules, /isExternalMission/);
   assert.match(rules, /!\(resource\.data\.get\('isActive', false\) == false && request\.resource\.data\.get\('isActive', false\) == true\)/);
   assert.match(rules, /allow list: if isSuperAdmin\(\)/);
   assert.match(rules, /allow get: if isSuperAdmin\(\)/);
   assert.match(rules, /shift_\[a-z_\]\+_'/);
+  // Account Managers (ops_admin): doaa@mft.com & gloria@mft.com present in isOpsAdmin(), mayamahmoud@mft.com removed
+  assert.doesNotMatch(rules, /mayamahmoud@mft\.com/i, "mayamahmoud@mft.com must be removed from firestore.rules");
+  const opsFnMatch = rules.match(/function isOpsAdmin\(\)\s*\{[\s\S]*?\n    \}/);
+  assert.ok(opsFnMatch, "isOpsAdmin() helper must exist in firestore.rules");
+  assert.match(opsFnMatch![0], /"doaa@mft\.com"/);
+  assert.match(opsFnMatch![0], /"gloria@mft\.com"/);
+  const hrFnMatch = rules.match(/function isHrAdmin\(\)\s*\{[\s\S]*?\n    \}/);
+  assert.ok(hrFnMatch, "isHrAdmin() helper must exist in firestore.rules");
+  assert.doesNotMatch(hrFnMatch![0], /doaa@mft\.com|gloria@mft\.com/);
 });
 
 await test("hrPolicy2026.ts remains byte-identical with sibling worker repo when present", () => {

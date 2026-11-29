@@ -29,9 +29,16 @@ export interface Worker {
 export interface WorkSession extends SessionForHr {
   id: string;
   workerName?: string;
+  workerEmail?: string;
+  staffRole?: "hr_admin" | "ops_admin";
+  role?: string;
   isLate?: boolean;
   department?: string;
   isActive?: boolean;
+  presenceStatus?: "active" | "idle" | "offline";
+  shiftNote?: string | null;
+  currentTaskTitle?: string | null;
+  checkIns?: Array<{ timestamp?: string; taskTitle?: string; note?: string | null }>;
 }
 
 export interface TaskDoc {

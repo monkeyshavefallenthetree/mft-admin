@@ -10,16 +10,19 @@ import AdminAiDrawer from "@/components/admin/AdminAiDrawer";
 import NotificationCenter, {
   type NotificationAlertRow,
 } from "@/components/admin/NotificationCenter";
+import StaffShiftManager from "@/components/admin/shift/StaffShiftManager";
 import {
   NAV_GROUPS,
   ICONS,
   FILTERED_LINKS,
   NAVIGATE_EVENT,
   findNavItem,
-  getAdminRole,
   getAdminRoleMeta,
   getNavGroupsForRole,
   isPathAllowedForRole,
+  resolveAdminRole,
+  resolveHrefForRole,
+  type AdminRole,
   type NavItem,
 } from "@/lib/admin/nav";
 import {
@@ -45,7 +48,12 @@ function Icon({ d, className = "h-[18px] w-[18px]" }: { d: string; className?: s
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
-  const [user, setUser] = useState<{ email: string | null } | null>(null);
+  const [user, setUser] = useState<{
+    uid: string;
+    email: string | null;
+    displayName: string | null;
+    role: AdminRole;
+  } | null>(null);
   const [mobileOpenPath, setMobileOpenPath] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -68,12 +76,12 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     [pathname],
   );
 
-  const role = getAdminRole(user?.email);
+  const role: AdminRole = user?.role ?? "ops_admin";
   const roleMeta = getAdminRoleMeta(role);
   const defaultHref = roleMeta.defaultHref;
   const navGroups = getNavGroupsForRole(role);
 
-  const badges = useAdminBadges(!!user, role);
+  const badges = useAdminBadges(!!user && pathname !== "/admin/login", role);
   const { theme, setTheme } = useTheme();
   const [desktopOn, setDesktopOn] = useState(false);
   const [soundOn, setSoundOn] = useState(true);
@@ -100,18 +108,53 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   }, []);
 
   useEffect(() => {
+    if (pathname === "/admin/login") return;
+    let active = true;
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      if (!firebaseUser && pathname !== "/admin/login") {
+      if (!firebaseUser) {
+        if (active) {
+          setUser(null);
+          setLoading(false);
+        }
         router.replace("/admin/login");
-      } else {
-        setUser(firebaseUser ? { email: firebaseUser.email } : null);
+        return;
       }
-      setLoading(false);
+      void (async () => {
+        try {
+          const tokenResult = await firebaseUser.getIdTokenResult();
+          const resolvedRole = resolveAdminRole(firebaseUser.email, tokenResult.claims);
+          if (!active) return;
+          if (!resolvedRole) {
+            await signOut(auth).catch(() => {});
+            if (!active) return;
+            setUser(null);
+            setLoading(false);
+            router.replace("/admin/login");
+            return;
+          }
+          setUser({
+            uid: firebaseUser.uid,
+            email: firebaseUser.email,
+            displayName: firebaseUser.displayName,
+            role: resolvedRole,
+          });
+          setLoading(false);
+        } catch {
+          await signOut(auth).catch(() => {});
+          if (!active) return;
+          setUser(null);
+          setLoading(false);
+          router.replace("/admin/login");
+        }
+      })();
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [router, pathname]);
 
-  const routeAllowed = !user || isPathAllowedForRole(pathname, role);
+  const routeAllowed = !!user && isPathAllowedForRole(pathname, role);
   useEffect(() => {
     if (!loading && user && pathname !== "/admin/login" && !routeAllowed) {
       router.replace(defaultHref);
@@ -151,13 +194,14 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   }, []);
 
   const go = (href: string) => {
-    const target = new URL(href, window.location.origin);
+    const resolved = resolveHrefForRole(href, role);
+    const target = new URL(resolved, window.location.origin);
     if (!isPathAllowedForRole(target.pathname, role)) {
       router.push(defaultHref);
       return;
     }
     const samePage = target.pathname === window.location.pathname;
-    router.push(href);
+    router.push(resolved);
     if (samePage) window.setTimeout(() => window.dispatchEvent(new Event(URL_SYNC_EVENT)), 60);
   };
 
@@ -166,13 +210,14 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       const href = (e as CustomEvent<string>).detail;
       if (typeof href !== "string") return;
       e.preventDefault();
-      const target = new URL(href, window.location.origin);
+      const resolved = resolveHrefForRole(href, role);
+      const target = new URL(resolved, window.location.origin);
       if (!isPathAllowedForRole(target.pathname, role)) {
         router.push(defaultHref);
         return;
       }
       const samePage = target.pathname === window.location.pathname;
-      router.push(href);
+      router.push(resolved);
       if (samePage) window.setTimeout(() => window.dispatchEvent(new Event(URL_SYNC_EVENT)), 60);
     };
     window.addEventListener(NAVIGATE_EVENT, onNav);
@@ -229,7 +274,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   if (pathname === "/admin/login") return <>{children}</>;
 
-  if (loading || !routeAllowed) {
+  if (loading || !user || !routeAllowed) {
     return (
       <div className="flex h-screen items-center justify-center bg-[#09090b] text-white">
         <div className="flex flex-col items-center gap-4 animate-fade-in">
@@ -299,7 +344,10 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         key: "approvals",
         count: badges.pendingApprovals,
         label: "Task approvals waiting",
-        href: FILTERED_LINKS.pendingApprovals,
+        href:
+          role === "ops_admin"
+            ? "/admin/workspace?tab=tasks&status=pending-approval"
+            : FILTERED_LINKS.pendingApprovals,
         tone: "amber",
         icon: "M5 13l4 4L19 7",
       },
@@ -329,7 +377,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       },
       {
         key: "subs",
-        count: badges.newSubmissions,
+        count: role === "super_admin" ? badges.newSubmissions : 0,
         label: "New client submissions",
         href: FILTERED_LINKS.newSubmissions,
         tone: "emerald",
@@ -605,8 +653,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             </div>
           </div>
 
-          {/* Quick Studio Shortcuts */}
-          {(role === "super_admin" || role === "ops_admin") && (
+          {/* Quick Studio Shortcuts (Super Admin only) */}
+          {role === "super_admin" && (
             <div className="hidden items-center gap-1.5 lg:flex">
               <Link
                 href="/admin/client-portal"
@@ -632,6 +680,16 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                 />
               </Link>
             </div>
+          )}
+
+          {/* Persistent Staff Shift Timer — STRICTLY gated to HR Admin & Account Managers (NEVER Super Admin) */}
+          {user && (user.role === "hr_admin" || user.role === "ops_admin") && user.email && (
+            <StaffShiftManager
+              uid={user.uid}
+              email={user.email}
+              displayName={user.displayName}
+              staffRole={user.role}
+            />
           )}
 
           {/* MFT Super AI Copilot Trigger */}
@@ -693,6 +751,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             onToggleOpen={() => setBellOpen((o) => !o)}
             onClose={() => setBellOpen(false)}
             onNavigate={go}
+            role={role}
             roleLabel={roleMeta.label}
             defaultHref={roleMeta.defaultHref}
             readerKey={readerKey}

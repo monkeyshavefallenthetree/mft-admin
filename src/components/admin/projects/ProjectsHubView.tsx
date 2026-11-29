@@ -1,14 +1,17 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useCallback, useState, useMemo } from "react";
 import { Project, TaskRow, Worker, HubViewMode, getAssigneeIds, parseDate } from "./types";
 import { stripRichHtml } from "@/components/admin/ui/LinkifiedText";
 import { ChartCard, BarCompare, DonutBreakdown, DonutSlice } from "@/components/admin/ui/Charts";
+import { getAccountManagerDirectory, getAccountManagerProfile } from "@/lib/admin/nav";
+import type { WorkspaceAccount } from "@/lib/admin/workspace";
 
 interface Props {
   projects: Project[];
   tasks: TaskRow[];
   workers: Worker[];
+  workspaceAccounts?: WorkspaceAccount[];
   unreadByProject: Map<string, number>;
   onSelectProject: (projectId: string) => void;
   onOpenProjectChat?: (project: Project) => void;
@@ -25,6 +28,7 @@ export default function ProjectsHubView({
   projects,
   tasks,
   workers,
+  workspaceAccounts = [],
   unreadByProject,
   onSelectProject,
   onOpenProjectChat,
@@ -37,10 +41,41 @@ export default function ProjectsHubView({
   const [hubView, setHubView] = useState<HubViewMode>("grid");
   const [search, setSearch] = useState("");
   const [clientFilter, setClientFilter] = useState<string>("all");
+  const [amFilter, setAmFilter] = useState<string>("all");
   const [filterTab, setFilterTab] = useState<"all" | "active" | "needs-approval" | "completed" | "unread">("all");
   const [sortField, setSortField] = useState<SortField>("updated");
   const [sortDir, setSortDir] = useState<"ascending" | "descending">("descending");
   const [showAnalytics, setShowAnalytics] = useState(true);
+
+  const amDirectory = useMemo(() => getAccountManagerDirectory({ includeSuperAdmin: true }), []);
+
+  const accountByProjectId = useMemo(() => {
+    const map = new Map<string, WorkspaceAccount>();
+    for (const acc of workspaceAccounts) {
+      for (const pid of acc.linkedProjectIds ?? []) {
+        map.set(pid, acc);
+      }
+    }
+    return map;
+  }, [workspaceAccounts]);
+
+  const getProjectAm = useCallback(
+    (p: Project): { email: string; name: string } | null => {
+      const directEmail = (p.accountManagerEmail || "").trim().toLowerCase();
+      if (directEmail) {
+        return { email: directEmail, name: p.accountManagerName || getAccountManagerProfile(directEmail).name };
+      }
+      const linked =
+        (p.accountId ? workspaceAccounts.find((a) => a.id === p.accountId) : null) ??
+        accountByProjectId.get(p.id);
+      if (linked?.ownerEmail) {
+        const clean = linked.ownerEmail.trim().toLowerCase();
+        return { email: clean, name: linked.ownerName || getAccountManagerProfile(clean).name };
+      }
+      return null;
+    },
+    [workspaceAccounts, accountByProjectId],
+  );
 
   const workerMap = useMemo(() => {
     const map = new Map<string, Worker>();
@@ -75,14 +110,17 @@ export default function ProjectsHubView({
     );
   }, [unreadByProject]);
 
-  const getProjectEffectiveStatus = (p: Project) => {
-    if (p.status === "completed") return "completed";
-    const pTasks = tasks.filter((t) => t.projectId === p.id);
-    if (pTasks.length > 0 && pTasks.every((t) => t.status === "completed")) {
-      return "completed";
-    }
-    return p.status || "active";
-  };
+  const getProjectEffectiveStatus = useCallback(
+    (p: Project) => {
+      if (p.status === "completed") return "completed";
+      const pTasks = tasks.filter((t) => t.projectId === p.id);
+      if (pTasks.length > 0 && pTasks.every((t) => t.status === "completed")) {
+        return "completed";
+      }
+      return p.status || "active";
+    },
+    [tasks],
+  );
 
   const activeProjectsCount = projects.filter((p) => getProjectEffectiveStatus(p) === "active").length;
   const completedProjectsCount = projects.filter((p) => getProjectEffectiveStatus(p) === "completed").length;
@@ -135,14 +173,20 @@ export default function ProjectsHubView({
       if (filterTab === "needs-approval" && !projectsNeedingApproval.has(p.id)) return false;
       if (filterTab === "unread" && !projectsWithUnread.has(p.id)) return false;
       if (clientFilter !== "all" && (p.clientName || "").trim() !== clientFilter) return false;
+      if (amFilter !== "all") {
+        const am = getProjectAm(p);
+        if (amFilter === "unassigned" && am) return false;
+        if (amFilter !== "unassigned" && am?.email !== amFilter) return false;
+      }
 
       if (!q) return true;
       const matchName = (p.name || "").toLowerCase().includes(q);
       const matchClient = (p.clientName || "").toLowerCase().includes(q);
+      const matchAm = (getProjectAm(p)?.name || "").toLowerCase().includes(q);
       const matchTags = (p.projectTypes || []).join(" ").toLowerCase().includes(q);
       const matchDesc = (p.description || "").toLowerCase().includes(q);
 
-      return matchName || matchClient || matchTags || matchDesc;
+      return matchName || matchClient || matchAm || matchTags || matchDesc;
     });
 
     const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -168,7 +212,20 @@ export default function ProjectsHubView({
     });
 
     return list;
-  }, [projects, search, filterTab, clientFilter, sortField, sortDir, projectsNeedingApproval, projectsWithUnread, tasks]);
+  }, [
+    projects,
+    search,
+    filterTab,
+    clientFilter,
+    amFilter,
+    sortField,
+    sortDir,
+    projectsNeedingApproval,
+    projectsWithUnread,
+    tasks,
+    getProjectEffectiveStatus,
+    getProjectAm,
+  ]);
 
   const handleColumnSort = (field: SortField) => {
     if (sortField === field) {
@@ -410,6 +467,22 @@ export default function ProjectsHubView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Account Manager Filter */}
+            <select
+              value={amFilter}
+              onChange={(e) => setAmFilter(e.target.value)}
+              aria-label="Filter by account manager"
+              className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:bg-white focus:outline-none cursor-pointer"
+            >
+              <option value="all">All Account Mgrs</option>
+              {amDirectory.map((am) => (
+                <option key={am.email} value={am.email}>
+                  AM: {am.name}
+                </option>
+              ))}
+              <option value="unassigned">Unassigned AM</option>
+            </select>
+
             {/* Client Filter */}
             {uniqueClients.length > 0 && (
               <select
@@ -548,12 +621,13 @@ export default function ProjectsHubView({
           <p className="mt-1 text-xs text-zinc-500">
             Try clearing your search query or switching back to all projects.
           </p>
-          {(filterTab !== "all" || clientFilter !== "all" || search) && (
+          {(filterTab !== "all" || clientFilter !== "all" || amFilter !== "all" || search) && (
             <button
               type="button"
               onClick={() => {
                 setFilterTab("all");
                 setClientFilter("all");
+                setAmFilter("all");
                 setSearch("");
               }}
               className="mt-4 brutal-btn"
@@ -628,15 +702,25 @@ export default function ProjectsHubView({
                     </span>
                   </div>
 
-                  {/* Project Title & Client */}
+                  {/* Project Title, Client & Account Manager */}
                   <h3 className="text-base font-bold text-zinc-950 tracking-tight group-hover:text-red-600 transition-colors line-clamp-1">
                     {p.name}
                   </h3>
-                  {p.clientName && (
-                    <p className="text-xs font-semibold text-red-600 mt-0.5">
-                      {p.clientName}
-                    </p>
-                  )}
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    {p.clientName && (
+                      <span className="text-xs font-semibold text-red-600">
+                        {p.clientName}
+                      </span>
+                    )}
+                    {(() => {
+                      const am = getProjectAm(p);
+                      return am ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
+                          AM: {am.name}
+                        </span>
+                      ) : null;
+                    })()}
+                  </div>
 
                   {/* Description */}
                   {p.description && (
@@ -859,11 +943,21 @@ export default function ProjectsHubView({
                       <div className="font-semibold text-sm text-zinc-950 group-hover:text-red-600 transition-colors truncate max-w-xs">
                         {p.name}
                       </div>
-                      {p.clientName && (
-                        <div className="text-[11px] text-red-600 font-medium">
-                          {p.clientName}
-                        </div>
-                      )}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                        {p.clientName && (
+                          <span className="text-[11px] text-red-600 font-medium">
+                            {p.clientName}
+                          </span>
+                        )}
+                        {(() => {
+                          const am = getProjectAm(p);
+                          return am ? (
+                            <span className="inline-flex items-center rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                              AM: {am.name}
+                            </span>
+                          ) : null;
+                        })()}
+                      </div>
                     </th>
 
                     <td className="py-3.5 px-4">

@@ -7,7 +7,9 @@ import {
   getDocs,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -22,6 +24,7 @@ export type AdminNotificationCategory = "chat" | "project" | "task" | "client" |
 export interface AdminNotificationDoc {
   id: string;
   targetRoles: AdminRole[];
+  targetEmails?: string[] | null;
   category: AdminNotificationCategory;
   eventType: string;
   title: string;
@@ -72,6 +75,13 @@ export function getAdminNotificationCreatedMs(
 
 export interface NotifyAdminsInput {
   targetRoles: AdminRole[];
+  /**
+   * Optional lowercase email allowlist for `ops_admin` recipients.
+   * `super_admin` always receives the notification; when provided and non-empty,
+   * ONLY matching `ops_admin` subscribers receive Web Push & in-app alerts,
+   * preventing cross-Account-Manager privacy leaks.
+   */
+  targetEmails?: string[];
   category: AdminNotificationCategory;
   eventType: string;
   title: string;
@@ -83,6 +93,13 @@ export interface NotifyAdminsInput {
   projectId?: string;
   taskId?: string;
   urgent?: boolean;
+  /**
+   * Optional deterministic document ID in `adminNotifications/{dedupeDocId}` for
+   * transactional at-most-once event delivery (e.g. `shift_clockin_${sessionId}`).
+   * If a document with this ID already exists, BOTH Firestore creation AND Web Push
+   * dispatch are skipped so multiple tabs/devices/cron never duplicate alerts.
+   */
+  dedupeDocId?: string;
 }
 
 type AdminSubRef = { collectionName: "adminPushSubscriptions" | "alerts"; docId: string };
@@ -134,6 +151,7 @@ export async function sendWebPushToAdminsFromAdmin(
   db: Firestore,
   opts: {
     roles: AdminRole[];
+    targetEmails?: string[];
     excludeUid?: string;
     title: string;
     body: string;
@@ -148,6 +166,14 @@ export async function sendWebPushToAdminsFromAdmin(
 ): Promise<void> {
   const subMap = new Map<string, StoredPushSubscription>();
   const refsByEndpoint = new Map<string, AdminSubRef[]>();
+  const allowedTargetEmailSet =
+    Array.isArray(opts.targetEmails) && opts.targetEmails.length > 0
+      ? new Set(
+          opts.targetEmails
+            .map((e) => e.trim().toLowerCase())
+            .filter(Boolean),
+        )
+      : null;
 
   const collectDoc = (
     collectionName: "adminPushSubscriptions" | "alerts",
@@ -167,6 +193,10 @@ export async function sendWebPushToAdminsFromAdmin(
 
     const role = normalizeAdminRole(data.role);
     if (role && !opts.roles.includes(role)) return;
+    if (role === "ops_admin" && allowedTargetEmailSet && allowedTargetEmailSet.size > 0) {
+      const subEmail = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+      if (!subEmail || !allowedTargetEmailSet.has(subEmail)) return;
+    }
 
     const addSub = (s: StoredPushSubscription) => {
       subMap.set(s.endpoint, s);
@@ -246,9 +276,17 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
     .map((r) => normalizeAdminRole(r))
     .filter((r): r is AdminRole => r !== null);
   const roles = Array.from(new Set<AdminRole>(["super_admin", ...normalizedInputRoles]));
+  const normalizedTargetEmails = Array.from(
+    new Set(
+      (input.targetEmails ?? [])
+        .map((e) => (typeof e === "string" ? e.trim().toLowerCase() : ""))
+        .filter(Boolean),
+    ),
+  );
 
   const payload = {
     targetRoles: roles,
+    targetEmails: normalizedTargetEmails.length > 0 ? normalizedTargetEmails : null,
     category: input.category,
     eventType: input.eventType,
     title: input.title,
@@ -264,26 +302,69 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
   };
 
   let createdId: string | null = null;
-  try {
-    const ref = await addDoc(collection(db, "adminNotifications"), payload);
-    createdId = ref.id;
-  } catch {
+
+  if (input.dedupeDocId) {
+    const safeId = input.dedupeDocId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 140);
+    const dedupeRef = doc(db, "adminNotifications", safeId);
     try {
-      const ref = await addDoc(collection(db, "alerts"), {
-        ...payload,
-        type: "schedule",
-        isRead: false,
-        hasPenalty: false,
-        adminNotif: true,
+      const created = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(dedupeRef);
+        if (snap.exists()) return false;
+        tx.set(dedupeRef, payload);
+        return true;
       });
+      if (!created) {
+        // Already notified by another tab, device, or server reconciliation cron.
+        return;
+      }
+      createdId = safeId;
+    } catch (txErr) {
+      const errCode =
+        txErr && typeof txErr === "object" && "code" in txErr
+          ? String((txErr as { code?: unknown }).code || "")
+          : "";
+      const errMsg =
+        txErr && typeof txErr === "object" && "message" in txErr
+          ? String((txErr as { message?: unknown }).message || "")
+          : "";
+      if (
+        errCode.includes("permission-denied") ||
+        errMsg.toLowerCase().includes("missing or insufficient permissions")
+      ) {
+        try {
+          await setDoc(dedupeRef, payload);
+          createdId = safeId;
+        } catch {
+          return;
+        }
+      } else {
+        console.warn("[AdminNotifications] Deterministic notification tx failed:", txErr);
+        return;
+      }
+    }
+  } else {
+    try {
+      const ref = await addDoc(collection(db, "adminNotifications"), payload);
       createdId = ref.id;
-    } catch (err2) {
-      console.warn("[AdminNotifications] Could not create adminNotification:", err2);
+    } catch {
+      try {
+        const ref = await addDoc(collection(db, "alerts"), {
+          ...payload,
+          type: "schedule",
+          isRead: false,
+          hasPenalty: false,
+          adminNotif: true,
+        });
+        createdId = ref.id;
+      } catch (err2) {
+        console.warn("[AdminNotifications] Could not create adminNotification:", err2);
+      }
     }
   }
 
   void sendWebPushToAdminsFromAdmin(db, {
     roles,
+    targetEmails: normalizedTargetEmails.length > 0 ? normalizedTargetEmails : undefined,
     excludeUid: input.actorUid,
     title: input.title,
     body: input.body,

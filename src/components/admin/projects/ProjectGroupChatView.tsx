@@ -11,7 +11,7 @@ import {
   type ProjectChatMessage,
 } from "@/lib/projectChat";
 import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
-import { getAdminRole, getAdminRoleMeta } from "@/lib/admin/nav";
+import { ACCOUNT_MANAGER_EMAILS, getAdminRoleMeta, resolveAdminRole } from "@/lib/admin/nav";
 import { toast } from "@/lib/admin/feedback";
 import LinkifiedText from "@/components/admin/ui/LinkifiedText";
 import {
@@ -113,6 +113,8 @@ export default function ProjectGroupChatView({
 
       const fullName = `${worker.firstName || ""} ${worker.lastName || ""}`.trim() || worker.id;
       const currentAdmin = getAuth().currentUser;
+      const tokenRes = currentAdmin ? await currentAdmin.getIdTokenResult().catch(() => null) : null;
+      const callerRole = resolveAdminRole(currentAdmin?.email, tokenRes?.claims);
       const adminName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
 
       if (isAdded) {
@@ -145,6 +147,8 @@ export default function ProjectGroupChatView({
           senderRole: "admin",
           isSystem: true,
           recipientWorkerIds: [worker.id],
+          ownerEmail: project.accountManagerEmail ?? null,
+          senderIsOpsAdmin: callerRole === "ops_admin",
         });
         toast.success(`Added ${fullName} to group chat`);
       } else {
@@ -166,13 +170,18 @@ export default function ProjectGroupChatView({
     setSending(true);
     try {
       const u = getAuth().currentUser;
-      const role = getAdminRole(u?.email);
-      const roleMeta = getAdminRoleMeta(role);
+      const tokenResult = u ? await u.getIdTokenResult().catch(() => null) : null;
+      const role = resolveAdminRole(u?.email, tokenResult?.claims);
+      const roleMeta = role ? getAdminRoleMeta(role) : null;
       const senderUid = u?.uid ?? "admin";
+      const emailLocal = u?.email ? u.email.split("@")[0] : "";
+      const prettyLocal = emailLocal ? emailLocal[0].toUpperCase() + emailLocal.slice(1) : "";
       const senderName =
         u?.displayName ||
         (role === "ops_admin"
-          ? "Account Manager"
+          ? prettyLocal
+            ? `${prettyLocal} · Account Manager`
+            : "Account Manager"
           : role === "super_admin"
           ? "Super Admin"
           : u?.email || "Admin");
@@ -184,8 +193,10 @@ export default function ProjectGroupChatView({
         senderUid,
         senderName,
         senderRole: "admin",
-        senderTitle: roleMeta.label,
+        senderTitle: roleMeta?.label ?? "Admin",
         recipientWorkerIds: projectMemberIds,
+        ownerEmail: project.accountManagerEmail ?? null,
+        senderIsOpsAdmin: role === "ops_admin",
       });
     } catch (err) {
       console.error("[ProjectGroupChat] send error:", err);
@@ -287,20 +298,32 @@ export default function ProjectGroupChatView({
             </span>
           </div>
 
-          <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-sky-50/50 border border-sky-100">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-7 h-7 rounded-full bg-sky-600 text-white font-bold text-xs flex items-center justify-center shrink-0">
-                AM
-              </span>
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-zinc-900 truncate">Account Manager</p>
-                <p className="text-[11px] text-zinc-500 truncate">mayamahmoud@mft.com</p>
+          {ACCOUNT_MANAGER_EMAILS.map((amEmail) => {
+            const local = amEmail.split("@")[0] || "AM";
+            const displayName = local[0].toUpperCase() + local.slice(1);
+            const initials = local.slice(0, 2).toUpperCase();
+            return (
+              <div
+                key={amEmail}
+                className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-sky-50/50 border border-sky-100"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-7 h-7 rounded-full bg-sky-600 text-white font-bold text-xs flex items-center justify-center shrink-0">
+                    {initials}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-900 truncate">
+                      {displayName} · Account Manager
+                    </p>
+                    <p className="text-[11px] text-zinc-500 truncate">{amEmail}</p>
+                  </div>
+                </div>
+                <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-sky-100/80 text-sky-700">
+                  Account Mgr
+                </span>
               </div>
-            </div>
-            <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-sky-100/80 text-sky-700">
-              Account Mgr
-            </span>
-          </div>
+            );
+          })}
 
           <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 px-1 pt-2">
             Assigned Project Team ({memberWorkers.length})
