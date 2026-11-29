@@ -2,11 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, signOut } from "firebase/auth";
-import { auth, db } from "@/lib/firebase";
+import { auth } from "@/lib/firebase";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import CommandPalette from "@/components/admin/CommandPalette";
 import AdminAiDrawer from "@/components/admin/AdminAiDrawer";
+import NotificationCenter, {
+  type NotificationAlertRow,
+} from "@/components/admin/NotificationCenter";
 import {
   NAV_GROUPS,
   ICONS,
@@ -26,12 +29,10 @@ import {
   setDesktopNotify,
   testAdminLockScreenPush,
 } from "@/lib/admin/useAdminBadges";
-import { markAdminNotificationRead, markAllAdminNotificationsRead } from "@/lib/adminNotifications";
 import { isSoundEnabled, playAdminSound, setSoundEnabled } from "@/lib/admin/sound";
 import { FeedbackHost, confirmDialog, toast } from "@/lib/admin/feedback";
 import { useTheme, type ThemePref } from "@/lib/admin/theme";
 import { logActivity } from "@/lib/admin/activity";
-import { CAIRO_TZ, cairoYmd, formatCairoTime } from "@/lib/admin/cairoTime";
 import { URL_SYNC_EVENT } from "@/lib/admin/useUrlState";
 
 function Icon({ d, className = "h-[18px] w-[18px]" }: { d: string; className?: string }) {
@@ -40,23 +41,6 @@ function Icon({ d, className = "h-[18px] w-[18px]" }: { d: string; className?: s
       <path strokeLinecap="round" strokeLinejoin="round" d={d} />
     </svg>
   );
-}
-
-function formatNotifTimestamp(d?: Date): string {
-  if (!d || Number.isNaN(d.getTime())) return "";
-  const nowMs = Date.now();
-  const s = Math.floor((nowMs - d.getTime()) / 1000);
-  if (cairoYmd(d) === cairoYmd(nowMs)) {
-    if (s < 60) return "just now";
-    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-    return `${Math.floor(s / 3600)}h ago · ${formatCairoTime(d)}`;
-  }
-  const datePart = new Intl.DateTimeFormat("en-US", {
-    timeZone: CAIRO_TZ,
-    month: "short",
-    day: "numeric",
-  }).format(d);
-  return `${datePart} · ${formatCairoTime(d)}`;
 }
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
@@ -68,7 +52,6 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   const [aiOpen, setAiOpen] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
-  const bellRef = useRef<HTMLDivElement>(null);
   const userRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
   const pathname = usePathname();
@@ -151,7 +134,6 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         e.preventDefault();
         setAiOpen((o) => !o);
       } else if (e.key === "Escape") {
-        setBellOpen(false);
         setUserMenuOpen(false);
         setMobileOpenPath(null);
       }
@@ -162,7 +144,6 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     const onClick = (e: MouseEvent) => {
-      if (bellRef.current && !bellRef.current.contains(e.target as Node)) setBellOpen(false);
       if (userRef.current && !userRef.current.contains(e.target as Node)) setUserMenuOpen(false);
     };
     document.addEventListener("mousedown", onClick);
@@ -312,56 +293,50 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   const totalAlerts = pendingTotal;
 
-  const alertRows = [
-    {
-      key: "approvals",
-      count: badges.pendingApprovals,
-      label: "Task approvals waiting",
-      href: FILTERED_LINKS.pendingApprovals,
-      tone: "amber",
-      icon: "M5 13l4 4L19 7",
-    },
-    {
-      key: "workers",
-      count: badges.pendingWorkers,
-      label: "Workers awaiting approval",
-      href: FILTERED_LINKS.pendingWorkers,
-      tone: "blue",
-      icon: ICONS.workers,
-    },
-    {
-      key: "exceptions",
-      count: badges.pendingExceptions,
-      label: "Exception requests pending",
-      href: FILTERED_LINKS.pendingExceptions,
-      tone: "orange",
-      icon: ICONS.exceptions,
-    },
-    {
-      key: "reimb",
-      count: badges.pendingReimbursements,
-      label: "Reimbursement claims to review",
-      href: FILTERED_LINKS.pendingReimbursements,
-      tone: "amber",
-      icon: ICONS.reimbursements,
-    },
-    {
-      key: "subs",
-      count: badges.newSubmissions,
-      label: "New client submissions",
-      href: FILTERED_LINKS.newSubmissions,
-      tone: "emerald",
-      icon: ICONS.submissions,
-    },
-  ].filter((r) => r.count > 0);
-
-  const toneClass: Record<string, string> = {
-    amber: "bg-amber-100 text-amber-700",
-    blue: "bg-blue-100 text-blue-700",
-    orange: "bg-orange-100 text-orange-700",
-    emerald: "bg-emerald-100 text-emerald-700",
-    red: "bg-red-100 text-red-700",
-  };
+  const alertRows: NotificationAlertRow[] = (
+    [
+      {
+        key: "approvals",
+        count: badges.pendingApprovals,
+        label: "Task approvals waiting",
+        href: FILTERED_LINKS.pendingApprovals,
+        tone: "amber",
+        icon: "M5 13l4 4L19 7",
+      },
+      {
+        key: "workers",
+        count: badges.pendingWorkers,
+        label: "Workers awaiting approval",
+        href: FILTERED_LINKS.pendingWorkers,
+        tone: "blue",
+        icon: ICONS.workers,
+      },
+      {
+        key: "exceptions",
+        count: badges.pendingExceptions,
+        label: "Exception requests pending",
+        href: FILTERED_LINKS.pendingExceptions,
+        tone: "orange",
+        icon: ICONS.exceptions,
+      },
+      {
+        key: "reimb",
+        count: badges.pendingReimbursements,
+        label: "Reimbursement claims to review",
+        href: FILTERED_LINKS.pendingReimbursements,
+        tone: "amber",
+        icon: ICONS.reimbursements,
+      },
+      {
+        key: "subs",
+        count: badges.newSubmissions,
+        label: "New client submissions",
+        href: FILTERED_LINKS.newSubmissions,
+        tone: "emerald",
+        icon: ICONS.submissions,
+      },
+    ] satisfies NotificationAlertRow[]
+  ).filter((r) => r.count > 0);
 
   const renderNavItem = (item: NavItem) => {
     const isActive =
@@ -713,269 +688,36 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           </button>
 
           {/* Notifications Center */}
-          <div className="relative" ref={bellRef}>
-            <button
-              type="button"
-              id="notifications-bell"
-              onClick={() => setBellOpen((o) => !o)}
-              className="relative rounded-xl border border-zinc-200/80 bg-white p-2 text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 cursor-pointer"
-              aria-label="Notifications"
-            >
-              <Icon
-                d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
-                className="h-4.5 w-4.5"
-              />
-              {totalAlerts > 0 && (
-                <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 font-code text-[9px] font-bold text-white ring-2 ring-white">
-                  {totalAlerts > 99 ? "99+" : totalAlerts}
-                </span>
-              )}
-            </button>
-
-            {bellOpen && (
-              <div
-                className="absolute right-0 mt-2 w-[24rem] overflow-hidden rounded-2xl border border-zinc-200 bg-white animate-scale-in"
-                style={{ boxShadow: "var(--mft-shadow-lg)" }}
-              >
-                <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3">
-                  <div>
-                    <p className="text-sm font-bold text-zinc-900">Notifications</p>
-                    <p className="text-[10px] text-zinc-500">{roleMeta.label}</p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {badges.unreadAdminNotifs > 0 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void markAllAdminNotificationsRead(db, badges.adminNotifications, readerKey)
-                        }
-                        className="text-[11px] font-semibold text-red-600 hover:text-red-700 cursor-pointer"
-                      >
-                        Mark all read
-                      </button>
-                    )}
-                    <span className="font-code text-xs text-zinc-500">{totalAlerts} open</span>
-                  </div>
-                </div>
-                <div className="flex w-full items-center gap-3 border-b border-zinc-100 bg-zinc-50 px-4 py-2.5 text-left">
-                  <Icon
-                    d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"
-                    className="h-4 w-4 text-zinc-500"
-                  />
-                  <span className="flex-1 text-xs text-zinc-700">Lock screen &amp; mobile push</span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      toast.info("Lock your phone screen now", {
-                        description: "Sending lock-screen push alert in 4 seconds...",
-                      });
-                      const ok = await testAdminLockScreenPush();
-                      setDesktopOn(desktopNotifyEnabled());
-                      if (!ok) {
-                        toast.warning("Enable push alerts first", {
-                          description: "Allow notifications in your browser/phone settings.",
-                        });
-                      }
-                    }}
-                    className="rounded border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-600 hover:bg-zinc-100 cursor-pointer"
-                  >
-                    Test (4s)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void toggleDesktop()}
-                    aria-label="Toggle push notifications"
-                    className={`relative h-5 w-9 rounded-full transition-colors cursor-pointer ${
-                      desktopOn ? "bg-red-600" : "bg-zinc-300"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${
-                        desktopOn ? "left-[18px]" : "left-0.5"
-                      }`}
-                    />
-                  </button>
-                </div>
-                <div className="flex w-full items-center gap-3 border-b border-zinc-100 bg-zinc-50/70 px-4 py-2 text-left">
-                  <Icon
-                    d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"
-                    className="h-4 w-4 text-zinc-500"
-                  />
-                  <span className="flex-1 text-xs text-zinc-700">Notification sound</span>
-                  <button
-                    type="button"
-                    onClick={() => playAdminSound({ force: true })}
-                    className="rounded border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-600 hover:bg-zinc-100 cursor-pointer"
-                  >
-                    Test
-                  </button>
-                  <button
-                    type="button"
-                    onClick={toggleSound}
-                    aria-label="Toggle notification sound"
-                    className={`relative h-5 w-9 rounded-full transition-colors cursor-pointer ${
-                      soundOn ? "bg-red-600" : "bg-zinc-300"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${
-                        soundOn ? "left-[18px]" : "left-0.5"
-                      }`}
-                    />
-                  </button>
-                </div>
-                <div className="max-h-[60vh] overflow-y-auto">
-                  {alertRows.length === 0 &&
-                    badges.chatNotifications.length === 0 &&
-                    badges.adminNotifications.length === 0 && (
-                      <div className="px-4 py-10 text-center">
-                        <p className="text-sm font-medium text-zinc-700">You&apos;re all caught up</p>
-                        <p className="mt-1 text-xs text-zinc-500">
-                          Nothing needs your attention right now.
-                        </p>
-                      </div>
-                    )}
-                  {alertRows.map((r) => (
-                    <Link
-                      key={r.key}
-                      href={r.href}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        setBellOpen(false);
-                        go(r.href);
-                      }}
-                      className="flex items-center gap-3 border-b border-zinc-50 px-4 py-3 transition-colors hover:bg-zinc-50"
-                    >
-                      <span
-                        className={`flex h-8 w-8 items-center justify-center rounded-lg ${
-                          toneClass[r.tone]
-                        }`}
-                      >
-                        <Icon d={r.icon} className="h-4 w-4" />
-                      </span>
-                      <span className="flex-1 text-[13px] text-zinc-700">{r.label}</span>
-                      <span className="rounded-full bg-zinc-900 px-2 py-0.5 font-code text-[11px] font-bold text-white">
-                        {r.count}
-                      </span>
-                    </Link>
-                  ))}
-                  {badges.chatNotifications.length > 0 && (
-                    <>
-                      <p className="bg-zinc-50 px-4 py-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                        Unread messages
-                      </p>
-                      {badges.chatNotifications.slice(0, 8).map((n) => {
-                        const nAny = n as typeof n & { projectId?: string };
-                        const projId =
-                          nAny.projectId ||
-                          (typeof n.taskId === "string" && n.taskId.startsWith("project:")
-                            ? n.taskId.slice("project:".length)
-                            : null);
-                        const chatHref = projId
-                          ? `/admin/projects?project=${encodeURIComponent(projId)}&view=chat`
-                          : n.taskId
-                            ? `/admin/tasks?task=${encodeURIComponent(n.taskId)}`
-                            : "/admin/tasks";
-                        return (
-                          <Link
-                            key={n.id}
-                            href={chatHref}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              setBellOpen(false);
-                              go(chatHref);
-                            }}
-                            className="flex items-start gap-3 border-b border-zinc-50 px-4 py-3 transition-colors hover:bg-zinc-50"
-                          >
-                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100 font-code text-[11px] font-bold text-red-700">
-                              {(n.senderName || "?").slice(0, 2).toUpperCase()}
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="flex items-center justify-between gap-2">
-                                <span className="truncate text-[13px] font-semibold text-zinc-900">
-                                  {n.senderName}
-                                </span>
-                                <span className="shrink-0 font-code text-[10px] text-zinc-400">
-                                  {formatNotifTimestamp(n.createdAt?.toDate())}
-                                </span>
-                              </span>
-                              <span className="block truncate text-[11px] text-zinc-500">
-                                on {n.taskTitle}
-                              </span>
-                              <span className="mt-0.5 block truncate text-xs text-zinc-700">
-                                {n.messagePreview}
-                              </span>
-                            </span>
-                          </Link>
-                        );
-                      })}
-                    </>
-                  )}
-                  {badges.adminNotifications.length > 0 && (
-                    <>
-                      <p className="bg-zinc-50 px-4 py-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                        Live System Activity ({badges.unreadAdminNotifs} unread)
-                      </p>
-                      {badges.adminNotifications.slice(0, 15).map((ev) => {
-                        const isUnread =
-                          !Array.isArray(ev.readBy) || !ev.readBy.includes(readerKey);
-                        const catBadge =
-                          ev.category === "hr"
-                            ? "bg-emerald-100 text-emerald-800"
-                            : ev.category === "project"
-                              ? "bg-blue-100 text-blue-800"
-                              : ev.category === "task"
-                                ? "bg-amber-100 text-amber-800"
-                                : "bg-red-100 text-red-800";
-                        return (
-                          <button
-                            key={ev.id}
-                            type="button"
-                            onClick={() => {
-                              void markAdminNotificationRead(db, ev.id, readerKey);
-                              setBellOpen(false);
-                              go(ev.href || roleMeta.defaultHref);
-                            }}
-                            className={`flex w-full items-start gap-3 border-b border-zinc-50 px-4 py-3 text-left transition-colors hover:bg-zinc-50 cursor-pointer ${
-                              isUnread ? "bg-red-50/35" : ""
-                            }`}
-                          >
-                            <span
-                              className={`mt-0.5 flex h-6 shrink-0 items-center justify-center rounded px-1.5 font-code text-[9px] font-bold uppercase ${catBadge}`}
-                            >
-                              {ev.category}
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="flex items-center justify-between gap-2">
-                                <span
-                                  className={`truncate text-xs ${
-                                    isUnread
-                                      ? "font-bold text-zinc-900"
-                                      : "font-medium text-zinc-700"
-                                  }`}
-                                >
-                                  {ev.title}
-                                </span>
-                                <span className="shrink-0 font-code text-[10px] text-zinc-400">
-                                  {formatNotifTimestamp(ev.createdAt?.toDate?.())}
-                                </span>
-                              </span>
-                              <span className="mt-0.5 block line-clamp-2 text-[11px] text-zinc-600">
-                                {ev.body}
-                              </span>
-                            </span>
-                            {isUnread && (
-                              <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-red-600" />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
+          <NotificationCenter
+            open={bellOpen}
+            onToggleOpen={() => setBellOpen((o) => !o)}
+            onClose={() => setBellOpen(false)}
+            onNavigate={go}
+            roleLabel={roleMeta.label}
+            defaultHref={roleMeta.defaultHref}
+            readerKey={readerKey}
+            totalAlerts={totalAlerts}
+            badges={badges}
+            alertRows={alertRows}
+            desktopOn={desktopOn}
+            soundOn={soundOn}
+            iosNeedsInstall={iosNeedsInstall}
+            onToggleDesktop={toggleDesktop}
+            onToggleSound={toggleSound}
+            onPlaySound={() => playAdminSound({ force: true })}
+            onTestLockScreenPush={async () => {
+              toast.info("Lock your phone screen now", {
+                description: "Sending lock-screen push alert in 4 seconds...",
+              });
+              const ok = await testAdminLockScreenPush();
+              setDesktopOn(desktopNotifyEnabled());
+              if (!ok) {
+                toast.warning("Enable push alerts first", {
+                  description: "Allow notifications in your browser/phone settings.",
+                });
+              }
+            }}
+          />
 
           {/* Quick Theme Toggle */}
           <button
