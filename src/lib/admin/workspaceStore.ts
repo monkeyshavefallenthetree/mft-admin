@@ -17,9 +17,9 @@ import { logActivity } from "./activity";
 import { getAccountManagerProfile } from "./nav";
 import {
   WORKSPACE_ACCOUNTS_COLLECTION,
-  buildProjectOwnershipSync,
-  buildProjectReassignSync,
+  buildProjectCoOwnershipPatch,
   findStaleAccountProjectLinks,
+  getProjectAccountIds,
   normalizeWorkspaceAccountInput,
   type WorkspaceAccount,
   type WorkspaceAccountFormInput,
@@ -32,10 +32,17 @@ import {
   type WorkspaceSettings,
 } from "./workspaceSettings";
 
+function projectLookupMap(projects?: WorkspaceProjectLike[]): Map<string, WorkspaceProjectLike> {
+  const map = new Map<string, WorkspaceProjectLike>();
+  for (const p of projects ?? []) map.set(p.id, p);
+  return map;
+}
+
 export async function createWorkspaceAccount(
   input: WorkspaceAccountFormInput,
   actor: { uid?: string | null; email?: string | null; name?: string | null; isSuperAdmin: boolean },
   allAccounts: WorkspaceAccount[] = [],
+  allProjects: WorkspaceProjectLike[] = [],
 ): Promise<string> {
   const payload = normalizeWorkspaceAccountInput(input, actor);
   if (!payload.name) throw new Error("Account name is required.");
@@ -47,23 +54,33 @@ export async function createWorkspaceAccount(
   });
 
   if (payload.linkedProjectIds && payload.linkedProjectIds.length > 0) {
-    const sync = buildProjectOwnershipSync({
-      accountId: ref.id,
-      ownerEmail: payload.ownerEmail,
-      ownerName: payload.ownerName,
-      prevProjectIds: [],
-      nextProjectIds: payload.linkedProjectIds,
-    });
+    const byId = projectLookupMap(allProjects);
     const staleLinks = findStaleAccountProjectLinks({
       targetAccountId: ref.id,
+      targetOwnerEmail: payload.ownerEmail,
       nextProjectIds: payload.linkedProjectIds,
       allAccounts,
     });
+    const staleAccountIdsByProject = new Map<string, string[]>();
+    for (const stale of staleLinks) {
+      for (const pid of stale.projectIdsToRemove) {
+        const list = staleAccountIdsByProject.get(pid) ?? [];
+        list.push(stale.accountId);
+        staleAccountIdsByProject.set(pid, list);
+      }
+    }
+
     const actorEmail = (actor.email ?? "").trim().toLowerCase();
     const batch = writeBatch(db);
-    for (const item of sync.toLink) {
-      batch.update(doc(db, "projects", item.projectId), {
-        ...item.patch,
+    for (const projectId of payload.linkedProjectIds) {
+      const existingProj = byId.get(projectId) ?? { id: projectId, name: "" };
+      const patch = buildProjectCoOwnershipPatch(existingProj, {
+        addEmails: [payload.ownerEmail],
+        addAccountIds: [ref.id],
+        removeAccountIds: staleAccountIdsByProject.get(projectId) ?? [],
+      });
+      batch.update(doc(db, "projects", projectId), {
+        ...patch,
         updatedAt: serverTimestamp(),
       });
     }
@@ -94,6 +111,7 @@ export async function updateWorkspaceAccount(
   input: WorkspaceAccountFormInput,
   actor: { uid?: string | null; email?: string | null; name?: string | null; isSuperAdmin: boolean },
   allAccounts: WorkspaceAccount[] = [],
+  allProjects: WorkspaceProjectLike[] = [],
 ): Promise<void> {
   const existingOwnerEmail = (existing.ownerEmail || "").trim().toLowerCase();
   const normalized = normalizeWorkspaceAccountInput(
@@ -108,6 +126,10 @@ export async function updateWorkspaceAccount(
   const ownerEmail = actor.isSuperAdmin ? normalized.ownerEmail : existingOwnerEmail;
   const ownerName = getAccountManagerProfile(ownerEmail).name;
   const ownerChanged = ownerEmail !== existingOwnerEmail;
+  const prevLinked = Array.from(new Set((existing.linkedProjectIds ?? []).filter(Boolean)));
+  const nextLinked = Array.from(new Set((normalized.linkedProjectIds ?? []).filter(Boolean)));
+  const nextSet = new Set(nextLinked);
+  const removedProjectIds = prevLinked.filter((pid) => !nextSet.has(pid));
 
   await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, existing.id), {
     name: normalized.name,
@@ -124,52 +146,72 @@ export async function updateWorkspaceAccount(
     ownerName,
     ...(ownerChanged ? { ownerUid: null } : {}),
     collaboratorEmails: normalized.collaboratorEmails ?? [],
-    linkedProjectIds: normalized.linkedProjectIds ?? [],
+    linkedProjectIds: nextLinked,
     clientPortalId: normalized.clientPortalId ?? null,
     updatedAt: serverTimestamp(),
   });
 
-  const sync = buildProjectOwnershipSync({
-    accountId: existing.id,
-    ownerEmail,
-    ownerName,
-    prevProjectIds: existing.linkedProjectIds ?? [],
-    nextProjectIds: normalized.linkedProjectIds ?? [],
-  });
-
+  // Deduplicate ONLY across the SAME owner's other accounts (never steal from another AM!)
   const staleLinks = findStaleAccountProjectLinks({
     targetAccountId: existing.id,
-    nextProjectIds: normalized.linkedProjectIds ?? [],
+    targetOwnerEmail: ownerEmail,
+    nextProjectIds: nextLinked,
     allAccounts,
   });
   const actorEmail = (actor.email ?? "").trim().toLowerCase();
   const permittedStale = staleLinks.filter(
     (s) => actor.isSuperAdmin || s.ownerEmail === actorEmail,
   );
+  const staleAccountIdsByProject = new Map<string, string[]>();
+  for (const stale of permittedStale) {
+    for (const pid of stale.projectIdsToRemove) {
+      const list = staleAccountIdsByProject.get(pid) ?? [];
+      list.push(stale.accountId);
+      staleAccountIdsByProject.set(pid, list);
+    }
+  }
 
-  if (sync.toLink.length > 0 || sync.toUnlink.length > 0 || permittedStale.length > 0) {
+  const byId = projectLookupMap(allProjects);
+  const otherAccountsOfOwner = allAccounts.filter(
+    (a) => a.id !== existing.id && (a.ownerEmail || "").trim().toLowerCase() === ownerEmail,
+  );
+
+  if (nextLinked.length > 0 || removedProjectIds.length > 0 || permittedStale.length > 0) {
     const batch = writeBatch(db);
-    for (const item of sync.toLink) {
-      batch.update(doc(db, "projects", item.projectId), {
-        ...item.patch,
+    for (const projectId of nextLinked) {
+      const existingProj = byId.get(projectId) ?? { id: projectId, name: "" };
+      // Preserve ALL other AMs on this project; only swap old owner if Super Admin reassigned this account
+      const patch = buildProjectCoOwnershipPatch(existingProj, {
+        addEmails: [ownerEmail],
+        ...(ownerChanged && actor.isSuperAdmin ? { removeEmails: [existingOwnerEmail] } : {}),
+        addAccountIds: [existing.id],
+        removeAccountIds: staleAccountIdsByProject.get(projectId) ?? [],
+      });
+      batch.update(doc(db, "projects", projectId), {
+        ...patch,
         updatedAt: serverTimestamp(),
       });
     }
-    for (const item of sync.toUnlink) {
-      // Account Managers keep ownership of their unlinked project (clearing only `accountId`
-      // and ensuring `accountManagerEmail` stays stamped even on legacy `accountId`-only projects),
-      // which satisfies Firestore's strict `isOwnedProject(request.resource.data)` rule.
-      batch.update(doc(db, "projects", item.projectId), {
-        ...(actor.isSuperAdmin
-          ? item.patch
-          : {
-              accountId: null,
-              accountManagerEmail: ownerEmail,
-              accountManagerName: ownerName,
-            }),
+
+    for (const projectId of removedProjectIds) {
+      const existingProj = byId.get(projectId) ?? { id: projectId, name: "" };
+      const stillLinkedBySameOwner = otherAccountsOfOwner.some((a) =>
+        (a.linkedProjectIds ?? []).includes(projectId),
+      );
+      // Super Admin unlinking removes this accountId & ownerEmail (if no other account of that owner links it),
+      // while preserving any OTHER AM! Account Manager unlinking removes only this accountId while keeping ownership.
+      const patch = buildProjectCoOwnershipPatch(existingProj, {
+        removeAccountIds: [existing.id],
+        ...(actor.isSuperAdmin && !stillLinkedBySameOwner
+          ? { removeEmails: [existingOwnerEmail] }
+          : { addEmails: [ownerEmail] }),
+      });
+      batch.update(doc(db, "projects", projectId), {
+        ...patch,
         updatedAt: serverTimestamp(),
       });
     }
+
     for (const stale of permittedStale) {
       batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, stale.accountId), {
         linkedProjectIds: arrayRemove(...stale.projectIdsToRemove),
@@ -196,7 +238,8 @@ export async function reassignWorkspaceAccount(
   allProjects: WorkspaceProjectLike[],
 ): Promise<void> {
   const cleanEmail = newOwnerEmail.trim().toLowerCase();
-  if (!cleanEmail || cleanEmail === (account.ownerEmail || "").toLowerCase()) return;
+  const prevOwnerEmail = (account.ownerEmail || "").trim().toLowerCase();
+  if (!cleanEmail || cleanEmail === prevOwnerEmail) return;
   const profile = getAccountManagerProfile(cleanEmail);
 
   await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, account.id), {
@@ -206,19 +249,24 @@ export async function reassignWorkspaceAccount(
     updatedAt: serverTimestamp(),
   });
 
-  const patches = buildProjectReassignSync({
-    accountId: account.id,
-    linkedProjectIds: account.linkedProjectIds,
-    projectsWithAccountId: allProjects,
-    newOwnerEmail: cleanEmail,
-    newOwnerName: profile.name,
-  });
+  const projectIds = new Set<string>(account.linkedProjectIds ?? []);
+  for (const p of allProjects) {
+    if (getProjectAccountIds(p).includes(account.id)) projectIds.add(p.id);
+  }
+  const byId = projectLookupMap(allProjects);
 
-  if (patches.length > 0) {
+  if (projectIds.size > 0) {
     const batch = writeBatch(db);
-    for (const item of patches) {
-      batch.update(doc(db, "projects", item.projectId), {
-        ...item.patch,
+    for (const projectId of projectIds) {
+      const existingProj = byId.get(projectId) ?? { id: projectId, name: "" };
+      // Replace prevOwnerEmail with cleanEmail while preserving any OTHER co-owning AM!
+      const patch = buildProjectCoOwnershipPatch(existingProj, {
+        removeEmails: prevOwnerEmail ? [prevOwnerEmail] : [],
+        addEmails: [cleanEmail],
+        addAccountIds: [account.id],
+      });
+      batch.update(doc(db, "projects", projectId), {
+        ...patch,
         updatedAt: serverTimestamp(),
       });
     }
@@ -230,7 +278,7 @@ export async function reassignWorkspaceAccount(
     entity: "workspace",
     entityId: account.id,
     label: account.name,
-    detail: `Reassigned ${account.ownerName} → ${profile.name} (${cleanEmail}) · synced ${patches.length} project(s)`,
+    detail: `Reassigned ${account.ownerName} → ${profile.name} (${cleanEmail}) · synced ${projectIds.size} project(s)`,
   });
 }
 
@@ -238,33 +286,35 @@ export async function deleteWorkspaceAccount(
   account: WorkspaceAccount,
   allProjects: WorkspaceProjectLike[],
   isSuperAdmin = false,
+  allAccounts: WorkspaceAccount[] = [],
 ): Promise<void> {
   const linkedSet = new Set<string>(account.linkedProjectIds ?? []);
   for (const p of allProjects) {
-    if (p.accountId === account.id) linkedSet.add(p.id);
+    if (getProjectAccountIds(p).includes(account.id)) linkedSet.add(p.id);
   }
 
   if (linkedSet.size > 0) {
     const cleanOwnerEmail = (account.ownerEmail || "").trim().toLowerCase();
-    const cleanOwnerName = account.ownerName || getAccountManagerProfile(cleanOwnerEmail).name;
+    const byId = projectLookupMap(allProjects);
+    const otherSameOwnerAccounts = allAccounts.filter(
+      (a) => a.id !== account.id && (a.ownerEmail || "").trim().toLowerCase() === cleanOwnerEmail,
+    );
     const batch = writeBatch(db);
     for (const projectId of linkedSet) {
+      const existingProj = byId.get(projectId) ?? { id: projectId, name: "" };
+      const stillLinkedBySameOwner = otherSameOwnerAccounts.some((a) =>
+        (a.linkedProjectIds ?? []).includes(projectId),
+      );
+      const patch = buildProjectCoOwnershipPatch(existingProj, {
+        removeAccountIds: [account.id],
+        ...(isSuperAdmin && cleanOwnerEmail && !stillLinkedBySameOwner
+          ? { removeEmails: [cleanOwnerEmail] }
+          : cleanOwnerEmail
+            ? { addEmails: [cleanOwnerEmail] }
+            : {}),
+      });
       batch.update(doc(db, "projects", projectId), {
-        ...(isSuperAdmin
-          ? {
-              accountId: null,
-              accountManagerEmail: null,
-              accountManagerName: null,
-            }
-          : {
-              accountId: null,
-              ...(cleanOwnerEmail
-                ? {
-                    accountManagerEmail: cleanOwnerEmail,
-                    accountManagerName: cleanOwnerName,
-                  }
-                : {}),
-            }),
+        ...patch,
         updatedAt: serverTimestamp(),
       });
     }
@@ -315,11 +365,12 @@ export async function saveWorkspaceSettings(
 }
 
 /**
- * Batch-claims one or more unassigned projects into an Account Manager's workspace,
- * optionally linking them to an existing owned account OR auto-creating a new account.
+ * Adds/joins one or more studio projects into an Account Manager's workspace while PRESERVING
+ * every other AM already working on those projects (true multi-AM co-ownership!).
  */
 export async function claimProjectsForAm(params: {
   projectIds: string[];
+  projects?: WorkspaceProjectLike[];
   projectNames?: string[];
   actor: { uid?: string | null; email: string; name?: string | null; isSuperAdmin?: boolean };
   accountId?: string | null;
@@ -360,16 +411,21 @@ export async function claimProjectsForAm(params: {
     createdAccountId = accRef.id;
   }
 
+  const byId = projectLookupMap(params.projects);
+
   // Commit in chunks (<= 400 ops) so large selections never exceed Firestore's 500-op batch limit.
   const CHUNK_SIZE = 400;
   for (let i = 0; i < cleanIds.length; i += CHUNK_SIZE) {
     const slice = cleanIds.slice(i, i + CHUNK_SIZE);
     const batch = writeBatch(db);
     for (const pid of slice) {
+      const existingProj = byId.get(pid) ?? { id: pid, name: "" };
+      const patch = buildProjectCoOwnershipPatch(existingProj, {
+        addEmails: [ownerEmail],
+        ...(targetAccountId ? { addAccountIds: [targetAccountId] } : {}),
+      });
       batch.update(doc(db, "projects", pid), {
-        accountId: targetAccountId,
-        accountManagerEmail: ownerEmail,
-        accountManagerName: ownerName,
+        ...patch,
         updatedAt: serverTimestamp(),
       });
     }
@@ -388,17 +444,17 @@ export async function claimProjectsForAm(params: {
     entityId: cleanIds[0],
     label:
       cleanIds.length === 1
-        ? params.projectNames?.[0] || cleanIds[0]
-        : `${cleanIds.length} projects claimed`,
-    detail: `Claimed by ${ownerName} (${ownerEmail})${autoName ? ` · new account "${autoName}"` : ""}`,
+        ? params.projectNames?.[0] || byId.get(cleanIds[0])?.name || cleanIds[0]
+        : `${cleanIds.length} projects added to workspace`,
+    detail: `Joined by ${ownerName} (${ownerEmail})${autoName ? ` · new account "${autoName}"` : ""}`,
   });
 
   return { claimedCount: cleanIds.length, createdAccountId };
 }
 
 /**
- * Releases an AM-owned project back to unassigned (permitted when `settings/workspace.allowAmUnclaim`
- * is ON for the AM, or anytime by Super Admin), cleaning up `linkedProjectIds` on owned accounts.
+ * Removes ONLY this AM (`actorEmail` and their own `workspaceAccounts` IDs) from a project,
+ * preserving every other AM co-working on that project!
  */
 export async function releaseProjectFromAm(params: {
   project: WorkspaceProjectLike;
@@ -407,17 +463,27 @@ export async function releaseProjectFromAm(params: {
   ownedAccounts: WorkspaceAccount[];
 }): Promise<void> {
   const { project, actorName, actorEmail, ownedAccounts } = params;
+  const cleanEmail = actorEmail.trim().toLowerCase();
+  const actorOwnedAccountIds = ownedAccounts
+    .filter((a) => (a.ownerEmail || "").trim().toLowerCase() === cleanEmail)
+    .map((a) => a.id);
+
+  const patch = buildProjectCoOwnershipPatch(project, {
+    removeEmails: [cleanEmail],
+    removeAccountIds: actorOwnedAccountIds,
+  });
+
   const batch = writeBatch(db);
   batch.update(doc(db, "projects", project.id), {
-    accountId: null,
-    accountManagerEmail: null,
-    accountManagerName: null,
+    ...patch,
     updatedAt: serverTimestamp(),
   });
 
+  const projAccountIds = new Set(getProjectAccountIds(project));
   for (const acc of ownedAccounts) {
+    if ((acc.ownerEmail || "").trim().toLowerCase() !== cleanEmail) continue;
     const hasLink =
-      acc.id === project.accountId ||
+      projAccountIds.has(acc.id) ||
       (Array.isArray(acc.linkedProjectIds) && acc.linkedProjectIds.includes(project.id));
     if (hasLink) {
       batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, acc.id), {
@@ -434,49 +500,133 @@ export async function releaseProjectFromAm(params: {
     entity: "project",
     entityId: project.id,
     label: project.name,
-    detail: `Released back to unassigned by ${actorName} (${actorEmail})`,
+    detail:
+      patch.accountManagerEmails.length > 0
+        ? `${actorName} left shared project (remaining: ${patch.accountManagerNames.join(", ")})`
+        : `Released back to unassigned by ${actorName} (${cleanEmail})`,
   });
 }
 
 /**
- * Super Admin 1-click direct assignment of unassigned project(s) to an Account Manager.
- * Reuses an existing matching workspaceAccount for that AM when one already matches `matchClientName`,
- * otherwise stamps `accountManagerEmail`/`accountManagerName` directly without creating duplicate accounts.
+ * Super Admin 1-click assignment of project(s) to one OR multiple Account Managers (e.g. Doaa, Gloria, or Both!).
+ * Preserves existing AMs additively and links any existing matching `workspaceAccount` per AM without duplicates.
  */
 export async function assignProjectsDirectToAm(params: {
   projectIds: string[];
+  projects?: WorkspaceProjectLike[];
   projectNames?: string[];
-  targetOwnerEmail: string;
+  targetOwnerEmail?: string;
+  targetOwnerEmails?: string[];
   existingAccounts: WorkspaceAccount[];
   matchClientName?: string | null;
 }): Promise<{ assignedCount: number; reusedAccountName: string | null }> {
   const cleanIds = Array.from(new Set(params.projectIds.filter(Boolean)));
   if (cleanIds.length === 0) return { assignedCount: 0, reusedAccountName: null };
 
-  const ownerEmail = params.targetOwnerEmail.trim().toLowerCase();
-  const ownerProfile = getAccountManagerProfile(ownerEmail);
+  const targetEmails = Array.from(
+    new Set(
+      [...(params.targetOwnerEmails ?? []), ...(params.targetOwnerEmail ? [params.targetOwnerEmail] : [])]
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+  if (targetEmails.length === 0) return { assignedCount: 0, reusedAccountName: null };
+
   const matchNameLower = (params.matchClientName ?? "").trim().toLowerCase();
-
-  const matchingAccount = matchNameLower
-    ? params.existingAccounts.find(
+  const matchingAccounts: WorkspaceAccount[] = [];
+  if (matchNameLower) {
+    for (const email of targetEmails) {
+      const found = params.existingAccounts.find(
         (a) =>
-          (a.ownerEmail || "").trim().toLowerCase() === ownerEmail &&
+          (a.ownerEmail || "").trim().toLowerCase() === email &&
           (a.name || "").trim().toLowerCase() === matchNameLower,
-      ) ?? null
-    : null;
+      );
+      if (found) matchingAccounts.push(found);
+    }
+  }
 
+  const byId = projectLookupMap(params.projects);
   const batch = writeBatch(db);
   for (const pid of cleanIds) {
+    const existingProj = byId.get(pid) ?? { id: pid, name: "" };
+    const patch = buildProjectCoOwnershipPatch(existingProj, {
+      addEmails: targetEmails,
+      addAccountIds: matchingAccounts.map((a) => a.id),
+    });
     batch.update(doc(db, "projects", pid), {
-      accountId: matchingAccount?.id ?? null,
-      accountManagerEmail: ownerEmail,
-      accountManagerName: ownerProfile.name,
+      ...patch,
       updatedAt: serverTimestamp(),
     });
   }
-  if (matchingAccount) {
-    batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, matchingAccount.id), {
+  for (const acc of matchingAccounts) {
+    batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, acc.id), {
       linkedProjectIds: arrayUnion(...cleanIds),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+
+  const namesLabel = targetEmails.map((e) => getAccountManagerProfile(e).name).join(" + ");
+  void logActivity({
+    action: "assigned",
+    entity: "project",
+    entityId: cleanIds[0],
+    label:
+      cleanIds.length === 1
+        ? params.projectNames?.[0] || byId.get(cleanIds[0])?.name || cleanIds[0]
+        : `${cleanIds.length} projects`,
+    detail: `Assigned to ${namesLabel}${matchingAccounts.length ? ` · linked to ${matchingAccounts.map((a) => a.name).join(", ")}` : ""}`,
+  });
+
+  return {
+    assignedCount: cleanIds.length,
+    reusedAccountName: matchingAccounts[0]?.name ?? null,
+  };
+}
+
+/**
+ * Super Admin explicit setter for a project's Account Managers (`[]`, `["doaa@mft.com"]`, `["gloria@mft.com"]`,
+ * or `["doaa@mft.com", "gloria@mft.com"]` for Both), keeping `workspaceAccounts.linkedProjectIds` in sync.
+ */
+export async function setProjectAccountManagers(params: {
+  project: WorkspaceProjectLike;
+  nextOwnerEmails: string[];
+  allAccounts: WorkspaceAccount[];
+}): Promise<void> {
+  const { project, allAccounts } = params;
+  const nextEmails = Array.from(
+    new Set(params.nextOwnerEmails.map((e) => e.trim().toLowerCase()).filter(Boolean)),
+  );
+  const nextEmailSet = new Set(nextEmails);
+
+  // Keep accountIds ONLY for accounts whose ownerEmail remains in `nextEmails`
+  const currentAccountIds = getProjectAccountIds(project, allAccounts);
+  const keptAccountIds: string[] = [];
+  const removedAccounts: WorkspaceAccount[] = [];
+  for (const accId of currentAccountIds) {
+    const acc = allAccounts.find((a) => a.id === accId);
+    if (!acc) continue;
+    const owner = (acc.ownerEmail || "").trim().toLowerCase();
+    if (nextEmailSet.has(owner)) {
+      keptAccountIds.push(acc.id);
+    } else {
+      removedAccounts.push(acc);
+    }
+  }
+
+  const patch = buildProjectCoOwnershipPatch(project, {
+    setEmails: nextEmails,
+    setAccountIds: keptAccountIds,
+  });
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, "projects", project.id), {
+    ...patch,
+    updatedAt: serverTimestamp(),
+  });
+  for (const acc of removedAccounts) {
+    batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, acc.id), {
+      linkedProjectIds: arrayRemove(project.id),
       updatedAt: serverTimestamp(),
     });
   }
@@ -485,18 +635,13 @@ export async function assignProjectsDirectToAm(params: {
   void logActivity({
     action: "assigned",
     entity: "project",
-    entityId: cleanIds[0],
-    label:
-      cleanIds.length === 1
-        ? params.projectNames?.[0] || cleanIds[0]
-        : `${cleanIds.length} projects`,
-    detail: `Assigned directly to ${ownerProfile.name} (${ownerEmail})${matchingAccount ? ` · linked to existing account "${matchingAccount.name}"` : ""}`,
+    entityId: project.id,
+    label: project.name,
+    detail:
+      patch.accountManagerNames.length > 0
+        ? `Account Managers set to ${patch.accountManagerNames.join(" + ")}`
+        : "Unassigned from all Account Managers",
   });
-
-  return {
-    assignedCount: cleanIds.length,
-    reusedAccountName: matchingAccount?.name ?? null,
-  };
 }
 
 /**

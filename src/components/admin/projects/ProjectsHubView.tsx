@@ -4,8 +4,14 @@ import { useCallback, useState, useMemo } from "react";
 import { Project, TaskRow, Worker, HubViewMode, getAssigneeIds, parseDate } from "./types";
 import { stripRichHtml } from "@/components/admin/ui/LinkifiedText";
 import { ChartCard, BarCompare, DonutBreakdown, DonutSlice } from "@/components/admin/ui/Charts";
-import { getAccountManagerDirectory, getAccountManagerProfile } from "@/lib/admin/nav";
-import type { WorkspaceAccount } from "@/lib/admin/workspace";
+import { getAccountManagerDirectory } from "@/lib/admin/nav";
+import {
+  getProjectAmEmails,
+  getProjectAmProfiles,
+  isProjectManagedByAm,
+  isProjectShared,
+  type WorkspaceAccount,
+} from "@/lib/admin/workspace";
 
 interface Props {
   projects: Project[];
@@ -14,10 +20,12 @@ interface Props {
   workspaceAccounts?: WorkspaceAccount[];
   unreadByProject: Map<string, number>;
   isSuperAdmin?: boolean;
+  currentEmail?: string;
   canChooseProjects?: boolean;
   canUnclaimProjects?: boolean;
   unassignedProjectsCount?: number;
   onOpenChooseProjects?: () => void;
+  onAddToMyWorkspace?: (project: Project) => void;
   onReleaseProject?: (project: Project) => void;
   onSelectProject: (projectId: string) => void;
   onOpenProjectChat?: (project: Project) => void;
@@ -37,10 +45,12 @@ export default function ProjectsHubView({
   workspaceAccounts = [],
   unreadByProject,
   isSuperAdmin = true,
+  currentEmail = "",
   canChooseProjects = false,
   canUnclaimProjects = false,
   unassignedProjectsCount = 0,
   onOpenChooseProjects,
+  onAddToMyWorkspace,
   onReleaseProject,
   onSelectProject,
   onOpenProjectChat,
@@ -54,39 +64,39 @@ export default function ProjectsHubView({
   const [search, setSearch] = useState("");
   const [clientFilter, setClientFilter] = useState<string>("all");
   const [amFilter, setAmFilter] = useState<string>("all");
+  const [workspaceScope, setWorkspaceScope] = useState<"all" | "mine" | "shared">("all");
   const [filterTab, setFilterTab] = useState<"all" | "active" | "needs-approval" | "completed" | "unread">("all");
   const [sortField, setSortField] = useState<SortField>("updated");
   const [sortDir, setSortDir] = useState<"ascending" | "descending">("descending");
   const [showAnalytics, setShowAnalytics] = useState(true);
 
   const amDirectory = useMemo(() => getAccountManagerDirectory({ includeSuperAdmin: true }), []);
+  const cleanCurrentEmail = (currentEmail || "").trim().toLowerCase();
 
-  const accountByProjectId = useMemo(() => {
-    const map = new Map<string, WorkspaceAccount>();
-    for (const acc of workspaceAccounts) {
-      for (const pid of acc.linkedProjectIds ?? []) {
-        map.set(pid, acc);
-      }
-    }
-    return map;
-  }, [workspaceAccounts]);
+  const ownedAccountIdSet = useMemo(() => {
+    if (isSuperAdmin) return new Set(workspaceAccounts.map((a) => a.id));
+    return new Set(
+      workspaceAccounts
+        .filter((a) => (a.ownerEmail || "").trim().toLowerCase() === cleanCurrentEmail)
+        .map((a) => a.id),
+    );
+  }, [workspaceAccounts, isSuperAdmin, cleanCurrentEmail]);
 
-  const getProjectAm = useCallback(
-    (p: Project): { email: string; name: string } | null => {
-      const directEmail = (p.accountManagerEmail || "").trim().toLowerCase();
-      if (directEmail) {
-        return { email: directEmail, name: p.accountManagerName || getAccountManagerProfile(directEmail).name };
-      }
-      const linked =
-        (p.accountId ? workspaceAccounts.find((a) => a.id === p.accountId) : null) ??
-        accountByProjectId.get(p.id);
-      if (linked?.ownerEmail) {
-        const clean = linked.ownerEmail.trim().toLowerCase();
-        return { email: clean, name: linked.ownerName || getAccountManagerProfile(clean).name };
-      }
-      return null;
-    },
-    [workspaceAccounts, accountByProjectId],
+  const getProjectAms = useCallback(
+    (p: Project) => getProjectAmProfiles(p, workspaceAccounts),
+    [workspaceAccounts],
+  );
+
+  const myWorkspaceProjectsCount = useMemo(() => {
+    if (isSuperAdmin || !cleanCurrentEmail) return projects.length;
+    return projects.filter((p) =>
+      isProjectManagedByAm(p, cleanCurrentEmail, ownedAccountIdSet),
+    ).length;
+  }, [projects, isSuperAdmin, cleanCurrentEmail, ownedAccountIdSet]);
+
+  const sharedProjectsCount = useMemo(
+    () => projects.filter((p) => isProjectShared(p, workspaceAccounts)).length,
+    [projects, workspaceAccounts],
   );
 
   const workerMap = useMemo(() => {
@@ -180,21 +190,32 @@ export default function ProjectsHubView({
     const list = projects.filter((p) => {
       const effStatus = getProjectEffectiveStatus(p);
 
+      if (!isSuperAdmin && workspaceScope === "mine") {
+        if (!isProjectManagedByAm(p, cleanCurrentEmail, ownedAccountIdSet)) return false;
+      }
+      if (!isSuperAdmin && workspaceScope === "shared") {
+        if (!isProjectShared(p, workspaceAccounts)) return false;
+      }
       if (filterTab === "active" && effStatus !== "active") return false;
       if (filterTab === "completed" && effStatus !== "completed") return false;
       if (filterTab === "needs-approval" && !projectsNeedingApproval.has(p.id)) return false;
       if (filterTab === "unread" && !projectsWithUnread.has(p.id)) return false;
       if (clientFilter !== "all" && (p.clientName || "").trim() !== clientFilter) return false;
       if (isSuperAdmin && amFilter !== "all") {
-        const am = getProjectAm(p);
-        if (amFilter === "unassigned" && am) return false;
-        if (amFilter !== "unassigned" && am?.email !== amFilter) return false;
+        const amEmails = getProjectAmEmails(p, workspaceAccounts);
+        if (amFilter === "unassigned" && amEmails.length > 0) return false;
+        if (amFilter === "shared" && amEmails.length < 2) return false;
+        if (amFilter !== "unassigned" && amFilter !== "shared" && !amEmails.includes(amFilter)) return false;
       }
 
       if (!q) return true;
       const matchName = (p.name || "").toLowerCase().includes(q);
       const matchClient = (p.clientName || "").toLowerCase().includes(q);
-      const matchAm = (getProjectAm(p)?.name || "").toLowerCase().includes(q);
+      const matchAm = getProjectAms(p)
+        .map((a) => a.name)
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
       const matchTags = (p.projectTypes || []).join(" ").toLowerCase().includes(q);
       const matchDesc = (p.description || "").toLowerCase().includes(q);
 
@@ -228,6 +249,7 @@ export default function ProjectsHubView({
     projects,
     search,
     filterTab,
+    workspaceScope,
     clientFilter,
     isSuperAdmin,
     amFilter,
@@ -236,8 +258,11 @@ export default function ProjectsHubView({
     projectsNeedingApproval,
     projectsWithUnread,
     tasks,
+    cleanCurrentEmail,
+    ownedAccountIdSet,
+    workspaceAccounts,
     getProjectEffectiveStatus,
-    getProjectAm,
+    getProjectAms,
   ]);
 
   const handleColumnSort = (field: SortField) => {
@@ -308,7 +333,7 @@ export default function ProjectsHubView({
       {/* Account Manager Locked Project Assignment Notice */}
       {!isSuperAdmin && !canChooseProjects && unassignedProjectsCount > 0 && (
         <div className="rounded-xl border border-zinc-200 bg-zinc-50/80 px-4 py-2.5 text-[11px] text-zinc-600">
-          Project assignment is managed by Super Admin. You see only the projects assigned to your workspace here.
+          All studio projects are visible here for collaboration. Adding or removing projects from your workspace is managed by Super Admin.
         </div>
       )}
 
@@ -500,7 +525,7 @@ export default function ProjectsHubView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Account Manager Filter (Super Admin ONLY — AMs are strictly scoped to own projects) */}
+            {/* Account Manager Filter (Super Admin) */}
             {isSuperAdmin && (
               <select
                 value={amFilter}
@@ -509,6 +534,7 @@ export default function ProjectsHubView({
                 className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:bg-white focus:outline-none cursor-pointer"
               >
                 <option value="all">All Account Mgrs</option>
+                <option value="shared">Shared · Both AMs ({sharedProjectsCount})</option>
                 {amDirectory.map((am) => (
                   <option key={am.email} value={am.email}>
                     AM: {am.name}
@@ -585,6 +611,46 @@ export default function ProjectsHubView({
             </div>
           </div>
         </div>
+
+        {/* Account Manager Workspace Scope Pills (Default: All Studio Projects) */}
+        {!isSuperAdmin && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-2">
+            {(
+              [
+                { id: "all" as const, label: "All Projects", count: projects.length },
+                { id: "mine" as const, label: "In My Workspace", count: myWorkspaceProjectsCount },
+                { id: "shared" as const, label: "Shared", count: sharedProjectsCount },
+              ] as const
+            ).map((pill) => {
+              const active = workspaceScope === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setWorkspaceScope(pill.id)}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors ${
+                    active
+                      ? pill.id === "shared"
+                        ? "border-violet-600 bg-violet-600 text-white"
+                        : "border-zinc-900 bg-zinc-900 text-white"
+                      : pill.id === "shared" && pill.count > 0
+                        ? "border-violet-200 bg-violet-50 text-violet-800 hover:bg-violet-100"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900"
+                  }`}
+                >
+                  <span>{pill.label}</span>
+                  <span
+                    className={`rounded-full px-1.5 py-[1px] font-code text-[10px] ${
+                      active ? "bg-white/20 text-white" : "bg-white text-zinc-700"
+                    }`}
+                  >
+                    {pill.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Accessible Status Filter Tablist (modern-web-guidance: tabs) */}
         <div
@@ -681,11 +747,12 @@ export default function ProjectsHubView({
                 + New Project
               </button>
             )}
-            {(filterTab !== "all" || clientFilter !== "all" || (isSuperAdmin && amFilter !== "all") || search) && (
+            {(filterTab !== "all" || workspaceScope !== "all" || clientFilter !== "all" || (isSuperAdmin && amFilter !== "all") || search) && (
               <button
                 type="button"
                 onClick={() => {
                   setFilterTab("all");
+                  setWorkspaceScope("all");
                   setClientFilter("all");
                   setAmFilter("all");
                   setSearch("");
@@ -719,6 +786,15 @@ export default function ProjectsHubView({
             const effectiveStatus = getProjectEffectiveStatus(p);
             const isCompleted = effectiveStatus === "completed";
             const hasPending = pendingApprovalCount > 0;
+            const amProfiles = getProjectAms(p);
+            const isShared = amProfiles.length >= 2;
+            const inMyWorkspace =
+              !isSuperAdmin &&
+              Boolean(cleanCurrentEmail) &&
+              isProjectManagedByAm(p, cleanCurrentEmail, ownedAccountIdSet);
+            const otherAmNames = amProfiles
+              .filter((a) => a.email !== cleanCurrentEmail)
+              .map((a) => a.name);
 
             return (
               <div
@@ -773,14 +849,25 @@ export default function ProjectsHubView({
                         {p.clientName}
                       </span>
                     )}
-                    {(() => {
-                      const am = getProjectAm(p);
-                      return am ? (
-                        <span className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
-                          AM: {am.name}
-                        </span>
-                      ) : null;
-                    })()}
+                    {isShared ? (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-800">
+                        <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
+                        Shared · {amProfiles.map((a) => a.name).join(" + ")}
+                      </span>
+                    ) : amProfiles.length === 1 ? (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
+                        AM: {amProfiles[0].name}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                        Unassigned
+                      </span>
+                    )}
+                    {!isSuperAdmin && inMyWorkspace && (
+                      <span className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                        In My Workspace ✓
+                      </span>
+                    )}
                   </div>
 
                   {/* Description */}
@@ -901,7 +988,26 @@ export default function ProjectsHubView({
                         <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
                       </svg>
                     </button>
-                    {!isSuperAdmin && canUnclaimProjects && onReleaseProject && (
+                    {!isSuperAdmin && !inMyWorkspace && canChooseProjects && onAddToMyWorkspace && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onAddToMyWorkspace(p);
+                        }}
+                        className={`px-2 py-1 text-[10.5px] font-semibold rounded-lg border transition-colors cursor-pointer ${
+                          otherAmNames.length > 0
+                            ? "border-violet-200 bg-violet-50 text-violet-800 hover:bg-violet-600 hover:text-white"
+                            : "border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-600 hover:text-white"
+                        }`}
+                        title="Add this project to your workspace without removing any other Account Manager"
+                      >
+                        {otherAmNames.length > 0
+                          ? `With ${otherAmNames.join(" + ")} · + Join Workspace`
+                          : "+ Add to My Workspace"}
+                      </button>
+                    )}
+                    {!isSuperAdmin && inMyWorkspace && canUnclaimProjects && onReleaseProject && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -909,9 +1015,9 @@ export default function ProjectsHubView({
                           onReleaseProject(p);
                         }}
                         className="px-2 py-1 text-[10.5px] font-semibold rounded-lg border border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100 transition-colors cursor-pointer"
-                        title="Release project back to unassigned"
+                        title="Remove project from your workspace"
                       >
-                        Release
+                        Remove from Workspace
                       </button>
                     )}
                   </div>
@@ -1006,6 +1112,15 @@ export default function ProjectsHubView({
                 const assignedWorkers = assignedWorkerIds
                   .map((id) => workerMap.get(id))
                   .filter(Boolean) as Worker[];
+                const amProfiles = getProjectAms(p);
+                const isShared = amProfiles.length >= 2;
+                const inMyWorkspace =
+                  !isSuperAdmin &&
+                  Boolean(cleanCurrentEmail) &&
+                  isProjectManagedByAm(p, cleanCurrentEmail, ownedAccountIdSet);
+                const otherAmNames = amProfiles
+                  .filter((a) => a.email !== cleanCurrentEmail)
+                  .map((a) => a.name);
 
                 return (
                   <tr
@@ -1023,14 +1138,24 @@ export default function ProjectsHubView({
                             {p.clientName}
                           </span>
                         )}
-                        {(() => {
-                          const am = getProjectAm(p);
-                          return am ? (
-                            <span className="inline-flex items-center rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
-                              AM: {am.name}
-                            </span>
-                          ) : null;
-                        })()}
+                        {isShared ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
+                            Shared · {amProfiles.map((a) => a.name).join(" + ")}
+                          </span>
+                        ) : amProfiles.length === 1 ? (
+                          <span className="inline-flex items-center rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                            AM: {amProfiles[0].name}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                            Unassigned
+                          </span>
+                        )}
+                        {!isSuperAdmin && inMyWorkspace && (
+                          <span className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                            In My Workspace ✓
+                          </span>
+                        )}
                       </div>
                     </th>
 
@@ -1090,6 +1215,22 @@ export default function ProjectsHubView({
 
                     <td className="py-3.5 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">
+                        {!isSuperAdmin && !inMyWorkspace && canChooseProjects && onAddToMyWorkspace && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onAddToMyWorkspace(p);
+                            }}
+                            className={`px-2 py-1 text-[10.5px] font-semibold rounded-lg border cursor-pointer transition-colors ${
+                              otherAmNames.length > 0
+                                ? "border-violet-200 bg-violet-50 text-violet-800 hover:bg-violet-600 hover:text-white"
+                                : "border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-600 hover:text-white"
+                            }`}
+                          >
+                            {otherAmNames.length > 0 ? "+ Join" : "+ Workspace"}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {

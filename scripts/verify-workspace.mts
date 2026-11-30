@@ -86,24 +86,34 @@ await test("workspaceAccounts rules isolate read/write per AM email, grant Super
   assert.doesNotMatch(body, /isHrAdmin|isAdmin\(\)/, "workspaceAccounts must NOT allow hr_admin");
 });
 
-await test("projects & global admin collections strictly isolate ops_admin to own projects + claiming unassigned legacy projects", () => {
+await test("projects & global admin collections support multi-AM co-ownership, sole-owner delete, and lock sensitive collections", () => {
   const rules = fs.readFileSync(path.join(rootDir, "firestore.rules"), "utf8");
+  assert.match(rules, /function projectAmList\(d\)/);
   assert.match(rules, /function isOwnedProject\(d\)/);
+  assert.match(rules, /function isSoleOwnedProject\(d\)/);
+  assert.match(rules, /function preservesOtherProjectAms\(oldData, newData\)/);
+  assert.match(rules, /function preservesOtherProjectAmsOnRelease\(oldData, newData\)/);
   assert.match(rules, /function isUnassignedProject\(d\)/);
   assert.match(rules, /function isOwnedWorkspaceAccount\(accountId\)/);
   assert.match(rules, /function isAmOwnedTask\(d\)/);
 
-  // isOwnedProject checks BOTH accountManagerEmail AND owned workspaceAccount (accountId)
+  // isOwnedProject checks legacy accountManagerEmail, multi-AM accountManagerEmails, AND owned accountId
   const ownedProjFn = rules.match(/function isOwnedProject\(d\)\s*\{[\s\S]*?\n    \}/);
   assert.ok(ownedProjFn, "isOwnedProject(d) helper must exist");
   assert.match(ownedProjFn![0], /lowerStr\(d, 'accountManagerEmail'\) == authEmail\(\)/);
-  assert.match(ownedProjFn![0], /nonEmptyString\(d, 'accountId'\)/);
+  assert.match(ownedProjFn![0], /authEmail\(\) in projectAmList\(d\)/);
   assert.match(ownedProjFn![0], /isOwnedWorkspaceAccount\(d\.get\('accountId', ''\)\)/);
 
-  // isUnassignedProject requires BOTH accountManagerEmail and accountId absent/empty
+  // isSoleOwnedProject blocks AM delete when another AM co-owns the project
+  const soleFn = rules.match(/function isSoleOwnedProject\(d\)\s*\{[\s\S]*?\n    \}/);
+  assert.ok(soleFn, "isSoleOwnedProject(d) helper must exist");
+  assert.match(soleFn![0], /isOwnedProject\(d\)/);
+  assert.match(soleFn![0], /projectAmList\(d\)\.removeAll\(\[authEmail\(\)\]\)\.size\(\) == 0/);
+
+  // isUnassignedProject requires zero AMs in projectAmList AND no accountId
   const unassProjFn = rules.match(/function isUnassignedProject\(d\)\s*\{[\s\S]*?\n    \}/);
   assert.ok(unassProjFn, "isUnassignedProject(d) helper must exist");
-  assert.match(unassProjFn![0], /!nonEmptyString\(d, 'accountManagerEmail'\)/);
+  assert.match(unassProjFn![0], /projectAmList\(d\)\.size\(\) == 0/);
   assert.match(unassProjFn![0], /!nonEmptyString\(d, 'accountId'\)/);
 
   // isAmOwnedTask uses nonEmptyString + exists() guards AND includes assignedByEmail
@@ -121,12 +131,13 @@ await test("projects & global admin collections strictly isolate ops_admin to ow
   assert.doesNotMatch(pBody, /allow delete:\s*if isOpsAdmin\(\);/);
   assert.match(pBody, /lowerStr\(request\.resource\.data, 'accountManagerEmail'\) == authEmail\(\)/);
   assert.match(pBody, /lowerStr\(request\.resource\.data, 'createdByEmail'\) == authEmail\(\)/);
-  assert.match(pBody, /isUnassignedProject\(resource\.data\)/);
-  assert.match(pBody, /changedOnly\(\['accountId', 'accountManagerEmail', 'accountManagerName', 'updatedAt'\]\)/);
+  assert.match(pBody, /preservesOtherProjectAms\(resource\.data, request\.resource\.data\)/);
+  assert.match(pBody, /preservesOtherProjectAmsOnRelease\(resource\.data, request\.resource\.data\)/);
+  assert.match(pBody, /changedOnly\(\[\s*'accountId',\s*'accountIds',\s*'accountManagerEmail',\s*'accountManagerEmails',\s*'accountManagerName',\s*'accountManagerNames',\s*'updatedAt'\s*\]\)/);
   assert.match(pBody, /isOwnedWorkspaceAccount\(request\.resource\.data\.get\('accountId', ''\)\)/);
-  assert.match(pBody, /allow delete:\s*if isSuperAdmin\(\) \|\| \(isOpsAdmin\(\) && isOwnedProject\(resource\.data\)\);/);
+  assert.match(pBody, /allow delete:\s*if isSuperAdmin\(\) \|\| \(isOpsAdmin\(\) && isSoleOwnedProject\(resource\.data\)\);/);
 
-  // AM-1: tasks/{id}/messages must support virtual `project_${projectId}` group chat paths + exists() guards
+  // AM-1: tasks/{id}/messages supports virtual `project_${projectId}` group chat paths + exists() guards
   const taskMsgBlock = rules.match(/match \/tasks\/\{id\}[\s\S]*?match \/messages\/\{msgId\}\s*\{[\s\S]*?\n      \}/);
   assert.ok(taskMsgBlock, "match /tasks/{id}/messages/{msgId} rule block must exist");
   assert.match(taskMsgBlock![0], /exists\(\/databases\/\$\(database\)\/documents\/tasks\/\$\(id\)\)/);
@@ -134,7 +145,7 @@ await test("projects & global admin collections strictly isolate ops_admin to ow
   assert.match(taskMsgBlock![0], /exists\(\/databases\/\$\(database\)\/documents\/projects\/\$\(id\[8:id\.size\(\)\]\)\)/);
   assert.match(taskMsgBlock![0], /isOwnedProject\(get\(\/databases\/\$\(database\)\/documents\/projects\/\$\(id\[8:id\.size\(\)\]\)\)\.data\)/);
 
-  // AM-1: projects/{id}/messages must also guard with exists() before get()
+  // AM-1: projects/{id}/messages guards update/delete with exists() before get()
   assert.match(pBody, /exists\(\/databases\/\$\(database\)\/documents\/projects\/\$\(id\)\) && isOwnedProject/);
 
   // settings, holidays, submissions must block ops_admin
@@ -151,7 +162,7 @@ await test("projects & global admin collections strictly isolate ops_admin to ow
   assert.match(holidaysBlock![0], /allow write:\s*if isHrAdmin\(\);/);
 });
 
-await test("tasks rules enforce per-AM ownership (isAmOwnedTask), unchanged legacy links, and worker attribution anti-spoofing", () => {
+await test("tasks rules enforce AM non-spoofing, owned delete (isAmOwnedTask), unchanged legacy links, and worker attribution anti-spoofing", () => {
   const rules = fs.readFileSync(path.join(rootDir, "firestore.rules"), "utf8");
   const tasksBlock = rules.match(/match \/tasks\/\{id\}\s*\{[\s\S]*?match \/messages\/\{msgId\}/);
   assert.ok(tasksBlock, "match /tasks/{id} rule block must exist");
@@ -166,8 +177,7 @@ await test("tasks rules enforce per-AM ownership (isAmOwnedTask), unchanged lega
   assert.match(body, /lowerStr\(request\.resource\.data, 'assignedByEmail'\) == authEmail\(\)/);
   assert.match(body, /'assignedBy',\s*'assignedByEmail',\s*'assignedByName',\s*'assignedByRole'/);
   assert.match(body, /'assignedAt',\s*'assignmentHistory'/);
-  // Unchanged legacy projectId/accountId permitted on AM task update
-  assert.match(body, /request\.resource\.data\.get\('projectId', null\) == resource\.data\.get\('projectId', null\)/);
+  // Unchanged legacy accountId permitted on AM task update
   assert.match(body, /request\.resource\.data\.get\('accountId', null\) == resource\.data\.get\('accountId', null\)/);
   // createdBy* must NEVER appear inside changedOnly([...]) for worker updates; accountId/accountName MUST be allowed
   const changedOnlyMatch = body.match(/changedOnly\(\[[\s\S]*?\]\)/);
@@ -204,10 +214,10 @@ await test("Firestore CEL safety scanner: ZERO unsafe .get('k', '') is string pa
   assert.match(codeOnly, /function nonEmptyString\(d, key\)\s*\{\s*return d != null && d\.get\(key, null\) is string && d\.get\(key, ''\) != '';\s*\}/);
   assert.match(codeOnly, /function lowerStr\(d, key\)\s*\{\s*return d != null && d\.get\(key, null\) is string \? d\.get\(key, ''\)\.lower\(\) : '';\s*\}/);
 
-  // Verify workspaceStore.ts preserves AM ownership when unlinking/deleting accounts with accountId-only legacy projects
+  // Verify workspaceStore.ts uses additive buildProjectCoOwnershipPatch everywhere (never steals/wipes other AMs)
   const wsStore = fs.readFileSync(path.join(rootDir, "src/lib/admin/workspaceStore.ts"), "utf8");
-  assert.match(wsStore, /accountId:\s*null,\s*accountManagerEmail:\s*ownerEmail/);
-  assert.match(wsStore, /accountId:\s*null,\s*\.\.\.\(cleanOwnerEmail/);
+  assert.match(wsStore, /buildProjectCoOwnershipPatch\(/);
+  assert.match(wsStore, /export async function setProjectAccountManagers/);
 });
 
 await test("Firestore Query-Prover guard: allow list / allow read rules NEVER use lowerStr(), resource.data.get(), or ownsExistingSafe()", () => {
@@ -258,13 +268,13 @@ await test("Firestore Query-Prover guard: allow list / allow read rules NEVER us
     /allow list:\s*if isOpsAdmin\(\) \|\| isHrAdmin\(\)\s*\|\|\s*\(isSignedIn\(\) && resource\.data\.recipientUid == request\.auth\.uid\);/,
   );
 
-  // Verify settings/workspace enforcement in firestore.rules (canAmChooseProjects + canAmUnclaimProjects)
+  // Verify settings/workspace enforcement in firestore.rules (canAmChooseProjects + canAmUnclaimProjects + co-ownership preservation)
   assert.match(codeOnly, /function workspaceSettingsAllowsClaim\(cfg\)/);
   assert.match(codeOnly, /function workspaceSettingsAllowsUnclaim\(cfg\)/);
   assert.match(codeOnly, /function canAmChooseProjects\(\)/);
   assert.match(codeOnly, /function canAmUnclaimProjects\(\)/);
-  assert.match(codeOnly, /isOpsAdmin\(\)\s*&& canAmChooseProjects\(\)\s*&& isUnassignedProject\(resource\.data\)/);
-  assert.match(codeOnly, /isOpsAdmin\(\)\s*&& canAmUnclaimProjects\(\)\s*&& isOwnedProject\(resource\.data\)\s*&& isUnassignedProject\(request\.resource\.data\)/);
+  assert.match(codeOnly, /isOpsAdmin\(\)\s*&& canAmChooseProjects\(\)\s*&& isOwnedProject\(request\.resource\.data\)\s*&& preservesOtherProjectAms\(resource\.data, request\.resource\.data\)/);
+  assert.match(codeOnly, /isOpsAdmin\(\)\s*&& canAmUnclaimProjects\(\)\s*&& isOwnedProject\(resource\.data\)\s*&& !isOwnedProject\(request\.resource\.data\)\s*&& preservesOtherProjectAmsOnRelease\(resource\.data, request\.resource\.data\)/);
 });
 
 /* ─────────────────────────── [2] AM Directory & Nav Guards ─────────────────────────── */
@@ -697,37 +707,165 @@ await test("settings/workspace helpers (canAmEmailChooseProjects / canAmEmailUnc
   assert.equal(wsSettingsMod.canAmEmailUnclaimProjects(doaaOnly, "gloria@mft.com"), false);
 });
 
-await test("WS-2 & WS-3: findStaleAccountProjectLinks prevents split-brain & taskDueYmd uses Africa/Cairo calendar day", () => {
-  const stale = wsMod.findStaleAccountProjectLinks({
-    targetAccountId: "acc_new",
-    nextProjectIds: ["p1", "p2"],
-    allAccounts: [
-      {
-        id: "acc_old",
-        name: "Old",
-        status: "active",
-        priority: "normal",
-        ownerEmail: "doaa@mft.com",
-        ownerName: "Doaa",
-        linkedProjectIds: ["p1", "p3"],
-        createdByEmail: "doaa@mft.com",
-        createdByName: "Doaa",
-      },
-      {
-        id: "acc_new",
-        name: "New",
-        status: "active",
-        priority: "normal",
-        ownerEmail: "gloria@mft.com",
-        ownerName: "Gloria",
-        linkedProjectIds: ["p2"],
-        createdByEmail: "admin@mft.com",
-        createdByName: "Super Admin",
-      },
-    ],
+await test("Multi-AM co-ownership patches & computeSharedAccountsAndProjects detect same-name, shared-project, both, & standalone overlaps", () => {
+  // 1. Additive co-ownership join preserves existing AM + legacy single fields synced to index 0
+  const gloriaProj = {
+    id: "p_shared",
+    name: "Silk Meadow Reels",
+    clientName: "Silk Meadow",
+    accountId: "acc_gloria",
+    accountManagerEmail: "gloria@mft.com",
+    accountManagerName: "Gloria",
+  };
+  const joinedPatch = wsMod.buildProjectCoOwnershipPatch(gloriaProj, {
+    addEmails: ["doaa@mft.com"],
+    addAccountIds: ["acc_doaa"],
   });
-  assert.deepEqual(stale, [
-    { accountId: "acc_old", ownerEmail: "doaa@mft.com", projectIdsToRemove: ["p1"] },
+  assert.deepEqual(joinedPatch.accountManagerEmails, ["gloria@mft.com", "doaa@mft.com"]);
+  assert.deepEqual(joinedPatch.accountManagerNames, ["Gloria", "Doaa"]);
+  assert.deepEqual(joinedPatch.accountIds, ["acc_gloria", "acc_doaa"]);
+  assert.equal(joinedPatch.accountManagerEmail, "gloria@mft.com");
+  assert.equal(joinedPatch.accountId, "acc_gloria");
+
+  const sharedProj = { ...gloriaProj, ...joinedPatch };
+  assert.equal(wsMod.isProjectShared(sharedProj), true);
+  assert.equal(wsMod.isProjectManagedByAm(sharedProj, "doaa@mft.com"), true);
+  assert.equal(wsMod.isProjectManagedByAm(sharedProj, "gloria@mft.com"), true);
+  assert.equal(wsMod.isSoleProjectOwner(sharedProj, "doaa@mft.com"), false, "Shared project has NO sole AM owner");
+  assert.equal(wsMod.isSoleProjectOwner(sharedProj, "gloria@mft.com"), false);
+
+  // 2. Release removes ONLY the leaving AM + their accountId, preserving the other AM!
+  const releasedPatch = wsMod.buildProjectCoOwnershipPatch(sharedProj, {
+    removeEmails: ["gloria@mft.com"],
+    removeAccountIds: ["acc_gloria"],
+  });
+  assert.deepEqual(releasedPatch.accountManagerEmails, ["doaa@mft.com"]);
+  assert.deepEqual(releasedPatch.accountIds, ["acc_doaa"]);
+  assert.equal(releasedPatch.accountManagerEmail, "doaa@mft.com");
+  assert.equal(releasedPatch.accountId, "acc_doaa");
+  assert.equal(wsMod.isSoleProjectOwner({ ...sharedProj, ...releasedPatch }, "doaa@mft.com"), true);
+
+  // 3. computeSharedAccountsAndProjects across ALL 4 overlap scenarios + per-AM tasks breakdown
+  const accounts = [
+    // Scenario A: Same normalized account name ONLY (separate projects)
+    { id: "a1", name: "Nile Roasters", status: "active" as const, priority: "normal" as const, ownerEmail: "doaa@mft.com", ownerName: "Doaa", linkedProjectIds: ["p_nile_1"] },
+    { id: "a2", name: "  nile   roasters ", status: "active" as const, priority: "normal" as const, ownerEmail: "gloria@mft.com", ownerName: "Gloria", linkedProjectIds: ["p_nile_2"] },
+    // Scenario B: Same account name AND shared project ("both")
+    { id: "a3", name: "Silk Meadow", status: "active" as const, priority: "high" as const, ownerEmail: "doaa@mft.com", ownerName: "Doaa", linkedProjectIds: ["p_silk"] },
+    { id: "a4", name: "Silk Meadow", status: "active" as const, priority: "high" as const, ownerEmail: "gloria@mft.com", ownerName: "Gloria", linkedProjectIds: ["p_silk"] },
+    // Scenario C: Different account names linked to the same project ("shared_projects")
+    { id: "a5", name: "ARC Egypt", status: "active" as const, priority: "normal" as const, ownerEmail: "doaa@mft.com", ownerName: "Doaa", linkedProjectIds: ["p_arc"] },
+    { id: "a6", name: "ARC Motors", status: "active" as const, priority: "normal" as const, ownerEmail: "gloria@mft.com", ownerName: "Gloria", linkedProjectIds: ["p_arc"] },
+  ];
+  const projects = [
+    { id: "p_nile_1", name: "Nile Web", clientName: "Nile Roasters", accountIds: ["a1"], accountManagerEmails: ["doaa@mft.com"] },
+    { id: "p_nile_2", name: "Nile Social", clientName: "Nile Roasters", accountIds: ["a2"], accountManagerEmails: ["gloria@mft.com"] },
+    { id: "p_silk", name: "Silk Launch", clientName: "Silk Meadow", accountIds: ["a3", "a4"], accountManagerEmails: ["doaa@mft.com", "gloria@mft.com"] },
+    { id: "p_arc", name: "ARC Q4", clientName: "ARC", accountIds: ["a5", "a6"], accountManagerEmails: ["doaa@mft.com", "gloria@mft.com"] },
+    // Scenario D: Standalone shared project (no workspaceAccount yet)
+    { id: "p_standalone", name: "Oasis Shoot", clientName: "Oasis Co", accountManagerEmails: ["doaa@mft.com", "gloria@mft.com"] },
+  ];
+  const tasks = [
+    { id: "t1", title: "Silk Hero", projectId: "p_silk", status: "in-progress", assignedByEmail: "doaa@mft.com" },
+    { id: "t2", title: "Silk Copy", projectId: "p_silk", status: "completed", assignedByEmail: "doaa@mft.com" },
+    { id: "t3", title: "Silk Reel", projectId: "p_silk", status: "assigned", assignedByEmail: "gloria@mft.com" },
+    { id: "t4", title: "Oasis Prep", projectId: "p_standalone", status: "assigned", assignedByEmail: "gloria@mft.com" },
+  ];
+
+  const { workloads, sharedAccounts, sharedProjects } = wsMod.computeAmWorkloads({
+    accounts,
+    projects,
+    tasks,
+    todayYmd: "2026-11-30",
+  });
+  assert.equal(sharedProjects.length, 3, "Expected 3 shared projects (p_silk, p_arc, p_standalone)");
+  assert.equal(sharedAccounts.length, 4, "Expected 4 shared account clusters");
+
+  const silk = sharedAccounts.find((s) => s.displayName === "Silk Meadow")!;
+  assert.ok(silk, "Silk Meadow shared cluster must exist");
+  assert.equal(silk.matchReason, "both");
+  assert.deepEqual(silk.ownerEmails, ["doaa@mft.com", "gloria@mft.com"]);
+  assert.deepEqual(silk.sharedProjectIds, ["p_silk"]);
+  assert.equal(silk.openTasksCount, 2);
+  assert.equal(silk.tasksByAm["doaa@mft.com"], 2);
+  assert.equal(silk.tasksByAm["gloria@mft.com"], 1);
+
+  const nile = sharedAccounts.find((s) => s.displayName === "Nile Roasters")!;
+  assert.ok(nile, "Nile Roasters same-name cluster must exist");
+  assert.equal(nile.matchReason, "same_account_name");
+
+  const arc = sharedAccounts.find((s) => s.sharedProjectIds.includes("p_arc"))!;
+  assert.ok(arc, "ARC shared-project cluster must exist");
+  assert.equal(arc.matchReason, "shared_projects");
+
+  const oasis = sharedAccounts.find((s) => s.sharedProjectIds.includes("p_standalone"))!;
+  assert.ok(oasis, "Standalone Oasis shared project cluster must exist");
+  assert.equal(oasis.tasksByAm["gloria@mft.com"], 1);
+
+  // Shared projects count for BOTH Doaa & Gloria in workloads
+  const doaaWl = workloads.find((w) => w.profile.email === "doaa@mft.com")!;
+  const gloriaWl = workloads.find((w) => w.profile.email === "gloria@mft.com")!;
+  assert.equal(doaaWl.sharedProjectsCount, 3);
+  assert.equal(gloriaWl.sharedProjectsCount, 3);
+  assert.equal(doaaWl.linkedProjectsCount, 4);
+  assert.equal(gloriaWl.linkedProjectsCount, 4);
+});
+
+await test("WS-2 & WS-3: findStaleAccountProjectLinks deduplicates SAME owner ONLY (never steals across AMs) & taskDueYmd uses Africa/Cairo", () => {
+  const allAccounts = [
+    {
+      id: "acc_doaa_1",
+      name: "Doaa Old",
+      status: "active" as const,
+      priority: "normal" as const,
+      ownerEmail: "doaa@mft.com",
+      ownerName: "Doaa",
+      linkedProjectIds: ["p1", "p3"],
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+    },
+    {
+      id: "acc_doaa_2",
+      name: "Doaa New",
+      status: "active" as const,
+      priority: "normal" as const,
+      ownerEmail: "doaa@mft.com",
+      ownerName: "Doaa",
+      linkedProjectIds: [],
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+    },
+    {
+      id: "acc_gloria",
+      name: "Gloria Account",
+      status: "active" as const,
+      priority: "normal" as const,
+      ownerEmail: "gloria@mft.com",
+      ownerName: "Gloria",
+      linkedProjectIds: ["p2"],
+      createdByEmail: "admin@mft.com",
+      createdByName: "Super Admin",
+    },
+  ];
+
+  // Cross-AM: Gloria linking p1 MUST NEVER strip p1 from Doaa's account!
+  const crossAmStale = wsMod.findStaleAccountProjectLinks({
+    targetAccountId: "acc_gloria",
+    targetOwnerEmail: "gloria@mft.com",
+    nextProjectIds: ["p1", "p2"],
+    allAccounts,
+  });
+  assert.deepEqual(crossAmStale, [], "Cross-AM linking MUST NEVER strip another AM's account link");
+
+  // Same-AM: Doaa moving p1 from acc_doaa_1 to acc_doaa_2 DOES deduplicate acc_doaa_1
+  const sameAmStale = wsMod.findStaleAccountProjectLinks({
+    targetAccountId: "acc_doaa_2",
+    targetOwnerEmail: "doaa@mft.com",
+    nextProjectIds: ["p1"],
+    allAccounts,
+  });
+  assert.deepEqual(sameAmStale, [
+    { accountId: "acc_doaa_1", ownerEmail: "doaa@mft.com", projectIdsToRemove: ["p1"] },
   ]);
 
   // 2026-11-28T22:00:00.000Z == 2026-11-29 00:00:00 Africa/Cairo (UTC+2 winter) -> NOT overdue on 2026-11-29
@@ -748,24 +886,155 @@ await test("WS-2 & WS-3: findStaleAccountProjectLinks prevents split-brain & tas
   assert.equal(wsMod.taskDueYmd("2026-11-29"), "2026-11-29");
 });
 
-/* ─────────────────────────── [5] UI Isolation Audit ─────────────────────────── */
-console.log("\n[5] UI & hook isolation audit (no cross-AM reads or team-accounts tab)");
+await test("computeProjectEditOwnershipSync preserves co-owning AM accountIds on Super Admin edits, drops unchecked AM accounts, and prevents AM divergence", () => {
+  const sharedProject = {
+    id: "p_shared",
+    name: "Silk Meadow Reels",
+    accountId: "acc_doaa",
+    accountIds: ["acc_doaa", "acc_gloria"],
+    accountManagerEmail: "doaa@mft.com",
+    accountManagerEmails: ["doaa@mft.com", "gloria@mft.com"],
+  };
+  const allAccounts = [
+    {
+      id: "acc_doaa",
+      name: "Silk Meadow",
+      status: "active" as const,
+      priority: "high" as const,
+      ownerEmail: "doaa@mft.com",
+      ownerName: "Doaa",
+      linkedProjectIds: ["p_shared"],
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+    },
+    {
+      id: "acc_doaa_2",
+      name: "Silk Meadow VIP",
+      status: "active" as const,
+      priority: "normal" as const,
+      ownerEmail: "doaa@mft.com",
+      ownerName: "Doaa",
+      linkedProjectIds: [],
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+    },
+    {
+      id: "acc_gloria",
+      name: "Silk Meadow",
+      status: "active" as const,
+      priority: "high" as const,
+      ownerEmail: "gloria@mft.com",
+      ownerName: "Gloria",
+      linkedProjectIds: ["p_shared"],
+      createdByEmail: "gloria@mft.com",
+      createdByName: "Gloria",
+    },
+  ];
 
-await test("workspace/page.tsx & useAdminBadges.ts query workspaceAccounts by ownerEmail for ops_admin and remove team-accounts tab", () => {
+  // 1. Super Admin edits description without changing AMs or primary accountId -> preserves BOTH accountIds, 0 unlinks!
+  const superNoop = wsMod.computeProjectEditOwnershipSync({
+    existingProject: sharedProject,
+    isSuperAdmin: true,
+    actorEmail: "admin@mft.com",
+    canChooseProjects: true,
+    requestedAccountId: "acc_doaa",
+    requestedAmEmails: ["doaa@mft.com", "gloria@mft.com"],
+    allAccounts,
+  });
+  assert.deepEqual(superNoop.patch.accountIds, ["acc_doaa", "acc_gloria"]);
+  assert.deepEqual(superNoop.patch.accountManagerEmails, ["doaa@mft.com", "gloria@mft.com"]);
+  assert.deepEqual(superNoop.accountIdsToUnlink, [], "Editing description MUST NOT unlink Gloria's account");
+  assert.deepEqual(superNoop.accountIdsToLink, []);
+
+  // 2. Super Admin unchecks Gloria -> removes ONLY acc_gloria from patch.accountIds AND unlinks ONLY acc_gloria!
+  const superRemoveGloria = wsMod.computeProjectEditOwnershipSync({
+    existingProject: sharedProject,
+    isSuperAdmin: true,
+    actorEmail: "admin@mft.com",
+    canChooseProjects: true,
+    requestedAccountId: "acc_doaa",
+    requestedAmEmails: ["doaa@mft.com"],
+    allAccounts,
+  });
+  assert.deepEqual(superRemoveGloria.patch.accountIds, ["acc_doaa"]);
+  assert.deepEqual(superRemoveGloria.patch.accountManagerEmails, ["doaa@mft.com"]);
+  assert.deepEqual(superRemoveGloria.accountIdsToUnlink, ["acc_gloria"]);
+  assert.deepEqual(superRemoveGloria.accountIdsToLink, []);
+
+  // 3. Super Admin unchecks Doaa (after modal switches primary accountId to acc_gloria) -> drops ONLY acc_doaa!
+  const superRemoveDoaa = wsMod.computeProjectEditOwnershipSync({
+    existingProject: sharedProject,
+    isSuperAdmin: true,
+    actorEmail: "admin@mft.com",
+    canChooseProjects: true,
+    requestedAccountId: "acc_gloria",
+    requestedAmEmails: ["gloria@mft.com"],
+    allAccounts,
+  });
+  assert.deepEqual(superRemoveDoaa.patch.accountIds, ["acc_gloria"]);
+  assert.equal(superRemoveDoaa.patch.accountId, "acc_gloria");
+  assert.deepEqual(superRemoveDoaa.patch.accountManagerEmails, ["gloria@mft.com"]);
+  assert.deepEqual(superRemoveDoaa.accountIdsToUnlink, ["acc_doaa"]);
+  assert.deepEqual(superRemoveDoaa.accountIdsToLink, []);
+
+  // 4. Super Admin switches primary dropdown from acc_doaa to acc_doaa_2 while keeping BOTH AMs -> swaps acc_doaa, keeps acc_gloria!
+  const superSwapPrimary = wsMod.computeProjectEditOwnershipSync({
+    existingProject: sharedProject,
+    isSuperAdmin: true,
+    actorEmail: "admin@mft.com",
+    canChooseProjects: true,
+    requestedAccountId: "acc_doaa_2",
+    requestedAmEmails: ["doaa@mft.com", "gloria@mft.com"],
+    allAccounts,
+  });
+  assert.deepEqual(superSwapPrimary.patch.accountIds, ["acc_gloria", "acc_doaa_2"]);
+  assert.deepEqual(superSwapPrimary.accountIdsToUnlink, ["acc_doaa"]);
+  assert.deepEqual(superSwapPrimary.accountIdsToLink, ["acc_doaa_2"]);
+
+  // 5. Account Manager with canChooseProjects=false editing Gloria's project -> shouldWriteOwnership=false & 0 account link divergence!
+  const gloriaOnlyProject = {
+    id: "p_gloria",
+    name: "Gloria Campaign",
+    accountId: "acc_gloria",
+    accountIds: ["acc_gloria"],
+    accountManagerEmail: "gloria@mft.com",
+    accountManagerEmails: ["gloria@mft.com"],
+  };
+  const lockedAmEdit = wsMod.computeProjectEditOwnershipSync({
+    existingProject: gloriaOnlyProject,
+    isSuperAdmin: false,
+    actorEmail: "doaa@mft.com",
+    canChooseProjects: false,
+    requestedAccountId: "acc_doaa",
+    allAccounts: allAccounts.filter((a) => a.ownerEmail === "doaa@mft.com"),
+  });
+  assert.equal(lockedAmEdit.shouldWriteOwnership, false);
+  assert.deepEqual(lockedAmEdit.accountIdsToLink, [], "Locked AM must NOT write linkedProjectIds when ownership was not modified");
+  assert.deepEqual(lockedAmEdit.accountIdsToUnlink, []);
+});
+
+/* ─────────────────────────── [5] UI Isolation & Multi-AM Audit ─────────────────────────── */
+console.log("\n[5] UI & hook isolation + multi-AM co-ownership audit");
+
+await test("workspace/page.tsx, projects/page.tsx, AccountModalForm & useAdminBadges preserve private accounts while showing all projects & shared AMs", () => {
   const wsPage = fs.readFileSync(
     path.join(rootDir, "src/app/admin/workspace/page.tsx"),
     "utf8",
   );
   assert.match(wsPage, /where\("ownerEmail", "==", currentEmail\)/);
   assert.doesNotMatch(wsPage, /team-accounts|All Team Accounts/);
-  assert.match(wsPage, /deleteWorkspaceAccount\(acc, projects, isSuperAdmin\)/);
+  assert.match(wsPage, /deleteWorkspaceAccount\(acc, projects, isSuperAdmin, accounts\)/);
+  assert.match(wsPage, /computeProjectEditOwnershipSync\(/);
   assert.match(wsPage, /ClaimUnassignedProjectsModal/);
   assert.match(wsPage, /WorkspaceProjectDetail/);
   assert.match(wsPage, /WorkspaceMyTasksTab/);
+  assert.match(wsPage, /kpi-shared-both-ams/);
+  assert.match(wsPage, /shared-accounts-projects-panel/);
+  assert.match(wsPage, /setProjectAccountManagers/);
   // AM-3: `?new=1` URL trigger wired cleanly
   assert.match(wsPage, /useUrlState\("new",\s*""\)/);
-  // AM-4: AccountModalForm only receives `isSuperAdmin ? projects : myProjects` (unassigned projects strictly in Claim modal)
-  assert.doesNotMatch(wsPage, /\[\.\.\.myProjects,\s*\.\.\.unassignedLegacyProjects\]/);
+  // Multi-AM: AccountModalForm receives all projects when Super Admin or canChooseProjects
+  assert.match(wsPage, /projects=\{isSuperAdmin \|\| canChooseProjects \? projects : myProjects\}/);
   // AM-5: UTC-noon dates prevent -1 day timezone shift
   assert.match(wsPage, /new Date\(`\$\{formData\.startDate\}T12:00:00Z`\)/);
   assert.match(wsPage, /new Date\(`\$\{formData\.dueDate\}T12:00:00Z`\)/);
@@ -774,7 +1043,8 @@ await test("workspace/page.tsx & useAdminBadges.ts query workspaceAccounts by ow
     path.join(rootDir, "src/components/admin/workspace/AccountModalForm.tsx"),
     "utf8",
   );
-  assert.doesNotMatch(accModal, /if \(!pOwnerEmail\) return true/, "AM-4: AccountModalForm must NOT expose unassigned legacy projects to AMs");
+  assert.match(accModal, /Also with /);
+  assert.doesNotMatch(accModal, /isForeignProject/, "AccountModalForm must allow both AMs to link/co-work without foreign lockout");
 
   const badges = fs.readFileSync(
     path.join(rootDir, "src/lib/admin/useAdminBadges.ts"),
@@ -784,18 +1054,22 @@ await test("workspace/page.tsx & useAdminBadges.ts query workspaceAccounts by ow
   assert.match(badges, /if \(isSuper\) \{[\s\S]*?collection\(db, "submissions"\)/);
   // AM-4: Initial-load toast race prevented by waiting for all 3 ownership snapshots
   assert.match(badges, /accountsReady && projectsReady && tasksReady/);
-  // Account-linked projects included in ownedProjectIds (matches firestore.rules isOwnedProject)
-  assert.match(badges, /p\.accountId && ownedAccountIds\.has\(p\.accountId\)/);
+  // Multi-AM accountIds & accountManagerEmails included in ownedProjectIds (matches firestore.rules isOwnedProject)
+  assert.match(badges, /p\.ownerEmails\.includes\(currentEmail\)/);
+  assert.match(badges, /p\.accountIds\.some\(\(aid\) => ownedAccountIds\.has\(aid\)\)/);
 
-  // Scoped /admin/projects page invariants for ops_admin
+  // /admin/projects shows ALL studio projects for both AMs while keeping workspaceAccounts strictly private
   const projPage = fs.readFileSync(
     path.join(rootDir, "src/app/admin/projects/page.tsx"),
     "utf8",
   );
   assert.match(projPage, /where\("ownerEmail", "==", currentAdminInfo\.email\)/);
   assert.match(projPage, /if \(!authResolved\)/);
-  assert.match(projPage, /allProjects=\{scopedProjects\}/);
-  assert.match(projPage, /projects=\{scopedProjects\}/);
+  assert.match(projPage, /allProjects=\{projects\}/);
+  assert.match(projPage, /projects=\{projects\}/);
+  assert.match(projPage, /computeProjectEditOwnershipSync\(/);
+  assert.match(projPage, /isSoleProjectOwner\(/);
+  assert.match(projPage, /claimProjectsForAm\(/);
   assert.match(projPage, /ClaimUnassignedProjectsModal/);
   assert.match(projPage, /linkedProjectIds:\s*arrayRemove\(projectId\)/);
 

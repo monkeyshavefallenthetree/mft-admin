@@ -384,7 +384,7 @@ await test("Strict role resolution accepts doaa@mft.com & gloria@mft.com as ops_
 
 console.log("\n[2] Role isolation (ops_admin vs hr_admin vs super_admin)");
 
-await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips submissions/portals/HR, and allows ONLY /admin/workspace hrefs", async () => {
+await test("ops_admin keeps private workspaceAccounts/tasks/HR/submissions/portals isolated while listing studio projects tagged [in_my_workspace] vs [studio]", async () => {
   const mockDb = createMockFirestore(SAMPLE_DOCS);
   const ctx = await adminAiContext.loadAdminAiContext({
     role: "ops_admin",
@@ -398,9 +398,14 @@ await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips
   assert.equal(ctx.ops!.workspaceAccountsTotal, 1, "Doaa must ONLY see her own account (not Gloria's)");
   assert.equal(ctx.ops!.workspaceAccounts[0].name, "ARC Motors");
   assert.equal(ctx.ops!.workspaceAccounts[0].ownerName, "Doaa");
-  assert.equal(ctx.ops!.projectsTotal, 1, "Doaa must ONLY see her own project (not Gloria's)");
-  assert.equal(ctx.ops!.activeProjects.length, 1);
-  assert.equal(ctx.ops!.activeProjects[0].id, "p1");
+  assert.equal(ctx.ops!.projectsTotal, 2, "All studio projects appear in /admin/projects for both AMs");
+  assert.equal(ctx.ops!.myWorkspaceProjectsCount, 1, "Only 1 project is in Doaa's workspace");
+  const p1 = ctx.ops!.activeProjects.find((p) => p.id === "p1")!;
+  const p2 = ctx.ops!.activeProjects.find((p) => p.id === "p2")!;
+  assert.equal(p1.inMyWorkspace, true);
+  assert.equal(p1.accountId, "acc1");
+  assert.equal(p2.inMyWorkspace, false);
+  assert.equal(p2.accountId, undefined, "Gloria's private accountId MUST NOT leak onto studio project for Doaa");
   assert.equal(ctx.ops!.pendingApprovalTasks.length, 1, "Doaa must ONLY see her own pending review task");
   assert.equal(ctx.ops!.pendingApprovalTasks[0].assignedBy, "Doaa");
   assert.equal(ctx.ops!.newSubmissionsCount, 0, "ops_admin must NOT see submissions");
@@ -416,8 +421,9 @@ await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips
   const serialized = adminAiContext.serializeAdminContext(ctx);
   assert.equal(serialized.includes("hourlyRate"), false);
   assert.equal(serialized.includes("25000"), false);
-  assert.equal(serialized.includes("Cairo Coffee"), false, "Gloria's account MUST NEVER appear in Doaa's context");
-  assert.equal(serialized.includes("Cairo Reels"), false, "Gloria's project MUST NEVER appear in Doaa's context");
+  assert.match(serialized, /\[in_my_workspace\]/);
+  assert.match(serialized, /\[studio\]/);
+  assert.equal(serialized.includes("acc2"), false, "Gloria's workspaceAccount ID MUST NEVER appear in Doaa's context");
   assert.equal(serialized.includes("Shoot Gloria"), false, "Gloria's task MUST NEVER appear in Doaa's context");
 
   // Verify symmetric isolation for Gloria
@@ -431,17 +437,18 @@ await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips
   });
   assert.equal(gloriaCtx.ops!.workspaceAccountsTotal, 1);
   assert.equal(gloriaCtx.ops!.workspaceAccounts[0].name, "Cairo Coffee");
-  assert.equal(gloriaCtx.ops!.activeProjects[0].id, "p2");
+  assert.equal(gloriaCtx.ops!.activeProjects.find((p) => p.id === "p2")?.inMyWorkspace, true);
+  assert.equal(gloriaCtx.ops!.activeProjects.find((p) => p.id === "p1")?.inMyWorkspace, false);
+  assert.equal(gloriaCtx.ops!.activeProjects.find((p) => p.id === "p1")?.accountId, undefined);
   const gloriaSerialized = adminAiContext.serializeAdminContext(gloriaCtx);
-  assert.equal(gloriaSerialized.includes("ARC Motors"), false, "Doaa's account MUST NEVER appear in Gloria's context");
-  assert.equal(gloriaSerialized.includes("ARC Launch"), false, "Doaa's project MUST NEVER appear in Gloria's context");
+  assert.equal(gloriaSerialized.includes("acc1"), false, "Doaa's workspaceAccount ID MUST NEVER appear in Gloria's context");
 
   // Role-boundary denial on HR query
   const localHrAttempt = adminAiLocal.runAdminAiLocal("Who is late today and what is payroll?", ctx);
   assert.match(localHrAttempt.reply, /ops_admin|restricted/i);
   assert.equal(localHrAttempt.draft, null);
 
-  // Action & draft sanitizers allow ONLY /admin/workspace & scoped /admin/projects hrefs for ops_admin
+  // Action & draft sanitizers allow ONLY /admin/workspace & /admin/projects hrefs for ops_admin
   const filteredActions = adminAiLocal.sanitizeAdminAiActions(
     [
       { label: "Workspace Projects", href: "/admin/workspace?tab=projects" },
@@ -467,14 +474,15 @@ await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips
     ),
     null,
   );
-  // Creating a task draft with a foreign projectId (p2 owned by Gloria) MUST strip projectId!
-  const foreignProjDraft = adminAiLocal.sanitizeAdminAiDraft(
-    { type: "create_task", title: "Ship hero", description: "Update copy", department: "design", priority: "high", projectId: "p2" },
+  // Creating a task draft referencing Gloria's private accountId (acc2) MUST strip accountId while allowing studio project p2!
+  const studioProjForeignAccDraft = adminAiLocal.sanitizeAdminAiDraft(
+    { type: "create_task", title: "Ship hero", description: "Update copy", department: "design", priority: "high", projectId: "p2", accountId: "acc2" },
     "ops_admin",
     ctx,
   );
-  assert.ok(foreignProjDraft && foreignProjDraft.type === "create_task");
-  assert.equal(foreignProjDraft.projectId, undefined, "Foreign projectId MUST be stripped for ops_admin");
+  assert.ok(studioProjForeignAccDraft && studioProjForeignAccDraft.type === "create_task");
+  assert.equal(studioProjForeignAccDraft.projectId, "p2", "Studio project visible in /admin/projects is allowed");
+  assert.equal(studioProjForeignAccDraft.accountId, undefined, "Foreign workspaceAccount ID MUST be stripped for ops_admin");
 
   const ownProjDraft = adminAiLocal.sanitizeAdminAiDraft(
     { type: "create_task", title: "Ship hero", description: "Update copy", department: "design", priority: "high", projectId: "p1" },
@@ -483,6 +491,7 @@ await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips
   );
   assert.ok(ownProjDraft && ownProjDraft.type === "create_task");
   assert.equal(ownProjDraft.projectId, "p1", "Own projectId should be preserved for ops_admin");
+  assert.equal(ownProjDraft.accountId, "acc1", "Own accountId should be preserved for ops_admin");
 });
 
 await test("hr_admin never fetches Ops/Client Portal collections and strips Ops hrefs & drafts", async () => {
@@ -601,6 +610,40 @@ await test("super_admin gets full Ops + HR + recentActivity, single-filter OT qu
   assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "send_hr_alert", title: "A", message: "M", alertType: "system_announcement", priority: "high", recipient: "all" }, "super_admin", ctx));
   assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "client_reply_draft", subject: "S", body: "Hello", language: "en" }, "super_admin", ctx));
   assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "hr_notice_draft", title: "N", body: "Notice", language: "en" }, "super_admin", ctx));
+
+  // Super Admin shared accounts & projects detection + local Q&A
+  const sharedDb = createMockFirestore({
+    ...SAMPLE_DOCS,
+    "workspaceAccounts/acc_gloria_arc": {
+      name: "ARC Motors",
+      ownerEmail: "gloria@mft.com",
+      ownerName: "Gloria",
+      status: "active",
+      priority: "high",
+      linkedProjectIds: ["p1"],
+    },
+    "projects/p1": {
+      ...SAMPLE_DOCS["projects/p1"],
+      accountIds: ["acc1", "acc_gloria_arc"],
+      accountManagerEmails: ["doaa@mft.com", "gloria@mft.com"],
+      accountManagerNames: ["Doaa", "Gloria"],
+    },
+  });
+  const sharedCtx = await adminAiContext.loadAdminAiContext({
+    role: "super_admin",
+    pathname: "/admin/workspace",
+    firestore: sharedDb.client,
+    nowMs: t19Ms,
+  });
+  assert.equal(sharedCtx.ops?.sharedAccounts?.length, 1);
+  assert.equal(sharedCtx.ops!.sharedAccounts![0].name, "ARC Motors");
+  assert.deepEqual(sharedCtx.ops!.sharedAccounts![0].owners, ["Doaa", "Gloria"]);
+  const serializedShared = adminAiContext.serializeAdminContext(sharedCtx);
+  assert.match(serializedShared, /Shared Accounts \(Both AMs working together\): ARC Motors/);
+  const localShared = adminAiLocal.runAdminAiLocal("Which accounts are both AMs working on together?", sharedCtx);
+  assert.match(localShared.reply, /ARC Motors/);
+  assert.match(localShared.reply, /Doaa \+ Gloria/);
+  assert.ok(localShared.actions.some((a) => a.href === "/admin/workspace?tab=who-works&am=shared"));
 });
 
 console.log("\n[3] Multi-provider free AI gateway fallback chain");
@@ -1060,13 +1103,14 @@ await test("Alias normalization & strict ops_admin isolation + hr_admin rejectio
     nowMs: NOW_MS,
   });
 
-  // LLM emits type/field aliases AND references Gloria's foreign project "Cairo Reels"
+  // LLM emits type/field aliases AND references studio project "Cairo Reels" + Gloria's private account "acc2"
   const normalized = adminAiLocal.sanitizeAdminAiDraft(
     {
       type: "task",
       name: "Fix CTA button",
       assignee: "Ahmed",
       project: "Cairo Reels",
+      accountId: "acc2",
       due: "tomorrow",
       steps: ["Audit color contrast", "Deploy fix"],
     },
@@ -1079,8 +1123,8 @@ await test("Alias normalization & strict ops_admin isolation + hr_admin rejectio
   assert.deepEqual(normalized.assignedWorkerNames, ["Ahmed Ali"]);
   assert.equal(normalized.dueDate, "2026-11-27");
   assert.deepEqual(normalized.subtasks, ["Audit color contrast", "Deploy fix"]);
-  assert.equal(normalized.projectId, undefined, "Gloria's project MUST be stripped for Doaa");
-  assert.equal(normalized.accountId, undefined, "Gloria's account MUST be stripped for Doaa");
+  assert.equal(normalized.projectId, "p2", "Studio project visible in /admin/projects is allowed");
+  assert.equal(normalized.accountId, undefined, "Gloria's private account MUST be stripped for Doaa");
 
   // Also accept trailing ```json``` fenced blocks containing drafts[]
   const jsonExtracted = aiGateway.extractMftActionsBlock(

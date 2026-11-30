@@ -7,11 +7,13 @@ import { toast } from "@/lib/admin/feedback";
 import { getAccountManagerDirectory, getAccountManagerProfile } from "@/lib/admin/nav";
 import type { ClientRolloutPortal } from "@/lib/admin/clientPortalTypes";
 import type { Project } from "@/components/admin/projects/types";
-import type {
-  WorkspaceAccount,
-  WorkspaceAccountFormInput,
-  WorkspaceAccountPriority,
-  WorkspaceAccountStatus,
+import {
+  getProjectAmProfiles,
+  isProjectManagedByAm,
+  type WorkspaceAccount,
+  type WorkspaceAccountFormInput,
+  type WorkspaceAccountPriority,
+  type WorkspaceAccountStatus,
 } from "@/lib/admin/workspace";
 
 interface Props {
@@ -21,6 +23,7 @@ interface Props {
   portals: ClientRolloutPortal[];
   currentEmail: string;
   isSuperAdmin: boolean;
+  canChooseProjects?: boolean;
   onClose: () => void;
   onSubmit: (data: WorkspaceAccountFormInput) => Promise<void>;
 }
@@ -32,6 +35,7 @@ export default function AccountModalForm({
   portals,
   currentEmail,
   isSuperAdmin,
+  canChooseProjects = true,
   onClose,
   onSubmit,
 }: Props) {
@@ -66,44 +70,38 @@ export default function AccountModalForm({
   const [saving, setSaving] = useState(false);
 
   const cleanCurrentEmail = (currentEmail || "").trim().toLowerCase();
+  const canLinkAnyStudioProject = isSuperAdmin || canChooseProjects;
 
   const filteredProjects = useMemo(() => {
     const q = projectSearch.trim().toLowerCase();
-    // Strict AM isolation: non-Super-Admin ONLY sees projects already owned by this AM
-    // (unassigned legacy projects are claimed exclusively via ClaimUnassignedProjectsModal).
-    const scoped = isSuperAdmin
+    const initialAccSet = initialAccount ? new Set([initialAccount.id]) : null;
+    // Multi-AM co-ownership: when Super Admin OR `canChooseProjects`, show ALL studio projects so both AMs
+    // can add any account and co-work on any project without stealing it from the other AM!
+    const scoped = canLinkAnyStudioProject
       ? [...projects]
-      : projects.filter((p) => {
-          const pOwnerEmail = (p.accountManagerEmail || "").trim().toLowerCase();
-          if (pOwnerEmail === cleanCurrentEmail) return true;
-          if (initialAccount && p.accountId === initialAccount.id) return true;
-          return false;
-        });
+      : projects.filter((p) =>
+          isProjectManagedByAm(p, cleanCurrentEmail, initialAccSet),
+        );
     const list = scoped.sort((a, b) => a.name.localeCompare(b.name));
     if (!q) return list;
-    return list.filter(
-      (p) =>
+    return list.filter((p) => {
+      const amNames = getProjectAmProfiles(p)
+        .map((a) => a.name)
+        .join(" ")
+        .toLowerCase();
+      return (
         p.name.toLowerCase().includes(q) ||
         (p.clientName || "").toLowerCase().includes(q) ||
-        (p.accountManagerName || "").toLowerCase().includes(q),
-    );
-  }, [projects, projectSearch, isSuperAdmin, cleanCurrentEmail, initialAccount]);
+        amNames.includes(q)
+      );
+    });
+  }, [projects, projectSearch, canLinkAnyStudioProject, cleanCurrentEmail, initialAccount]);
 
   const toggleService = (val: string) => {
     setServices((prev) => (prev.includes(val) ? prev.filter((x) => x !== val) : [...prev, val]));
   };
 
-  const isForeignProject = (p: Project): boolean => {
-    if (isSuperAdmin) return false;
-    const pOwnerEmail = (p.accountManagerEmail || "").trim().toLowerCase();
-    if (!pOwnerEmail) return false;
-    if (pOwnerEmail === cleanCurrentEmail) return false;
-    if (initialAccount && p.accountId === initialAccount.id) return false;
-    return true;
-  };
-
   const toggleProject = (p: Project) => {
-    if (isForeignProject(p)) return;
     setLinkedProjectIds((prev) =>
       prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id],
     );
@@ -356,7 +354,7 @@ export default function AccountModalForm({
                     Link Studio Projects ({linkedProjectIds.length} selected)
                   </p>
                   <p className="text-[11px] text-zinc-500">
-                    Linked projects automatically sync this account&apos;s Account Manager ownership.
+                    Both Account Managers can link the same client project — linking adds you as a co-manager without removing anyone else.
                   </p>
                 </div>
                 {linkedProjectIds.length > 0 && (
@@ -384,39 +382,38 @@ export default function AccountModalForm({
                 <div className="grid max-h-40 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
                   {filteredProjects.map((p) => {
                     const checked = linkedProjectIds.includes(p.id);
-                    const foreign = isForeignProject(p);
-                    const otherOwner =
-                      p.accountManagerName &&
-                      (!initialAccount || p.accountId !== initialAccount.id)
-                        ? p.accountManagerName
-                        : p.accountManagerEmail &&
-                            (!initialAccount || p.accountId !== initialAccount.id)
-                          ? p.accountManagerEmail
-                          : null;
+                    const amProfiles = getProjectAmProfiles(p);
+                    const targetOwner = (isSuperAdmin ? ownerEmail : cleanCurrentEmail).trim().toLowerCase();
+                    const otherAmNames = amProfiles
+                      .filter((a) => a.email !== targetOwner)
+                      .map((a) => a.name);
                     return (
                       <label
                         key={p.id}
-                        className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
-                          foreign
-                            ? "cursor-not-allowed border-zinc-200 bg-zinc-100/80 text-zinc-400 opacity-70"
-                            : checked
-                              ? "cursor-pointer border-red-300 bg-red-50 text-red-950 font-semibold"
-                              : "cursor-pointer border-zinc-200 bg-white text-zinc-800 hover:border-zinc-300"
+                        className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
+                          checked
+                            ? "border-red-300 bg-red-50 text-red-950 font-semibold"
+                            : "border-zinc-200 bg-white text-zinc-800 hover:border-zinc-300"
                         }`}
                       >
                         <input
                           type="checkbox"
                           checked={checked}
-                          disabled={foreign}
                           onChange={() => toggleProject(p)}
-                          className="mt-0.5 accent-red-600 disabled:cursor-not-allowed"
+                          className="mt-0.5 accent-red-600"
                         />
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate">{p.name}</span>
+                          <span className="flex items-center gap-1.5">
+                            <span className="truncate">{p.name}</span>
+                            {otherAmNames.length > 0 && (
+                              <span className="shrink-0 rounded border border-violet-200 bg-violet-50 px-1.5 py-[1px] text-[9.5px] font-semibold text-violet-800">
+                                Also with {otherAmNames.join(" + ")}
+                              </span>
+                            )}
+                          </span>
                           <span className="block truncate text-[10px] font-normal text-zinc-500">
-                            {foreign
-                              ? `Managed by ${otherOwner}`
-                              : `${p.clientName || "No client label"}${otherOwner ? ` · Currently AM: ${otherOwner}` : ""}`}
+                            {p.clientName || "No client label"}
+                            {amProfiles.length === 0 ? " · Unassigned" : ""}
                           </span>
                         </span>
                       </label>

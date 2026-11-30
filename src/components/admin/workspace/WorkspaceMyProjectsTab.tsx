@@ -2,7 +2,12 @@
 
 import { useMemo, useState } from "react";
 import { PROJECT_STATUSES, PROJECT_TYPES } from "@/lib/admin/constants";
-import type { WorkspaceAccount } from "@/lib/admin/workspace";
+import {
+  getProjectAccountIds,
+  getProjectAmProfiles,
+  isSoleProjectOwner,
+  type WorkspaceAccount,
+} from "@/lib/admin/workspace";
 import {
   getProjectMemberIds,
   parseDate,
@@ -14,6 +19,7 @@ interface Props {
   projects: Project[];
   tasks: TaskRow[];
   accounts: WorkspaceAccount[];
+  currentEmail?: string;
   unreadByProject: Map<string, number>;
   unassignedProjectsCount: number;
   canChooseProjects?: boolean;
@@ -30,6 +36,7 @@ export default function WorkspaceMyProjectsTab({
   projects,
   tasks,
   accounts,
+  currentEmail = "",
   unreadByProject,
   unassignedProjectsCount,
   canChooseProjects = true,
@@ -44,29 +51,36 @@ export default function WorkspaceMyProjectsTab({
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [accountFilter, setAccountFilter] = useState("all");
+  const cleanEmail = (currentEmail || "").trim().toLowerCase();
 
   const accountById = useMemo(() => {
     const map = new Map<string, WorkspaceAccount>();
     for (const a of accounts) map.set(a.id, a);
     return map;
   }, [accounts]);
+  const myAccountIdSet = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return projects
       .filter((p) => {
+        const myLinkedAccIds = getProjectAccountIds(p, accounts).filter((id) =>
+          myAccountIdSet.has(id),
+        );
         if (statusFilter !== "all" && (p.status || "active") !== statusFilter) return false;
         if (accountFilter !== "all") {
-          if (accountFilter === "none" && p.accountId) return false;
-          if (accountFilter !== "none" && p.accountId !== accountFilter) return false;
+          if (accountFilter === "none" && myLinkedAccIds.length > 0) return false;
+          if (accountFilter !== "none" && !myLinkedAccIds.includes(accountFilter)) return false;
         }
         if (!q) return true;
-        const accName = p.accountId ? accountById.get(p.accountId)?.name || "" : "";
+        const accNames = myLinkedAccIds
+          .map((id) => accountById.get(id)?.name || "")
+          .join(" ");
         return (
           p.name.toLowerCase().includes(q) ||
           (p.clientName || "").toLowerCase().includes(q) ||
           (p.description || "").toLowerCase().includes(q) ||
-          accName.toLowerCase().includes(q)
+          accNames.toLowerCase().includes(q)
         );
       })
       .sort(
@@ -74,7 +88,7 @@ export default function WorkspaceMyProjectsTab({
           (parseDate(b.createdAt)?.getTime() ?? 0) -
           (parseDate(a.createdAt)?.getTime() ?? 0),
       );
-  }, [projects, statusFilter, accountFilter, search, accountById]);
+  }, [projects, accounts, myAccountIdSet, statusFilter, accountFilter, search, accountById]);
 
   const hasFilters = Boolean(search) || statusFilter !== "all" || accountFilter !== "all";
 
@@ -210,7 +224,14 @@ export default function WorkspaceMyProjectsTab({
             const pct = pTasks.length > 0 ? Math.round((doneCount / pTasks.length) * 100) : 0;
             const unread = unreadByProject.get(p.id) ?? 0;
             const memberCount = getProjectMemberIds(p, pTasks).length;
-            const linkedAcc = p.accountId ? accountById.get(p.accountId) ?? null : null;
+            const myLinkedAccId = getProjectAccountIds(p, accounts).find((id) =>
+              myAccountIdSet.has(id),
+            );
+            const linkedAcc = myLinkedAccId ? accountById.get(myLinkedAccId) ?? null : null;
+            const amProfiles = getProjectAmProfiles(p, accounts);
+            const isShared = amProfiles.length >= 2;
+            const canDelete =
+              !cleanEmail || isSoleProjectOwner(p, cleanEmail, myAccountIdSet);
             const statusInfo =
               PROJECT_STATUSES.find((s) => s.value === (p.status || "active")) ??
               PROJECT_STATUSES[0];
@@ -223,18 +244,26 @@ export default function WorkspaceMyProjectsTab({
               >
                 <div>
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 text-[10px] font-semibold uppercase text-zinc-700">
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          p.status === "completed"
-                            ? "bg-emerald-500"
-                            : p.status === "on-hold"
-                              ? "bg-amber-500"
-                              : "bg-blue-500"
-                        }`}
-                      />
-                      {statusInfo?.label || p.status || "Active"}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 text-[10px] font-semibold uppercase text-zinc-700">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            p.status === "completed"
+                              ? "bg-emerald-500"
+                              : p.status === "on-hold"
+                                ? "bg-amber-500"
+                                : "bg-blue-500"
+                          }`}
+                        />
+                        {statusInfo?.label || p.status || "Active"}
+                      </span>
+                      {isShared && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-800">
+                          <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
+                          Shared · {amProfiles.map((a) => a.name).join(" + ")}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-1.5">
                       {unread > 0 && (
                         <span className="rounded-full bg-red-600 px-2 py-0.5 font-code text-[10px] font-bold text-white">
@@ -320,17 +349,20 @@ export default function WorkspaceMyProjectsTab({
                         type="button"
                         onClick={() => void onReleaseProject(p)}
                         className="cursor-pointer rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-100"
+                        title="Remove from your workspace (keeps other assigned Account Managers)"
                       >
-                        Release
+                        Remove
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => void onDeleteProject(p.id)}
-                      className="cursor-pointer rounded-lg px-2 py-1 text-[11px] font-semibold text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600"
-                    >
-                      Delete
-                    </button>
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteProject(p.id)}
+                        className="cursor-pointer rounded-lg px-2 py-1 text-[11px] font-semibold text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600"
+                      >
+                        Delete
+                      </button>
+                    )}
                   </div>
                   <button
                     type="button"

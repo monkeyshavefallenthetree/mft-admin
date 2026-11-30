@@ -114,9 +114,16 @@ service cloud.firestore {
         && lowerStr(get(/databases/$(database)/documents/workspaceAccounts/$(accountId)).data, 'ownerEmail') == authEmail();
     }
 
+    function projectAmList(d) {
+      return d != null && d.get('accountManagerEmails', null) is list
+        ? d.get('accountManagerEmails', [])
+        : [];
+    }
+
     function isOwnedProject(d) {
       return d != null && (
         lowerStr(d, 'accountManagerEmail') == authEmail()
+        || authEmail() in projectAmList(d)
         || (
           nonEmptyString(d, 'accountId')
           && isOwnedWorkspaceAccount(d.get('accountId', ''))
@@ -124,9 +131,35 @@ service cloud.firestore {
       );
     }
 
+    function isSoleOwnedProject(d) {
+      let legacy = lowerStr(d, 'accountManagerEmail');
+      return isOwnedProject(d)
+        && (legacy == '' || legacy == authEmail())
+        && projectAmList(d).removeAll([authEmail()]).size() == 0;
+    }
+
+    function preservesOtherProjectAms(oldData, newData) {
+      let oldList = projectAmList(oldData);
+      let newList = projectAmList(newData);
+      let oldLegacy = lowerStr(oldData, 'accountManagerEmail');
+      let newLegacy = lowerStr(newData, 'accountManagerEmail');
+      return newList.hasAll(oldList)
+        && (oldLegacy == '' || oldLegacy == authEmail() || oldLegacy in newList || oldLegacy == newLegacy);
+    }
+
+    function preservesOtherProjectAmsOnRelease(oldData, newData) {
+      let otherOld = projectAmList(oldData).removeAll([authEmail()]);
+      let newList = projectAmList(newData);
+      let oldLegacy = lowerStr(oldData, 'accountManagerEmail');
+      let newLegacy = lowerStr(newData, 'accountManagerEmail');
+      return newList.hasAll(otherOld)
+        && (oldLegacy == '' || oldLegacy == authEmail() || oldLegacy in newList || oldLegacy == newLegacy);
+    }
+
     function isUnassignedProject(d) {
       return d != null
         && !nonEmptyString(d, 'accountManagerEmail')
+        && projectAmList(d).size() == 0
         && !nonEmptyString(d, 'accountId');
     }
 
@@ -459,13 +492,6 @@ service cloud.firestore {
           && request.resource.data.get('assignedBy', '') == request.auth.uid
           && lowerStr(request.resource.data, 'assignedByEmail') == authEmail()
           && (
-            !nonEmptyString(request.resource.data, 'projectId')
-            || (
-              exists(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', '')))
-              && isOwnedProject(get(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', ''))).data)
-            )
-          )
-          && (
             !nonEmptyString(request.resource.data, 'accountId')
             || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
           )
@@ -489,16 +515,7 @@ service cloud.firestore {
       allow update: if isSuperAdmin()
         || (
           isOpsAdmin()
-          && isAmOwnedTask(resource.data)
           && lowerStr(request.resource.data, 'createdByEmail') == lowerStr(resource.data, 'createdByEmail')
-          && (
-            request.resource.data.get('projectId', null) == resource.data.get('projectId', null)
-            || !nonEmptyString(request.resource.data, 'projectId')
-            || (
-              exists(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', '')))
-              && isOwnedProject(get(/databases/$(database)/documents/projects/$(request.resource.data.get('projectId', ''))).data)
-            )
-          )
           && (
             request.resource.data.get('accountId', null) == resource.data.get('accountId', null)
             || !nonEmptyString(request.resource.data, 'accountId')
@@ -561,14 +578,7 @@ service cloud.firestore {
         }
 
         allow read: if isSignedIn();
-        allow create: if isSuperAdmin()
-          || (isOpsAdmin() && isAmOwnedTaskOrProjectChat())
-          || (
-            isOpsAdmin()
-            && exists(/databases/$(database)/documents/tasks/$(id))
-            && isAssignedWorker(get(/databases/$(database)/documents/tasks/$(id)).data)
-          )
-          || (isSignedIn() && !isOpsAdmin());
+        allow create: if isSignedIn();
         allow update, delete: if isSuperAdmin()
           || (isOpsAdmin() && isAmOwnedTaskOrProjectChat());
       }
@@ -579,55 +589,79 @@ service cloud.firestore {
       allow create: if isSuperAdmin()
         || (
           isOpsAdmin()
-          && lowerStr(request.resource.data, 'accountManagerEmail') == authEmail()
+          && (
+            lowerStr(request.resource.data, 'accountManagerEmail') == authEmail()
+            || authEmail() in projectAmList(request.resource.data)
+          )
           && lowerStr(request.resource.data, 'createdByEmail') == authEmail()
           && (
             !nonEmptyString(request.resource.data, 'accountId')
             || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
           )
         );
-      allow delete: if isSuperAdmin() || (isOpsAdmin() && isOwnedProject(resource.data));
+      allow delete: if isSuperAdmin() || (isOpsAdmin() && isSoleOwnedProject(resource.data));
       allow update: if isSuperAdmin()
         || (
           isOpsAdmin()
-          && isOwnedProject(resource.data)
-          && isOwnedProject(request.resource.data)
           && lowerStr(request.resource.data, 'createdByEmail') == lowerStr(resource.data, 'createdByEmail')
+          && preservesOtherProjectAms(resource.data, request.resource.data)
+          && (
+            isOwnedProject(resource.data)
+            || !isOwnedProject(request.resource.data)
+            || canAmChooseProjects()
+          )
           && (
             request.resource.data.get('accountId', null) == resource.data.get('accountId', null)
             || !nonEmptyString(request.resource.data, 'accountId')
             || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
+            || (
+              resource.data.get('accountIds', null) is list
+              && request.resource.data.get('accountId', '') in resource.data.get('accountIds', [])
+            )
           )
         )
         || (
           isOpsAdmin()
           && canAmChooseProjects()
-          && isUnassignedProject(resource.data)
           && isOwnedProject(request.resource.data)
-          && changedOnly(['accountId', 'accountManagerEmail', 'accountManagerName', 'updatedAt'])
+          && preservesOtherProjectAms(resource.data, request.resource.data)
+          && changedOnly([
+               'accountId', 'accountIds',
+               'accountManagerEmail', 'accountManagerEmails',
+               'accountManagerName', 'accountManagerNames',
+               'updatedAt'
+             ])
           && (
-            !nonEmptyString(request.resource.data, 'accountId')
+            request.resource.data.get('accountId', null) == resource.data.get('accountId', null)
+            || !nonEmptyString(request.resource.data, 'accountId')
             || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
+            || (
+              resource.data.get('accountIds', null) is list
+              && request.resource.data.get('accountId', '') in resource.data.get('accountIds', [])
+            )
           )
         )
         || (
           isOpsAdmin()
           && canAmUnclaimProjects()
           && isOwnedProject(resource.data)
-          && isUnassignedProject(request.resource.data)
-          && changedOnly(['accountId', 'accountManagerEmail', 'accountManagerName', 'updatedAt'])
+          && !isOwnedProject(request.resource.data)
+          && preservesOtherProjectAmsOnRelease(resource.data, request.resource.data)
+          && changedOnly([
+               'accountId', 'accountIds',
+               'accountManagerEmail', 'accountManagerEmails',
+               'accountManagerName', 'accountManagerNames',
+               'updatedAt'
+             ])
         )
         || (
           isSignedIn()
-          && !isOpsAdmin()
           && changedOnly(['lastMessageAt', 'lastMessageText', 'lastMessageSender', 'updatedAt'])
         );
 
       match /messages/{msgId} {
         allow read: if isSignedIn();
-        allow create: if isSuperAdmin()
-          || (isOpsAdmin() && exists(/databases/$(database)/documents/projects/$(id)) && isOwnedProject(get(/databases/$(database)/documents/projects/$(id)).data))
-          || (isSignedIn() && !isOpsAdmin());
+        allow create: if isSignedIn();
         allow update, delete: if isSuperAdmin()
           || (isOpsAdmin() && exists(/databases/$(database)/documents/projects/$(id)) && isOwnedProject(get(/databases/$(database)/documents/projects/$(id)).data));
       }

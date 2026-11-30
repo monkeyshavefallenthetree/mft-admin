@@ -467,8 +467,8 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
     }> = [];
     let latestProjectsSnapDocs: Array<{
       id: string;
-      ownerEmail: string;
-      accountId: string;
+      ownerEmails: string[];
+      accountIds: string[];
     }> = [];
     let latestTasksFromCache = true;
 
@@ -488,12 +488,12 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
     const recomputeOpsScopedStreams = () => {
       if (!isOpsOnly) return;
 
-      // Mirror firestore.rules `isOwnedProject`: direct `accountManagerEmail` OR owned `accountId`
+      // Mirror firestore.rules `isOwnedProject`: `accountManagerEmail`, `accountManagerEmails`, `accountId`, or `accountIds`
       ownedProjectIds.clear();
       for (const p of latestProjectsSnapDocs) {
         if (
-          (currentEmail && p.ownerEmail === currentEmail) ||
-          (p.accountId && ownedAccountIds.has(p.accountId))
+          (currentEmail && p.ownerEmails.includes(currentEmail)) ||
+          p.accountIds.some((aid) => ownedAccountIds.has(aid))
         ) {
           ownedProjectIds.add(p.id);
         }
@@ -673,10 +673,28 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
           (s) => {
             latestProjectsSnapDocs = s.docs.map((d) => {
               const data = d.data();
+              const emailSet = new Set<string>();
+              const legacyEmail = String(data.accountManagerEmail || "").trim().toLowerCase();
+              if (legacyEmail) emailSet.add(legacyEmail);
+              if (Array.isArray(data.accountManagerEmails)) {
+                for (const item of data.accountManagerEmails) {
+                  const clean = String(item || "").trim().toLowerCase();
+                  if (clean) emailSet.add(clean);
+                }
+              }
+              const accIdSet = new Set<string>();
+              const legacyAccId = String(data.accountId || "").trim();
+              if (legacyAccId) accIdSet.add(legacyAccId);
+              if (Array.isArray(data.accountIds)) {
+                for (const item of data.accountIds) {
+                  const clean = String(item || "").trim();
+                  if (clean) accIdSet.add(clean);
+                }
+              }
               return {
                 id: d.id,
-                ownerEmail: String(data.accountManagerEmail || "").trim().toLowerCase(),
-                accountId: String(data.accountId || "").trim(),
+                ownerEmails: Array.from(emailSet),
+                accountIds: Array.from(accIdSet),
               };
             });
             projectsReady = true;

@@ -31,6 +31,11 @@ import {
 } from "@/lib/admin/taskAttribution";
 import {
   WORKSPACE_ACCOUNTS_COLLECTION,
+  computeProjectEditOwnershipSync,
+  getProjectAccountIds,
+  getProjectAmEmails,
+  isProjectManagedByAm,
+  isSoleProjectOwner,
   type WorkspaceAccount,
 } from "@/lib/admin/workspace";
 import {
@@ -42,7 +47,7 @@ import {
   normalizeWorkspaceSettings,
   type WorkspaceSettings,
 } from "@/lib/admin/workspaceSettings";
-import { releaseProjectFromAm } from "@/lib/admin/workspaceStore";
+import { claimProjectsForAm, releaseProjectFromAm } from "@/lib/admin/workspaceStore";
 import ClaimUnassignedProjectsModal from "@/components/admin/workspace/ClaimUnassignedProjectsModal";
 
 // ClickUp Components
@@ -257,7 +262,8 @@ export default function AdminProjectsPage() {
     };
   }, []);
 
-  // Strict per-AM project & task scoping (mirrors firestore.rules `isOwnedProject`)
+  // ALL studio projects are visible to BOTH Account Managers & Super Admin in `/admin/projects`,
+  // while `workspaceAccounts` remains strictly per-AM private (`where("ownerEmail", "==", email)`).
   const ownedAccountIdSet = useMemo(() => {
     if (currentAdminInfo.isSuperAdmin) return new Set(workspaceAccounts.map((a) => a.id));
     return new Set(
@@ -267,37 +273,27 @@ export default function AdminProjectsPage() {
     );
   }, [workspaceAccounts, currentAdminInfo.isSuperAdmin, currentAdminInfo.email]);
 
-  const scopedProjects = useMemo(() => {
-    if (currentAdminInfo.isSuperAdmin) return projects;
-    if (!currentAdminInfo.email) return [];
-    return projects.filter(
-      (p) =>
-        (p.accountManagerEmail || "").trim().toLowerCase() === currentAdminInfo.email ||
-        (Boolean(p.accountId) && ownedAccountIdSet.has(p.accountId!)),
+  const myWorkspaceProjectIdSet = useMemo(() => {
+    if (currentAdminInfo.isSuperAdmin) return new Set(projects.map((p) => p.id));
+    if (!currentAdminInfo.email) return new Set<string>();
+    return new Set(
+      projects
+        .filter((p) =>
+          isProjectManagedByAm(p, currentAdminInfo.email, ownedAccountIdSet),
+        )
+        .map((p) => p.id),
     );
   }, [projects, currentAdminInfo.isSuperAdmin, currentAdminInfo.email, ownedAccountIdSet]);
 
-  const scopedProjectIdSet = useMemo(
-    () => new Set(scopedProjects.map((p) => p.id)),
-    [scopedProjects],
-  );
-
-  const unassignedProjects = useMemo(
-    () =>
-      projects.filter(
-        (p) => !(p.accountManagerEmail || "").trim() && !(p.accountId || "").trim(),
-      ),
-    [projects],
-  );
-
-  const scopedTasks = useMemo(() => {
-    if (currentAdminInfo.isSuperAdmin) return tasks;
-    return tasks.filter((t) => Boolean(t.projectId) && scopedProjectIdSet.has(t.projectId!));
-  }, [tasks, currentAdminInfo.isSuperAdmin, scopedProjectIdSet]);
+  // Projects not yet in THIS Account Manager's workspace (both unassigned & co-workable projects with another AM)
+  const availableToJoinProjects = useMemo(() => {
+    if (currentAdminInfo.isSuperAdmin) return [];
+    return projects.filter((p) => !myWorkspaceProjectIdSet.has(p.id));
+  }, [projects, currentAdminInfo.isSuperAdmin, myWorkspaceProjectIdSet]);
 
   const activeTaskDrawer = useMemo(
-    () => (activeTaskId ? scopedTasks.find((t) => t.id === activeTaskId) ?? null : null),
-    [scopedTasks, activeTaskId],
+    () => (activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null),
+    [tasks, activeTaskId],
   );
   const setActiveTaskDrawer = (task: TaskRow | null) => setActiveTaskId(task ? task.id : null);
 
@@ -310,51 +306,42 @@ export default function AdminProjectsPage() {
     [workspaceSettings, currentAdminInfo.email],
   );
 
-  // Scoped unread counts mapped by Project ID & Task ID (zero cross-AM chat badge leaks)
-  const scopedUnreadByProject = useMemo(() => {
+  // Unread counts mapped by Project ID & Task ID across all visible studio projects
+  const unreadByProject = useMemo(() => {
     const map = new Map<string, number>();
     for (const notif of chatNotifications) {
       const nAny = notif as ChatNotification & { projectId?: string };
       if (nAny.projectId) {
-        if (currentAdminInfo.isSuperAdmin || scopedProjectIdSet.has(nAny.projectId)) {
-          map.set(nAny.projectId, (map.get(nAny.projectId) ?? 0) + 1);
-        }
+        map.set(nAny.projectId, (map.get(nAny.projectId) ?? 0) + 1);
         continue;
       }
       if (typeof notif.taskId === "string" && notif.taskId.startsWith("project:")) {
         const pid = notif.taskId.slice("project:".length);
-        if (currentAdminInfo.isSuperAdmin || scopedProjectIdSet.has(pid)) {
-          map.set(pid, (map.get(pid) ?? 0) + 1);
-        }
+        map.set(pid, (map.get(pid) ?? 0) + 1);
         continue;
       }
-      const task = scopedTasks.find((t) => t.id === notif.taskId);
+      const task = tasks.find((t) => t.id === notif.taskId);
       if (task?.projectId) {
         map.set(task.projectId, (map.get(task.projectId) ?? 0) + 1);
       }
     }
     return map;
-  }, [chatNotifications, scopedTasks, currentAdminInfo.isSuperAdmin, scopedProjectIdSet]);
+  }, [chatNotifications, tasks]);
 
   const unreadTaskIdSet = useMemo(() => {
-    const allowedTaskIds = new Set(scopedTasks.map((t) => t.id));
-    return new Set(
-      chatNotifications
-        .map((n) => n.taskId)
-        .filter((tid) => currentAdminInfo.isSuperAdmin || allowedTaskIds.has(tid)),
-    );
-  }, [chatNotifications, scopedTasks, currentAdminInfo.isSuperAdmin]);
+    return new Set(chatNotifications.map((n) => n.taskId));
+  }, [chatNotifications]);
 
-  // Current Active Project — strictly restricted to `scopedProjects` so AMs can NEVER open a foreign `?project=<id>`
+  // Current Active Project — any studio project visible in `/admin/projects`
   const detailProject = useMemo(() => {
-    return detailId ? scopedProjects.find((p) => p.id === detailId) || null : null;
-  }, [detailId, scopedProjects]);
+    return detailId ? projects.find((p) => p.id === detailId) || null : null;
+  }, [detailId, projects]);
 
   // Tasks for Current Project
   const currentProjectTasks = useMemo(() => {
     if (!detailProject) return [];
-    return scopedTasks.filter((t) => t.projectId === detailProject.id);
-  }, [detailProject, scopedTasks]);
+    return tasks.filter((t) => t.projectId === detailProject.id);
+  }, [detailProject, tasks]);
 
   // Filtered and Sorted Tasks for Current Project View
   const filteredProjectTasks = useMemo(() => {
@@ -411,12 +398,22 @@ export default function AdminProjectsPage() {
 
   // ─── Handlers ───
   const scopedAdminNotifyTarget = (
-    ownerEmail?: string | null,
+    ownerEmails?: string | string[] | null,
   ): { targetRoles: ("super_admin" | "ops_admin")[]; targetEmails?: string[] } => {
-    if (!currentAdminInfo.isSuperAdmin) return { targetRoles: ["super_admin"] };
-    const clean = (ownerEmail || "").trim().toLowerCase();
-    if (clean && clean !== currentAdminInfo.email) {
-      return { targetRoles: ["super_admin", "ops_admin"], targetEmails: [clean] };
+    const list = Array.isArray(ownerEmails)
+      ? ownerEmails
+      : ownerEmails
+        ? [ownerEmails]
+        : [];
+    const others = Array.from(
+      new Set(
+        list
+          .map((e) => (e || "").trim().toLowerCase())
+          .filter((e) => Boolean(e) && e !== currentAdminInfo.email),
+      ),
+    );
+    if (others.length > 0) {
+      return { targetRoles: ["super_admin", "ops_admin"], targetEmails: others };
     }
     return { targetRoles: ["super_admin"] };
   };
@@ -433,6 +430,7 @@ export default function AdminProjectsPage() {
     memberIds: string[];
     accountId?: string | null;
     accountManagerEmail?: string | null;
+    accountManagerEmails?: string[];
     initialChatMessage?: string;
   }) => {
     const currentAdmin = getAuth().currentUser;
@@ -448,11 +446,33 @@ export default function AdminProjectsPage() {
       ? workspaceAccounts.find((a) => a.id === formData.accountId) ?? null
       : null;
     const allowedLinkedAccount = canSyncAccount(linkedAccount) ? linkedAccount : null;
-    // For Account Managers (`!isSuperAdmin`), ALWAYS stamp their own email so firestore.rules passes.
-    const amEmail = currentAdminInfo.isSuperAdmin
-      ? ((allowedLinkedAccount?.ownerEmail || formData.accountManagerEmail || "").trim().toLowerCase() || null)
-      : currentAdminInfo.email;
-    const amName = amEmail ? getAccountManagerProfile(amEmail, allowedLinkedAccount?.ownerName).name : null;
+
+    // Build multi-AM co-ownership arrays + legacy single fields synced to index 0
+    const nextAmEmails: string[] = [];
+    if (currentAdminInfo.isSuperAdmin) {
+      const requested = [
+        ...(formData.accountManagerEmails ?? []),
+        ...(formData.accountManagerEmail ? [formData.accountManagerEmail] : []),
+        ...(allowedLinkedAccount?.ownerEmail ? [allowedLinkedAccount.ownerEmail] : []),
+      ];
+      for (const raw of requested) {
+        const clean = (raw || "").trim().toLowerCase();
+        if (clean && !nextAmEmails.includes(clean)) nextAmEmails.push(clean);
+      }
+    } else if (currentAdminInfo.email) {
+      nextAmEmails.push(currentAdminInfo.email);
+    }
+    const nextAmNames = nextAmEmails.map((em) =>
+      getAccountManagerProfile(
+        em,
+        allowedLinkedAccount?.ownerEmail?.trim().toLowerCase() === em
+          ? allowedLinkedAccount.ownerName
+          : undefined,
+      ).name,
+    );
+    const nextAccountIds = allowedLinkedAccount ? [allowedLinkedAccount.id] : [];
+    const amEmail = nextAmEmails[0] ?? null;
+    const amName = nextAmNames[0] ?? null;
     const resolvedClientName = formData.clientName || allowedLinkedAccount?.name || "";
     const kickoffText =
       formData.initialChatMessage ||
@@ -467,9 +487,12 @@ export default function AdminProjectsPage() {
       startDate: formData.startDate || null,
       endDate: formData.endDate || null,
       memberIds: formData.memberIds || [],
-      accountId: allowedLinkedAccount?.id ?? null,
+      accountId: nextAccountIds[0] ?? null,
+      accountIds: nextAccountIds,
       accountManagerEmail: amEmail,
+      accountManagerEmails: nextAmEmails,
       accountManagerName: amName,
+      accountManagerNames: nextAmNames,
       createdByUid: actor.uid,
       createdByEmail: currentAdminInfo.isSuperAdmin ? actor.email : currentAdminInfo.email,
       createdByName: actor.name,
@@ -524,9 +547,9 @@ export default function AdminProjectsPage() {
       }).catch(() => {});
     }
 
-    // Notify Super Admin & owning Account Manager ONLY (zero cross-AM leak)
+    // Notify Super Admin & assigned Account Managers
     void notifyAdmins(db, {
-      ...scopedAdminNotifyTarget(amEmail),
+      ...scopedAdminNotifyTarget(nextAmEmails),
       category: "project",
       eventType: "project_created",
       title: `📁 New Project Created: ${formData.name}`,
@@ -553,69 +576,51 @@ export default function AdminProjectsPage() {
     memberIds: string[];
     accountId?: string | null;
     accountManagerEmail?: string | null;
+    accountManagerEmails?: string[];
   }) => {
     if (!editingProject) return;
-    const existingOwnerEmail = (editingProject.accountManagerEmail || "").trim().toLowerCase();
-    const isForeignOwned =
-      !currentAdminInfo.isSuperAdmin &&
-      Boolean(existingOwnerEmail) &&
-      existingOwnerEmail !== currentAdminInfo.email;
-    const canSyncAccount = (acc: WorkspaceAccount | null | undefined) =>
-      Boolean(
-        acc &&
-          (currentAdminInfo.isSuperAdmin ||
-            (acc.ownerEmail || "").trim().toLowerCase() === currentAdminInfo.email),
-      );
-    const requestedAccount = formData.accountId
-      ? workspaceAccounts.find((a) => a.id === formData.accountId) ?? null
+    const sync = computeProjectEditOwnershipSync({
+      existingProject: editingProject,
+      isSuperAdmin: currentAdminInfo.isSuperAdmin,
+      actorEmail: currentAdminInfo.email,
+      canChooseProjects,
+      requestedAccountId: formData.accountId,
+      requestedAmEmails: formData.accountManagerEmails,
+      requestedAmEmail: formData.accountManagerEmail,
+      allAccounts: workspaceAccounts,
+    });
+    const resolvedAccountName = formData.accountId
+      ? workspaceAccounts.find((a) => a.id === formData.accountId)?.name ?? null
       : null;
-    const nextAccountId = isForeignOwned
-      ? (editingProject.accountId ?? null)
-      : canSyncAccount(requestedAccount)
-        ? requestedAccount!.id
-        : null;
-    const linkedAccount = nextAccountId
-      ? workspaceAccounts.find((a) => a.id === nextAccountId) ?? null
-      : null;
-    const amEmail = isForeignOwned
-      ? existingOwnerEmail || null
-      : currentAdminInfo.isSuperAdmin
-        ? ((linkedAccount?.ownerEmail || formData.accountManagerEmail || "").trim().toLowerCase() || null)
-        : currentAdminInfo.email;
-    const amName = amEmail ? getAccountManagerProfile(amEmail, linkedAccount?.ownerName ?? editingProject.accountManagerName).name : null;
 
     await updateDoc(doc(db, "projects", editingProject.id), {
       name: formData.name,
-      clientName: formData.clientName || linkedAccount?.name || null,
+      clientName: formData.clientName || resolvedAccountName || null,
       description: formData.description,
       projectTypes: formData.projectTypes,
       status: formData.status,
       startDate: formData.startDate || null,
       endDate: formData.endDate || null,
       memberIds: formData.memberIds || [],
-      accountId: nextAccountId,
-      accountManagerEmail: amEmail,
-      accountManagerName: amName,
+      ...(sync.shouldWriteOwnership ? sync.patch : {}),
       updatedAt: serverTimestamp(),
     });
 
-    if (!isForeignOwned) {
-      const oldAccount = editingProject.accountId
-        ? workspaceAccounts.find((a) => a.id === editingProject.accountId) ?? null
-        : null;
-      if (oldAccount && oldAccount.id !== nextAccountId && canSyncAccount(oldAccount)) {
-        await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, oldAccount.id), {
-          linkedProjectIds: arrayRemove(editingProject.id),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      if (linkedAccount && editingProject.accountId !== linkedAccount.id && canSyncAccount(linkedAccount)) {
-        await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, linkedAccount.id), {
-          linkedProjectIds: arrayUnion(editingProject.id),
-          updatedAt: serverTimestamp(),
-        });
-      }
+    // Sync workspaceAccounts.linkedProjectIds strictly from the exact ownership diff
+    for (const accId of sync.accountIdsToUnlink) {
+      await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, accId), {
+        linkedProjectIds: arrayRemove(editingProject.id),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
+    for (const accId of sync.accountIdsToLink) {
+      await updateDoc(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, accId), {
+        linkedProjectIds: arrayUnion(editingProject.id),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+    const notifyEmails = sync.patch.accountManagerEmails;
+
     if (formData.memberIds && formData.memberIds.length > 0) {
       void sendExpoPushToWorkers(db, {
         recipientUids: formData.memberIds,
@@ -627,7 +632,7 @@ export default function AdminProjectsPage() {
     const currentAdmin = getAuth().currentUser;
     const actorName = currentAdmin?.displayName || currentAdmin?.email || "Admin";
     void notifyAdmins(db, {
-      ...scopedAdminNotifyTarget(amEmail),
+      ...scopedAdminNotifyTarget(notifyEmails),
       category: "project",
       eventType: "project_updated",
       title: `✏️ Project Updated: ${formData.name}`,
@@ -642,9 +647,18 @@ export default function AdminProjectsPage() {
   };
 
   const handleDeleteProject = async (projectId: string) => {
-    const linked = scopedTasks.filter((t) => t.projectId === projectId);
-    const proj = scopedProjects.find((p) => p.id === projectId);
+    const linked = tasks.filter((t) => t.projectId === projectId);
+    const proj = projects.find((p) => p.id === projectId);
     if (!proj) return;
+    const canDelete =
+      currentAdminInfo.isSuperAdmin ||
+      isSoleProjectOwner(proj, currentAdminInfo.email, ownedAccountIdSet);
+    if (!canDelete) {
+      toast.error("Only Super Admin or the sole Account Manager can delete this project", {
+        description: "Remove it from your workspace instead if you no longer manage it.",
+      });
+      return;
+    }
     const ok = await confirmDialog({
       title: `Delete ${proj.name ? `"${proj.name}"` : "this project"}?`,
       message:
@@ -661,8 +675,8 @@ export default function AdminProjectsPage() {
       for (const t of linked) {
         await deleteDoc(doc(db, "tasks", t.id));
       }
-      if (proj.accountId) {
-        const linkedAcc = workspaceAccounts.find((a) => a.id === proj.accountId);
+      for (const accId of getProjectAccountIds(proj)) {
+        const linkedAcc = workspaceAccounts.find((a) => a.id === accId);
         if (
           linkedAcc &&
           (currentAdminInfo.isSuperAdmin ||
@@ -684,12 +698,50 @@ export default function AdminProjectsPage() {
     }
   };
 
+  const handleQuickJoinProject = async (proj: Project) => {
+    if (!currentAdminInfo.email || currentAdminInfo.isSuperAdmin) return;
+    if (!canChooseProjects) {
+      toast.error("Project assignment is managed by Super Admin");
+      return;
+    }
+    try {
+      await claimProjectsForAm({
+        projectIds: [proj.id],
+        projects: [proj],
+        projectNames: [proj.name],
+        actor: {
+          uid: currentAdminInfo.uid,
+          email: currentAdminInfo.email,
+          name: currentAdminInfo.name,
+          isSuperAdmin: false,
+        },
+      });
+      const existingAms = getProjectAmEmails(proj, workspaceAccounts).filter(
+        (e) => e !== currentAdminInfo.email,
+      );
+      toast.success(`Added "${proj.name}" to your workspace`, {
+        description:
+          existingAms.length > 0
+            ? "You are now co-managing this project together."
+            : undefined,
+      });
+    } catch (err) {
+      console.error("[projects] join project failed", err);
+      toast.error("Could not add project to your workspace");
+    }
+  };
+
   const handleReleaseProject = async (proj: Project) => {
+    const otherAms = getProjectAmEmails(proj, workspaceAccounts).filter(
+      (e) => e !== currentAdminInfo.email,
+    );
     const ok = await confirmDialog({
-      title: `Release "${proj.name}" back to unassigned?`,
+      title: `Remove "${proj.name}" from your workspace?`,
       message:
-        "This moves the project back to unassigned so you or another Account Manager (or Super Admin) can reassign it.",
-      confirmLabel: "Release project",
+        otherAms.length > 0
+          ? "This removes only you from this project. Other assigned Account Managers keep full access."
+          : "This removes the project from your workspace and marks it unassigned.",
+      confirmLabel: "Remove from workspace",
     });
     if (!ok) return;
     try {
@@ -699,11 +751,10 @@ export default function AdminProjectsPage() {
         actorEmail: currentAdminInfo.email,
         ownedAccounts: workspaceAccounts,
       });
-      if (detailId === proj.id) setDetailId(null);
-      toast.success(`Released "${proj.name}" back to unassigned`);
+      toast.success(`Removed "${proj.name}" from your workspace`);
     } catch (err) {
       console.error("[projects] release project failed", err);
-      toast.error("Could not release project", {
+      toast.error("Could not remove project from your workspace", {
         description: "Super Admin must enable project release in workspace settings.",
       });
     }
@@ -760,9 +811,15 @@ export default function AdminProjectsPage() {
     const currentAdmin = getAuth().currentUser;
     const actor = resolveTaskActor(currentAdmin);
     const actorName = actor.name;
-    const linkedAccount = detailProject?.accountId
-      ? workspaceAccounts.find((a) => a.id === detailProject.accountId) ?? null
-      : null;
+    // Only link an account owned by THIS actor (prevents PERMISSION_DENIED when collaborating on another AM's project)
+    const projectAccountIds = detailProject ? getProjectAccountIds(detailProject) : [];
+    const linkedAccount =
+      workspaceAccounts.find(
+        (a) =>
+          projectAccountIds.includes(a.id) &&
+          (currentAdminInfo.isSuperAdmin ||
+            (a.ownerEmail || "").trim().toLowerCase() === currentAdminInfo.email),
+      ) ?? null;
 
     const assignedWorkerNames = formData.workerIds
       .map((id) => {
@@ -776,7 +833,7 @@ export default function AdminProjectsPage() {
       actor,
       assignedTo: assignedToVal,
       assignedWorkerName: assignedWorkerNames || "Unassigned",
-      accountId: linkedAccount?.id ?? detailProject?.accountId ?? null,
+      accountId: linkedAccount?.id ?? (currentAdminInfo.isSuperAdmin ? detailProject?.accountId ?? null : null),
       accountName: linkedAccount?.name ?? detailProject?.clientName ?? null,
       assignedAtValue: serverTimestamp(),
     });
@@ -1247,16 +1304,30 @@ export default function AdminProjectsPage() {
 
   // ─── RENDER: Project Detail Workspace ───
   if (detailProject) {
+    const detailInMyWorkspace = myWorkspaceProjectIdSet.has(detailProject.id);
+    const canDeleteDetailProject =
+      currentAdminInfo.isSuperAdmin ||
+      isSoleProjectOwner(detailProject, currentAdminInfo.email, ownedAccountIdSet);
+
     return (
       <div className="space-y-6">
         {/* Project Header Bar with Switcher, Status & View Tabs */}
         <ProjectHeaderBar
           project={detailProject}
-          allProjects={scopedProjects}
+          allProjects={projects}
           tasks={currentProjectTasks}
           workers={workers}
           viewMode={viewMode}
-          unreadChatCount={scopedUnreadByProject.get(detailProject.id) ?? 0}
+          unreadChatCount={unreadByProject.get(detailProject.id) ?? 0}
+          isSuperAdmin={currentAdminInfo.isSuperAdmin}
+          currentEmail={currentAdminInfo.email}
+          workspaceAccounts={workspaceAccounts}
+          canChooseProjects={canChooseProjects}
+          canUnclaimProjects={canUnclaimProjects}
+          isInMyWorkspace={detailInMyWorkspace}
+          canDeleteProject={canDeleteDetailProject}
+          onAddToMyWorkspace={() => void handleQuickJoinProject(detailProject)}
+          onReleaseProject={() => void handleReleaseProject(detailProject)}
           onSelectViewMode={setViewMode}
           onBackToProjects={() => setDetailId(null)}
           onSelectProject={(pid) => setDetailId(pid)}
@@ -1419,6 +1490,7 @@ export default function AdminProjectsPage() {
             workers={workers}
             workspaceAccounts={workspaceAccounts}
             isSuperAdmin={currentAdminInfo.isSuperAdmin}
+            canChooseProjects={canChooseProjects}
             currentEmail={currentAdminInfo.email}
             onClose={() => setEditingProject(null)}
             onSubmit={handleEditProject}
@@ -1428,20 +1500,22 @@ export default function AdminProjectsPage() {
     );
   }
 
-  // ─── RENDER: Projects Hub (Scoped to own projects for AMs, full studio for Super Admin) ───
+  // ─── RENDER: Projects Hub (ALL studio projects visible to both AMs & Super Admin) ───
   return (
     <div className="space-y-6">
       <ProjectsHubView
-        projects={scopedProjects}
-        tasks={scopedTasks}
+        projects={projects}
+        tasks={tasks}
         workers={workers}
         workspaceAccounts={workspaceAccounts}
-        unreadByProject={scopedUnreadByProject}
+        unreadByProject={unreadByProject}
         isSuperAdmin={currentAdminInfo.isSuperAdmin}
+        currentEmail={currentAdminInfo.email}
         canChooseProjects={canChooseProjects}
         canUnclaimProjects={canUnclaimProjects}
-        unassignedProjectsCount={unassignedProjects.length}
+        unassignedProjectsCount={availableToJoinProjects.length}
         onOpenChooseProjects={() => setShowChooseModal(true)}
+        onAddToMyWorkspace={handleQuickJoinProject}
         onReleaseProject={handleReleaseProject}
         onSelectProject={(pid) => {
           setDetailId(pid);
@@ -1462,10 +1536,10 @@ export default function AdminProjectsPage() {
         onToggleProjectStatus={handleToggleProjectStatus}
       />
 
-      {/* Choose Unassigned Projects Modal (Account Manager ONLY, gated by settings/workspace) */}
+      {/* Choose / Join Studio Projects Modal (Account Manager ONLY, gated by settings/workspace) */}
       {showChooseModal && !currentAdminInfo.isSuperAdmin && canChooseProjects && (
         <ClaimUnassignedProjectsModal
-          unassignedProjects={unassignedProjects}
+          unassignedProjects={availableToJoinProjects}
           tasks={tasks}
           myAccounts={workspaceAccounts}
           currentUid={currentAdminInfo.uid}
@@ -1481,6 +1555,7 @@ export default function AdminProjectsPage() {
           workers={workers}
           workspaceAccounts={workspaceAccounts}
           isSuperAdmin={currentAdminInfo.isSuperAdmin}
+          canChooseProjects={canChooseProjects}
           currentEmail={currentAdminInfo.email}
           onClose={() => setShowCreateProject(false)}
           onSubmit={handleCreateProject}
@@ -1494,6 +1569,7 @@ export default function AdminProjectsPage() {
           workers={workers}
           workspaceAccounts={workspaceAccounts}
           isSuperAdmin={currentAdminInfo.isSuperAdmin}
+          canChooseProjects={canChooseProjects}
           currentEmail={currentAdminInfo.email}
           onClose={() => setEditingProject(null)}
           onSubmit={handleEditProject}

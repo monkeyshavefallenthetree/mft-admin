@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { PROJECT_STATUSES, PROJECT_TYPES } from "@/lib/admin/constants";
-import type { WorkspaceAccount } from "@/lib/admin/workspace";
+import { getProjectAmProfiles, type WorkspaceAccount } from "@/lib/admin/workspace";
 import {
   getAssigneeIds,
   getProjectMemberIds,
@@ -23,6 +23,7 @@ interface Props {
   tasks: TaskRow[];
   workers: Worker[];
   linkedAccount: WorkspaceAccount | null;
+  canDeleteProject?: boolean;
   unreadTaskIdSet: Set<string>;
   unreadChatCount: number;
   activeView: ProjectDetailViewMode;
@@ -47,6 +48,7 @@ export default function WorkspaceProjectDetail({
   tasks,
   workers,
   linkedAccount,
+  canDeleteProject = true,
   unreadTaskIdSet,
   unreadChatCount,
   activeView,
@@ -110,6 +112,8 @@ export default function WorkspaceProjectDetail({
   const statusInfo =
     PROJECT_STATUSES.find((s) => s.value === (project.status || "active")) ??
     PROJECT_STATUSES[0];
+  const amProfiles = useMemo(() => getProjectAmProfiles(project), [project]);
+  const isSharedProject = amProfiles.length >= 2;
 
   const handleToggleStatus = async () => {
     setStatusBusy(true);
@@ -147,6 +151,13 @@ export default function WorkspaceProjectDetail({
               {statusInfo?.label || project.status || "Active"}
             </span>
 
+            {isSharedProject && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[10.5px] font-semibold text-violet-800">
+                <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
+                Shared · {amProfiles.map((a) => a.name).join(" + ")}
+              </span>
+            )}
+
             {linkedAccount && onOpenAccount && (
               <button
                 type="button"
@@ -174,13 +185,15 @@ export default function WorkspaceProjectDetail({
             >
               {project.status === "completed" ? "Reopen" : "Mark Complete"}
             </button>
-            <button
-              type="button"
-              onClick={() => void onDeleteProject()}
-              className="cursor-pointer rounded-xl border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 transition-colors hover:bg-red-600 hover:text-white"
-            >
-              Delete
-            </button>
+            {canDeleteProject && (
+              <button
+                type="button"
+                onClick={() => void onDeleteProject()}
+                className="cursor-pointer rounded-xl border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 transition-colors hover:bg-red-600 hover:text-white"
+              >
+                Delete
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onCreateTask()}

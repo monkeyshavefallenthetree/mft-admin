@@ -12,7 +12,7 @@
  * - Serialized prompt context is strictly capped to `<= 6,500 chars` (safe for Groq's 8K TPM limit).
  */
 
-import type { AdminRole } from "@/lib/admin/nav";
+import { getAccountManagerProfile, type AdminRole } from "@/lib/admin/nav";
 import { cairoYmd, formatCairoTime } from "@/lib/admin/cairoTime";
 import { DEFAULT_HR_SETTINGS, isLateTodayHtml, type HrSettings } from "@/lib/admin/hrReports";
 import { policyConfigFromSettings } from "@/lib/admin/hrPolicy2026";
@@ -23,6 +23,15 @@ import {
   isStaffShiftRole,
   isVerifiedAdminStaffSession,
 } from "@/lib/admin/staffShiftLifecycle";
+import {
+  computeSharedAccountsAndProjects,
+  getProjectAccountIds,
+  getProjectAmProfiles,
+  isProjectManagedByAm,
+  type WorkspaceAccount,
+  type WorkspaceProjectLike,
+  type WorkspaceTaskLike,
+} from "@/lib/admin/workspace";
 import {
   createFirestoreRestClient,
   type FirestoreDocRecord,
@@ -40,6 +49,7 @@ export interface SafeWorkerRosterEntry {
 
 export interface OpsSnapshot {
   projectsTotal: number;
+  myWorkspaceProjectsCount?: number;
   activeProjects: Array<{
     id: string;
     name: string;
@@ -47,6 +57,8 @@ export interface OpsSnapshot {
     status: string;
     accountId?: string;
     accountManager?: string;
+    inMyWorkspace?: boolean;
+    sharedWith?: string[];
   }>;
   workspaceAccountsTotal: number;
   workspaceAccounts: Array<{
@@ -57,6 +69,14 @@ export interface OpsSnapshot {
     status: string;
     priority: string;
     linkedProjectsCount: number;
+  }>;
+  sharedAccounts?: Array<{
+    name: string;
+    owners: string[];
+    reason: string;
+    sharedProjectsCount: number;
+    openTasks: number;
+    tasksByAm: Record<string, number>;
   }>;
   taskAssignerCounts: Array<{ assigner: string; count: number }>;
   tasksTotal: number;
@@ -280,8 +300,8 @@ export async function loadAdminAiContext(params: {
     const portalsDoc = isSuper && portalsRes.status === "fulfilled" ? portalsRes.value : null;
     const rawWorkspaceDocs = workspaceAccountsRes.status === "fulfilled" ? workspaceAccountsRes.value : [];
 
-    // Strict per-AM isolation for `ops_admin`: only their own accounts, projects, and tasks —
-    // zero visibility into other AMs, Super Admin's accounts/projects, submissions, or client portals.
+    // Strict per-AM isolation on private `workspaceAccounts`, `submissions`, `client_portals`, and HR,
+    // while ALL studio projects appear in `/admin/projects` (tagged `inMyWorkspace` vs `studio`).
     const workspaceDocs = isOpsOnly
       ? cleanActorEmail
         ? rawWorkspaceDocs.filter((a) => str(a.data.ownerEmail).toLowerCase() === cleanActorEmail)
@@ -289,16 +309,38 @@ export async function loadAdminAiContext(params: {
       : rawWorkspaceDocs;
     const ownedAccountIdSet = new Set(workspaceDocs.map((a) => a.id));
 
-    const projectDocs = isOpsOnly
-      ? cleanActorEmail
-        ? rawProjectDocs.filter((p) => {
-            const amEmail = str(p.data.accountManagerEmail).toLowerCase();
-            const accId = str(p.data.accountId);
-            return amEmail === cleanActorEmail || (Boolean(accId) && ownedAccountIdSet.has(accId));
-          })
-        : []
-      : rawProjectDocs;
-    const ownedProjectIdSet = new Set(projectDocs.map((p) => p.id));
+    const toProjectLike = (p: FirestoreDocRecord): WorkspaceProjectLike => ({
+      id: p.id,
+      name: str(p.data.name, "Untitled"),
+      clientName: str(p.data.clientName || p.data.client) || null,
+      status: str(p.data.status, "active"),
+      accountId: str(p.data.accountId) || null,
+      accountIds: Array.isArray(p.data.accountIds)
+        ? p.data.accountIds.filter((x): x is string => typeof x === "string")
+        : null,
+      accountManagerEmail: str(p.data.accountManagerEmail).toLowerCase() || null,
+      accountManagerEmails: Array.isArray(p.data.accountManagerEmails)
+        ? p.data.accountManagerEmails.filter((x): x is string => typeof x === "string")
+        : null,
+      accountManagerName: str(p.data.accountManagerName) || null,
+      accountManagerNames: Array.isArray(p.data.accountManagerNames)
+        ? p.data.accountManagerNames.filter((x): x is string => typeof x === "string")
+        : null,
+    });
+
+    const allProjectLikes = rawProjectDocs.map(toProjectLike);
+    const projectLikeById = new Map(allProjectLikes.map((pl) => [pl.id, pl]));
+
+    const ownedProjectIdSet = new Set(
+      isOpsOnly
+        ? cleanActorEmail
+          ? allProjectLikes
+              .filter((p) => isProjectManagedByAm(p, cleanActorEmail, ownedAccountIdSet))
+              .map((p) => p.id)
+          : []
+        : allProjectLikes.map((p) => p.id),
+    );
+    const projectDocs = rawProjectDocs;
 
     const taskDocs = isOpsOnly
       ? cleanActorEmail
@@ -327,20 +369,98 @@ export async function loadAdminAiContext(params: {
       linkedProjectsCount: Array.isArray(acc.data.linkedProjectIds) ? acc.data.linkedProjectIds.length : 0,
     }));
 
+    const fullAccountsForShared: WorkspaceAccount[] = isSuper
+      ? workspaceDocs.map((acc) => ({
+          id: acc.id,
+          name: str(acc.data.name, "Account"),
+          code: str(acc.data.code),
+          industry: str(acc.data.industry),
+          status: (str(acc.data.status, "active") as WorkspaceAccount["status"]) || "active",
+          priority: (str(acc.data.priority, "normal") as WorkspaceAccount["priority"]) || "normal",
+          services: Array.isArray(acc.data.services)
+            ? acc.data.services.filter((x): x is string => typeof x === "string")
+            : [],
+          contactName: str(acc.data.contactName),
+          contactPhone: str(acc.data.contactPhone),
+          contactEmail: str(acc.data.contactEmail),
+          notes: str(acc.data.notes),
+          ownerEmail: str(acc.data.ownerEmail).toLowerCase(),
+          ownerName: str(acc.data.ownerName || acc.data.ownerEmail, "Account Manager"),
+          createdByEmail: str(acc.data.createdByEmail || acc.data.ownerEmail).toLowerCase(),
+          createdByName: str(acc.data.createdByName || acc.data.ownerName, "Account Manager"),
+          linkedProjectIds: Array.isArray(acc.data.linkedProjectIds)
+            ? acc.data.linkedProjectIds.filter((x): x is string => typeof x === "string")
+            : [],
+        }))
+      : [];
+
+    const sharedAccountsSummary: OpsSnapshot["sharedAccounts"] = isSuper
+      ? computeSharedAccountsAndProjects({
+          accounts: fullAccountsForShared,
+          projects: allProjectLikes,
+          tasks: rawTaskDocs.map(
+            (t): WorkspaceTaskLike => ({
+              id: t.id,
+              title: str(t.data.title),
+              status: str(t.data.status, "assigned"),
+              projectId: str(t.data.projectId) || null,
+              accountId: str(t.data.accountId) || null,
+              assignedBy: str(t.data.assignedBy) || null,
+              assignedByEmail: str(t.data.assignedByEmail) || null,
+              assignedByName: str(t.data.assignedByName) || null,
+              createdBy: str(t.data.createdBy) || null,
+              createdByEmail: str(t.data.createdByEmail) || null,
+              createdByName: str(t.data.createdByName) || null,
+            }),
+          ),
+        }).sharedAccounts.slice(0, 12).map((s) => ({
+          name: s.displayName,
+          owners: s.ownerEmails.map((e) => getAccountManagerProfile(e).name),
+          reason:
+            s.matchReason === "both"
+              ? "same_account+shared_projects"
+              : s.matchReason,
+          sharedProjectsCount: s.sharedProjectIds.length,
+          openTasks: s.openTasksCount,
+          tasksByAm: Object.fromEntries(
+            s.ownerEmails.map((e) => [getAccountManagerProfile(e).name, s.tasksByAm[e] ?? 0]),
+          ),
+        }))
+      : undefined;
+
     const activeProjects = projectDocs
       .filter((p) => {
         const st = str(p.data.status, "active").toLowerCase();
         return st !== "completed" && st !== "archived";
       })
+      .sort((a, b) => {
+        if (!isOpsOnly) return 0;
+        const aIn = ownedProjectIdSet.has(a.id) ? 0 : 1;
+        const bIn = ownedProjectIdSet.has(b.id) ? 0 : 1;
+        return aIn - bIn;
+      })
       .slice(0, 30)
-      .map((p) => ({
-        id: p.id,
-        name: str(p.data.name, "Untitled"),
-        client: str(p.data.clientName || p.data.client, "—"),
-        status: str(p.data.status, "active"),
-        accountId: str(p.data.accountId) || undefined,
-        accountManager: str(p.data.accountManagerName || p.data.accountManagerEmail) || undefined,
-      }));
+      .map((p) => {
+        const pl = projectLikeById.get(p.id)!;
+        const amProfiles = getProjectAmProfiles(pl, isSuper ? fullAccountsForShared : null);
+        const projAccIds = getProjectAccountIds(pl);
+        const safeAccountId = isOpsOnly
+          ? projAccIds.find((id) => ownedAccountIdSet.has(id))
+          : str(p.data.accountId) || projAccIds[0] || undefined;
+        return {
+          id: p.id,
+          name: str(p.data.name, "Untitled"),
+          client: str(p.data.clientName || p.data.client, "—"),
+          status: str(p.data.status, "active"),
+          accountId: safeAccountId || undefined,
+          accountManager:
+            amProfiles.length > 0
+              ? amProfiles.map((a) => a.name).join(" + ")
+              : str(p.data.accountManagerName || p.data.accountManagerEmail) || undefined,
+          ...(isOpsOnly ? { inMyWorkspace: ownedProjectIdSet.has(p.id) } : {}),
+          ...(amProfiles.length >= 2 ? { sharedWith: amProfiles.map((a) => a.name) } : {}),
+        };
+      });
 
     const pendingApprovalTasks: OpsSnapshot["pendingApprovalTasks"] = [];
     const overdueTasks: OpsSnapshot["overdueTasks"] = [];
@@ -408,9 +528,11 @@ export async function loadAdminAiContext(params: {
 
     ctx.ops = {
       projectsTotal: projectDocs.length,
+      ...(isOpsOnly ? { myWorkspaceProjectsCount: ownedProjectIdSet.size } : {}),
       activeProjects,
       workspaceAccountsTotal: workspaceDocs.length,
       workspaceAccounts,
+      ...(sharedAccountsSummary ? { sharedAccounts: sharedAccountsSummary } : {}),
       taskAssignerCounts,
       tasksTotal: taskDocs.length,
       openTasks,
@@ -578,7 +700,7 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
     const isOpsOnly = ctx.role === "ops_admin";
     lines.push(
       isOpsOnly
-        ? `[MY WORKSPACE] My Accounts: ${o.workspaceAccountsTotal}. My Projects: ${o.projectsTotal} total, ${o.activeProjects.length} active. My Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue.`
+        ? `[MY WORKSPACE] My Accounts: ${o.workspaceAccountsTotal}. Projects: ${o.myWorkspaceProjectsCount ?? o.projectsTotal} in my workspace / ${o.projectsTotal} studio total (${o.activeProjects.length} active). My Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue.`
         : `[OPS] Workspace Accounts: ${o.workspaceAccountsTotal}. Projects: ${o.projectsTotal} total, ${o.activeProjects.length} active. Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue. New client submissions: ${o.newSubmissionsCount}. Client portals: ${o.clientPortalsCount}.`,
     );
     if (o.workspaceAccounts.length > 0) {
@@ -586,6 +708,14 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
         `AM Workspaces (who works on what): ${o.workspaceAccounts
           .slice(0, 16)
           .map((a) => `${a.name} -> AM: ${a.ownerName} [${a.status}, ${a.linkedProjectsCount} proj] [id:${a.id}]`)
+          .join("; ")}`,
+      );
+    }
+    if (!isOpsOnly && o.sharedAccounts && o.sharedAccounts.length > 0) {
+      lines.push(
+        `Shared Accounts (Both AMs working together): ${o.sharedAccounts
+          .slice(0, 8)
+          .map((s) => `${s.name} (${s.owners.join(" + ")}, ${s.reason}, ${s.sharedProjectsCount} shared proj, ${s.openTasks} open)`)
           .join("; ")}`,
       );
     }
@@ -598,7 +728,15 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
       lines.push(
         `Active Projects: ${o.activeProjects
           .slice(0, 25)
-          .map((p) => `${p.name} (${p.client}${p.accountManager ? `, AM:${p.accountManager}` : ""}, ${p.status}) [id:${p.id}]`)
+          .map((p) => {
+            const scopeTag = isOpsOnly
+              ? p.inMyWorkspace
+                ? " [in_my_workspace]"
+                : " [studio]"
+              : "";
+            const sharedTag = p.sharedWith && p.sharedWith.length >= 2 ? `, Shared:${p.sharedWith.join("+")}` : "";
+            return `${p.name} (${p.client}${p.accountManager ? `, AM:${p.accountManager}` : ""}${sharedTag}, ${p.status})${scopeTag} [id:${p.id}]`;
+          })
           .join("; ")}`,
       );
     }

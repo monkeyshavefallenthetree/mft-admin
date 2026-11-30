@@ -11,8 +11,11 @@ export interface Project {
   endDate?: string | null;
   memberIds?: string[];
   accountId?: string | null;
+  accountIds?: string[] | null;
   accountManagerEmail?: string | null;
+  accountManagerEmails?: string[] | null;
   accountManagerName?: string | null;
+  accountManagerNames?: string[] | null;
   createdByUid?: string | null;
   createdByEmail?: string | null;
   createdByName?: string | null;

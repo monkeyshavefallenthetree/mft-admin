@@ -1292,6 +1292,50 @@ export function runAdminAiLocal(
     };
   }
 
+  // 5b. Super Admin Shared Accounts / Overlapping AMs Query
+  if (
+    role === "super_admin" &&
+    ctx.ops &&
+    (/\b(shared\s+accounts?|shared\s+projects?|same\s+account|working\s+together|both\s+(ams?|working|account\s+managers?)|overlap|co-?work)\b/i.test(
+      q,
+    ) ||
+      /(نفس\s*الحساب|حسابات\s*مشتركة|مشاريع\s*مشتركة|شغالين\s*(سوا|مع\s*بعض|على\s*نفس))/.test(message))
+  ) {
+    const shared = ctx.ops.sharedAccounts ?? [];
+    const lines =
+      shared.length > 0
+        ? shared
+            .slice(0, 10)
+            .map((s) => {
+              const breakdown = Object.entries(s.tasksByAm)
+                .map(([name, count]) => `${name}: ${count}`)
+                .join(" · ");
+              return `- **${s.name}** — ${s.owners.join(" + ")} (${s.reason}, ${s.sharedProjectsCount} shared proj, ${s.openTasks} open${breakdown ? `, tasks: ${breakdown}` : ""})`;
+            })
+            .join("\n")
+        : ar
+          ? "- لا توجد حسابات أو مشاريع مشتركة بين مديري الحسابات حالياً."
+          : "- No shared accounts or overlapping projects between Account Managers right now.";
+    return {
+      reply: ar
+        ? `**الحسابات والمشاريع المشتركة (مديرو الحسابات يعملون معاً):**\n${lines}`
+        : `**Shared Accounts & Projects (Both AMs Working Together — ${shared.length}):**\n${lines}`,
+      actions: sanitizeAdminAiActions(
+        [
+          {
+            label: ar ? "عرض الحسابات المشتركة" : "View Shared Accounts",
+            href: "/admin/workspace?tab=who-works&am=shared",
+            kind: "filter",
+          },
+          { label: ar ? "مساحات العمل" : "AM Workspaces", href: "/admin/workspace", kind: "navigate" },
+        ],
+        role,
+      ),
+      draft: null,
+      drafts: [],
+    };
+  }
+
   // 6. Ops Tasks / Overdue / Pending Approval / Projects / Leads
   if (
     canOps &&

@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect } from "react";
 import { Project, ProjectViewMode, TaskRow, Worker } from "./types";
 import LinkifiedText from "@/components/admin/ui/LinkifiedText";
+import { getProjectAmProfiles, type WorkspaceAccount } from "@/lib/admin/workspace";
 
 interface Props {
   project: Project;
@@ -11,6 +12,15 @@ interface Props {
   workers: Worker[];
   viewMode: ProjectViewMode;
   unreadChatCount?: number;
+  isSuperAdmin?: boolean;
+  currentEmail?: string;
+  workspaceAccounts?: WorkspaceAccount[];
+  canChooseProjects?: boolean;
+  canUnclaimProjects?: boolean;
+  isInMyWorkspace?: boolean;
+  canDeleteProject?: boolean;
+  onAddToMyWorkspace?: () => void;
+  onReleaseProject?: () => void;
   onSelectViewMode: (mode: ProjectViewMode) => void;
   onBackToProjects: () => void;
   onSelectProject: (projectId: string) => void;
@@ -26,6 +36,15 @@ export default function ProjectHeaderBar({
   tasks,
   viewMode,
   unreadChatCount = 0,
+  isSuperAdmin = true,
+  currentEmail = "",
+  workspaceAccounts = [],
+  canChooseProjects = false,
+  canUnclaimProjects = false,
+  isInMyWorkspace = false,
+  canDeleteProject = true,
+  onAddToMyWorkspace,
+  onReleaseProject,
   onSelectViewMode,
   onBackToProjects,
   onSelectProject,
@@ -60,6 +79,12 @@ export default function ProjectHeaderBar({
   const progressPercent = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
 
   const effectiveStatus = project.status || "active";
+  const cleanEmail = (currentEmail || "").trim().toLowerCase();
+  const amProfiles = getProjectAmProfiles(project, workspaceAccounts);
+  const isSharedProject = amProfiles.length >= 2;
+  const otherAmNames = amProfiles
+    .filter((am) => am.email !== cleanEmail)
+    .map((am) => am.name);
   const filteredSwitcherProjects = allProjects.filter((p) => {
     const q = switcherQuery.trim().toLowerCase();
     if (!q) return true;
@@ -151,6 +176,42 @@ export default function ProjectHeaderBar({
 
         {/* Header Action Buttons */}
         <div className="flex items-center gap-2 flex-wrap">
+          {!isSuperAdmin && isInMyWorkspace && (
+            <span className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700">
+              <span>In My Workspace ✓</span>
+            </span>
+          )}
+
+          {!isSuperAdmin && isInMyWorkspace && canUnclaimProjects && onReleaseProject && (
+            <button
+              type="button"
+              onClick={onReleaseProject}
+              className="inline-flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 transition-colors cursor-pointer"
+              title="Remove this project from your workspace"
+            >
+              <span>Remove from Workspace</span>
+            </button>
+          )}
+
+          {!isSuperAdmin && !isInMyWorkspace && canChooseProjects && onAddToMyWorkspace && (
+            <button
+              type="button"
+              onClick={onAddToMyWorkspace}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-semibold shadow-2xs transition-colors cursor-pointer ${
+                otherAmNames.length > 0
+                  ? "border-violet-300 bg-violet-50 text-violet-800 hover:bg-violet-600 hover:text-white"
+                  : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-600 hover:text-white"
+              }`}
+              title="Add this project to your workspace without removing any other Account Manager"
+            >
+              <span>
+                {otherAmNames.length > 0
+                  ? `With ${otherAmNames.join(" + ")} · + Join Workspace`
+                  : "+ Add to My Workspace"}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => onToggleProjectStatus(project.id, effectiveStatus)}
@@ -199,17 +260,19 @@ export default function ProjectHeaderBar({
             <span>New Task</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => onDeleteProject(project.id)}
-            title="Delete Project"
-            aria-label="Delete Project"
-            className="p-1.5 text-zinc-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 rounded-xl transition-colors cursor-pointer"
-          >
-            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.9}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-            </svg>
-          </button>
+          {canDeleteProject && (
+            <button
+              type="button"
+              onClick={() => onDeleteProject(project.id)}
+              title="Delete Project"
+              aria-label="Delete Project"
+              className="p-1.5 text-zinc-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 rounded-xl transition-colors cursor-pointer"
+            >
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.9}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+            </button>
+          )}
         </div>
       </div>
 
@@ -284,11 +347,26 @@ export default function ProjectHeaderBar({
               )}
             </div>
 
-            {/* Client and Tags */}
+            {/* Client, Account Managers and Tags */}
             <div className="flex flex-wrap items-center gap-2">
               {project.clientName && (
                 <span className="text-xs font-semibold text-red-700 bg-red-50 px-2.5 py-0.5 border border-red-200/80 rounded-lg">
                   Client: {project.clientName}
+                </span>
+              )}
+
+              {isSharedProject ? (
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-violet-800 bg-violet-50 px-2.5 py-0.5 border border-violet-200 rounded-lg">
+                  <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
+                  <span>Shared · {amProfiles.map((a) => a.name).join(" + ")}</span>
+                </span>
+              ) : amProfiles.length === 1 ? (
+                <span className="text-xs font-semibold text-sky-700 bg-sky-50 px-2.5 py-0.5 border border-sky-200/80 rounded-lg">
+                  AM: {amProfiles[0].name}
+                </span>
+              ) : (
+                <span className="text-xs font-semibold text-amber-800 bg-amber-50 px-2.5 py-0.5 border border-amber-200/80 rounded-lg">
+                  Unassigned AM
                 </span>
               )}
 
