@@ -130,6 +130,32 @@ service cloud.firestore {
         && !nonEmptyString(d, 'accountId');
     }
 
+    function workspaceSettingsAllowsClaim(cfg) {
+      return cfg != null
+        && cfg.get('allowAmChooseProjects', true) == true
+        && (
+          !(cfg.get('allowedAmEmails', null) is list)
+          || cfg.get('allowedAmEmails', []).size() == 0
+          || authEmail() in cfg.get('allowedAmEmails', [])
+        );
+    }
+
+    function workspaceSettingsAllowsUnclaim(cfg) {
+      return cfg != null
+        && cfg.get('allowAmUnclaim', false) == true
+        && workspaceSettingsAllowsClaim(cfg);
+    }
+
+    function canAmChooseProjects() {
+      return !exists(/databases/$(database)/documents/settings/workspace)
+        || workspaceSettingsAllowsClaim(get(/databases/$(database)/documents/settings/workspace).data);
+    }
+
+    function canAmUnclaimProjects() {
+      return exists(/databases/$(database)/documents/settings/workspace)
+        && workspaceSettingsAllowsUnclaim(get(/databases/$(database)/documents/settings/workspace).data);
+    }
+
     function isAmOwnedTask(d) {
       return d != null && (
         (
@@ -575,6 +601,7 @@ service cloud.firestore {
         )
         || (
           isOpsAdmin()
+          && canAmChooseProjects()
           && isUnassignedProject(resource.data)
           && isOwnedProject(request.resource.data)
           && changedOnly(['accountId', 'accountManagerEmail', 'accountManagerName', 'updatedAt'])
@@ -582,6 +609,13 @@ service cloud.firestore {
             !nonEmptyString(request.resource.data, 'accountId')
             || isOwnedWorkspaceAccount(request.resource.data.get('accountId', ''))
           )
+        )
+        || (
+          isOpsAdmin()
+          && canAmUnclaimProjects()
+          && isOwnedProject(resource.data)
+          && isUnassignedProject(request.resource.data)
+          && changedOnly(['accountId', 'accountManagerEmail', 'accountManagerName', 'updatedAt'])
         )
         || (
           isSignedIn()

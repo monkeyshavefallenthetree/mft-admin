@@ -465,6 +465,11 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
       createdByEmail: string;
       assignedByEmail: string;
     }> = [];
+    let latestProjectsSnapDocs: Array<{
+      id: string;
+      ownerEmail: string;
+      accountId: string;
+    }> = [];
     let latestTasksFromCache = true;
 
     const taskOwnedByAm = (t: {
@@ -482,6 +487,17 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
 
     const recomputeOpsScopedStreams = () => {
       if (!isOpsOnly) return;
+
+      // Mirror firestore.rules `isOwnedProject`: direct `accountManagerEmail` OR owned `accountId`
+      ownedProjectIds.clear();
+      for (const p of latestProjectsSnapDocs) {
+        if (
+          (currentEmail && p.ownerEmail === currentEmail) ||
+          (p.accountId && ownedAccountIds.has(p.accountId))
+        ) {
+          ownedProjectIds.add(p.id);
+        }
+      }
 
       ownedTaskIds.clear();
       let pendingApprovalsCount = 0;
@@ -655,10 +671,13 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
         onSnapshot(
           collection(db, "projects"),
           (s) => {
-            ownedProjectIds.clear();
-            s.forEach((d) => {
-              const owner = String(d.data().accountManagerEmail || "").trim().toLowerCase();
-              if (owner === currentEmail) ownedProjectIds.add(d.id);
+            latestProjectsSnapDocs = s.docs.map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                ownerEmail: String(data.accountManagerEmail || "").trim().toLowerCase(),
+                accountId: String(data.accountId || "").trim(),
+              };
             });
             projectsReady = true;
             recomputeOpsScopedStreams();

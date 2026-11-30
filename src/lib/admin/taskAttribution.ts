@@ -1,9 +1,29 @@
 import {
   formatAdminDisplayName,
+  getAccountManagerDirectory,
   getAccountManagerProfile,
   resolveAdminRole,
   type AdminRole,
 } from "./nav";
+
+export const LEGACY_ASSIGNER_KEY = "__legacy__";
+export const LEGACY_ASSIGNER_LABEL = "Unrecorded (Legacy)";
+
+export interface WorkerIdentityLike {
+  id: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  email?: string | null;
+  role?: string | null;
+}
+
+export interface ResolvedTaskAssigner {
+  key: string;
+  label: string;
+  email: string | null;
+  role: string | null;
+  isLegacy: boolean;
+}
 
 export interface TaskAssignmentHistoryEntry {
   assignedBy?: string | null;
@@ -150,12 +170,19 @@ export function buildTaskReassignAttribution(params: {
   nextAssignedTo: string | string[] | null | undefined;
   assignedWorkerName: string;
   prevHistory?: TaskAssignmentHistoryEntry[] | null;
+  existingAssignedByEmail?: string | null;
+  backfillIfMissing?: boolean;
   forceStamp?: boolean;
   assignedAtValue?: unknown;
   nowIso?: string;
 }): Partial<TaskAttributionFields> {
   const nextIds = normalizeAssigneeIds(params.nextAssignedTo);
-  const changed = params.forceStamp === true || didAssigneesChange(params.prevAssignedTo, nextIds);
+  const missingExistingAssigner =
+    params.backfillIfMissing === true && !(params.existingAssignedByEmail ?? "").trim();
+  const changed =
+    params.forceStamp === true ||
+    missingExistingAssigner ||
+    didAssigneesChange(params.prevAssignedTo, nextIds);
   if (!changed) {
     return { assignedWorkerIds: nextIds };
   }
@@ -185,40 +212,252 @@ export function buildTaskReassignAttribution(params: {
   };
 }
 
+function workerFullName(w: WorkerIdentityLike): string {
+  return `${(w.firstName ?? "").trim()} ${(w.lastName ?? "").trim()}`.trim();
+}
+
+function buildCanonicalAdminMaps() {
+  const byEmail = new Map<string, { email: string; label: string; role: AdminRole }>();
+  const byName = new Map<string, { email: string; label: string; role: AdminRole }>();
+
+  const directory = getAccountManagerDirectory({ includeSuperAdmin: true });
+  for (const prof of directory) {
+    const email = prof.email.trim().toLowerCase();
+    const entry = { email, label: prof.name, role: prof.role };
+    byEmail.set(email, entry);
+    byName.set(prof.name.trim().toLowerCase(), entry);
+    const localPrefix = email.split("@")[0];
+    if (localPrefix && !byName.has(localPrefix)) {
+      byName.set(localPrefix, entry);
+    }
+  }
+  const superEntry = byEmail.get("admin@mft.com");
+  if (superEntry) {
+    byName.set("admin", superEntry);
+    byName.set("super admin", superEntry);
+    byName.set("mft admin", superEntry);
+  }
+  const hrEntry = { email: "hr@mft.com", label: "HR Admin", role: "hr_admin" as AdminRole };
+  byEmail.set("hr@mft.com", hrEntry);
+  byName.set("hr admin", hrEntry);
+  byName.set("hr", hrEntry);
+
+  return { byEmail, byName };
+}
+
+/**
+ * Canonically resolves who assigned (or created) a task, unifying emails, UIDs (matched against
+ * `workers`), and known admin display names so workload cards and ledger pills never duplicate.
+ */
+export function resolveTaskAssigner(
+  task: Partial<TaskAttributionFields> | null | undefined,
+  workers?: WorkerIdentityLike[] | null,
+): ResolvedTaskAssigner {
+  if (!task) {
+    return {
+      key: LEGACY_ASSIGNER_KEY,
+      label: LEGACY_ASSIGNER_LABEL,
+      email: null,
+      role: null,
+      isLegacy: true,
+    };
+  }
+
+  const { byEmail, byName } = buildCanonicalAdminMaps();
+  const workerList = Array.isArray(workers) ? workers : [];
+
+  const resolveByEmail = (
+    rawEmail: string,
+    fallbackName: string,
+    fallbackRole: string | null,
+  ): ResolvedTaskAssigner => {
+    const email = rawEmail.trim().toLowerCase();
+    const canon = byEmail.get(email);
+    if (canon) {
+      return {
+        key: canon.email,
+        label: canon.label,
+        email: canon.email,
+        role: canon.role,
+        isLegacy: false,
+      };
+    }
+    const detectedRole = resolveAdminRole(email);
+    if (detectedRole) {
+      const prof = getAccountManagerProfile(email, fallbackName || null, detectedRole);
+      return {
+        key: prof.email,
+        label: prof.name,
+        email: prof.email,
+        role: detectedRole,
+        isLegacy: false,
+      };
+    }
+    const matchedWorker = workerList.find(
+      (w) => (w.email ?? "").trim().toLowerCase() === email,
+    );
+    const label =
+      (matchedWorker ? workerFullName(matchedWorker) : "") ||
+      fallbackName.trim() ||
+      formatAdminDisplayName(email);
+    return {
+      key: email,
+      label,
+      email,
+      role: fallbackRole || (matchedWorker ? "worker" : "admin"),
+      isLegacy: false,
+    };
+  };
+
+  // 1. Primary: assignedByEmail
+  const assignedByEmail = (task.assignedByEmail ?? "").trim();
+  if (assignedByEmail) {
+    return resolveByEmail(
+      assignedByEmail,
+      (task.assignedByName ?? "").trim(),
+      (task.assignedByRole ?? "").trim() || null,
+    );
+  }
+
+  // 2. Fallback: createdByEmail
+  const createdByEmail = (task.createdByEmail ?? "").trim();
+  if (createdByEmail) {
+    return resolveByEmail(
+      createdByEmail,
+      (task.createdByName ?? "").trim(),
+      (task.createdByRole ?? "").trim() || null,
+    );
+  }
+
+  // 3. Fallback: assignedBy / createdBy UID matched against workers
+  const uidCandidates = [
+    {
+      uid: (task.assignedBy ?? "").trim(),
+      name: (task.assignedByName ?? "").trim(),
+      role: (task.assignedByRole ?? "").trim() || null,
+    },
+    {
+      uid: (task.createdBy ?? "").trim(),
+      name: (task.createdByName ?? "").trim(),
+      role: (task.createdByRole ?? "").trim() || null,
+    },
+  ];
+  for (const cand of uidCandidates) {
+    if (!cand.uid) continue;
+    const matchedWorker = workerList.find((w) => w.id === cand.uid);
+    if (matchedWorker) {
+      const wName = workerFullName(matchedWorker);
+      const wEmail = (matchedWorker.email ?? "").trim().toLowerCase();
+      if (wEmail) {
+        return resolveByEmail(wEmail, wName || cand.name, cand.role || "worker");
+      }
+      return {
+        key: `uid:${matchedWorker.id}`,
+        label: wName || cand.name || matchedWorker.id,
+        email: null,
+        role: cand.role || "worker",
+        isLegacy: false,
+      };
+    }
+  }
+
+  // 4. Fallback: assignedByName / createdByName matched against canonical admins or workers
+  const nameCandidates = [
+    {
+      name: (task.assignedByName ?? "").trim(),
+      role: (task.assignedByRole ?? "").trim() || null,
+    },
+    {
+      name: (task.createdByName ?? "").trim(),
+      role: (task.createdByRole ?? "").trim() || null,
+    },
+  ];
+  for (const cand of nameCandidates) {
+    if (!cand.name) continue;
+    const lower = cand.name.toLowerCase();
+    const canon = byName.get(lower);
+    if (canon) {
+      return {
+        key: canon.email,
+        label: canon.label,
+        email: canon.email,
+        role: canon.role,
+        isLegacy: false,
+      };
+    }
+    const matchedWorker = workerList.find((w) => workerFullName(w).toLowerCase() === lower);
+    if (matchedWorker) {
+      const wName = workerFullName(matchedWorker);
+      const wEmail = (matchedWorker.email ?? "").trim().toLowerCase();
+      if (wEmail) {
+        return resolveByEmail(wEmail, wName || cand.name, cand.role || "worker");
+      }
+      return {
+        key: `uid:${matchedWorker.id}`,
+        label: wName || cand.name,
+        email: null,
+        role: cand.role || "worker",
+        isLegacy: false,
+      };
+    }
+    return {
+      key: `name:${lower}`,
+      label: cand.name,
+      email: null,
+      role: cand.role || "admin",
+      isLegacy: false,
+    };
+  }
+
+  return {
+    key: LEGACY_ASSIGNER_KEY,
+    label: LEGACY_ASSIGNER_LABEL,
+    email: null,
+    role: null,
+    isLegacy: true,
+  };
+}
+
 export function getTaskAssignerLabel(
   task: Partial<TaskAttributionFields> | null | undefined,
-  fallback = "Legacy / Unrecorded",
+  fallback = LEGACY_ASSIGNER_LABEL,
+  workers?: WorkerIdentityLike[] | null,
 ): string {
-  if (!task) return fallback;
-  const byName = (task.assignedByName ?? "").trim();
-  if (byName) return byName;
-  const byEmail = (task.assignedByEmail ?? "").trim().toLowerCase();
-  if (byEmail) return formatAdminDisplayName(byEmail);
-  const createdName = (task.createdByName ?? "").trim();
-  if (createdName) return createdName;
-  const createdEmail = (task.createdByEmail ?? "").trim().toLowerCase();
-  if (createdEmail) return formatAdminDisplayName(createdEmail);
-  return fallback;
+  const resolved = resolveTaskAssigner(task, workers);
+  return resolved.isLegacy ? fallback : resolved.label;
 }
 
 export function getTaskCreatorLabel(
   task: Partial<TaskAttributionFields> | null | undefined,
+  workers?: WorkerIdentityLike[] | null,
 ): string | null {
   if (!task) return null;
+  const createdEmail = (task.createdByEmail ?? "").trim().toLowerCase();
+  if (createdEmail) {
+    const resolved = resolveTaskAssigner({ createdByEmail: createdEmail, createdByName: task.createdByName }, workers);
+    return resolved.isLegacy ? null : resolved.label;
+  }
+  const createdUid = (task.createdBy ?? "").trim();
+  if (createdUid && Array.isArray(workers)) {
+    const w = workers.find((x) => x.id === createdUid);
+    if (w) {
+      const full = workerFullName(w);
+      if (full) return full;
+    }
+  }
   const createdName = (task.createdByName ?? "").trim();
   if (createdName) return createdName;
-  const createdEmail = (task.createdByEmail ?? "").trim().toLowerCase();
-  if (createdEmail) return formatAdminDisplayName(createdEmail);
   return null;
 }
 
 export function hasDistinctCreator(
   task: Partial<TaskAttributionFields> | null | undefined,
+  workers?: WorkerIdentityLike[] | null,
 ): boolean {
   if (!task) return false;
-  const creator = getTaskCreatorLabel(task);
+  const creator = getTaskCreatorLabel(task, workers);
   if (!creator) return false;
-  const assigner = getTaskAssignerLabel(task, "");
+  const assigner = getTaskAssignerLabel(task, "", workers);
   if (!assigner) return false;
   const cEmail = (task.createdByEmail ?? "").trim().toLowerCase();
   const aEmail = (task.assignedByEmail ?? "").trim().toLowerCase();
@@ -228,15 +467,7 @@ export function hasDistinctCreator(
 
 export function getTaskAssignerKey(
   task: Partial<TaskAttributionFields> | null | undefined,
+  workers?: WorkerIdentityLike[] | null,
 ): string {
-  if (!task) return "legacy";
-  const aEmail = (task.assignedByEmail ?? "").trim().toLowerCase();
-  if (aEmail) return aEmail;
-  const cEmail = (task.createdByEmail ?? "").trim().toLowerCase();
-  if (cEmail) return cEmail;
-  const aName = (task.assignedByName ?? "").trim().toLowerCase();
-  if (aName) return `name:${aName}`;
-  const cName = (task.createdByName ?? "").trim().toLowerCase();
-  if (cName) return `name:${cName}`;
-  return "legacy";
+  return resolveTaskAssigner(task, workers).key;
 }

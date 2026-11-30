@@ -44,6 +44,7 @@ module.registerHooks({
 const navMod = await import("../src/lib/admin/nav.ts");
 const attrMod = await import("../src/lib/admin/taskAttribution.ts");
 const wsMod = await import("../src/lib/admin/workspace.ts");
+const wsSettingsMod = await import("../src/lib/admin/workspaceSettings.ts");
 
 let passed = 0;
 const failures: string[] = [];
@@ -256,6 +257,14 @@ await test("Firestore Query-Prover guard: allow list / allow read rules NEVER us
     codeOnly,
     /allow list:\s*if isOpsAdmin\(\) \|\| isHrAdmin\(\)\s*\|\|\s*\(isSignedIn\(\) && resource\.data\.recipientUid == request\.auth\.uid\);/,
   );
+
+  // Verify settings/workspace enforcement in firestore.rules (canAmChooseProjects + canAmUnclaimProjects)
+  assert.match(codeOnly, /function workspaceSettingsAllowsClaim\(cfg\)/);
+  assert.match(codeOnly, /function workspaceSettingsAllowsUnclaim\(cfg\)/);
+  assert.match(codeOnly, /function canAmChooseProjects\(\)/);
+  assert.match(codeOnly, /function canAmUnclaimProjects\(\)/);
+  assert.match(codeOnly, /isOpsAdmin\(\)\s*&& canAmChooseProjects\(\)\s*&& isUnassignedProject\(resource\.data\)/);
+  assert.match(codeOnly, /isOpsAdmin\(\)\s*&& canAmUnclaimProjects\(\)\s*&& isOwnedProject\(resource\.data\)\s*&& isUnassignedProject\(request\.resource\.data\)/);
 });
 
 /* ─────────────────────────── [2] AM Directory & Nav Guards ─────────────────────────── */
@@ -280,16 +289,17 @@ await test("Account Manager directory derives dynamically from ADMIN_ACCOUNTS wi
   assert.equal(future.initials, "OH");
 });
 
-await test("Nav route guards restrict ops_admin EXCLUSIVELY to /admin/workspace and translate legacy hrefs cleanly", () => {
+await test("Nav route guards allow ops_admin ONLY on /admin/workspace & scoped /admin/projects and block all other routes", () => {
   assert.equal(navMod.getAdminRoleMeta("ops_admin").defaultHref, "/admin/workspace");
   assert.equal(navMod.isPathAllowedForRole("/admin/workspace", "ops_admin"), true);
+  assert.equal(navMod.isPathAllowedForRole("/admin/projects", "ops_admin"), true);
   assert.equal(navMod.isPathAllowedForRole("/admin/workspace", "super_admin"), true);
   assert.equal(navMod.isPathAllowedForRole("/admin/workspace", "hr_admin"), false);
+  assert.equal(navMod.isPathAllowedForRole("/admin/projects", "hr_admin"), false);
 
-  // ops_admin MUST be blocked from ALL studio-wide & HR routes
+  // ops_admin MUST remain blocked from ALL other studio-wide & HR routes
   for (const blocked of [
     "/admin",
-    "/admin/projects",
     "/admin/tasks",
     "/admin/client-portal",
     "/admin/submissions",
@@ -307,9 +317,11 @@ await test("Nav route guards restrict ops_admin EXCLUSIVELY to /admin/workspace 
   }
 
   const opsItems = navMod.getNavItemsForRole("ops_admin");
-  assert.equal(opsItems.length, 1, "ops_admin must see ONLY My Workspace in sidebar");
-  assert.equal(opsItems[0].href, "/admin/workspace");
-  assert.equal(opsItems[0].label, "My Workspace");
+  assert.deepEqual(
+    opsItems.map((i) => i.href),
+    ["/admin/workspace", "/admin/projects"],
+    "ops_admin must see ONLY My Workspace and Projects in sidebar",
+  );
 
   // Super Admin still has full access to every studio page
   assert.equal(navMod.isPathAllowedForRole("/admin/projects", "super_admin"), true);
@@ -317,10 +329,10 @@ await test("Nav route guards restrict ops_admin EXCLUSIVELY to /admin/workspace 
   assert.equal(navMod.isPathAllowedForRole("/admin/client-portal", "super_admin"), true);
   assert.equal(navMod.isPathAllowedForRole("/admin/submissions", "super_admin"), true);
 
-  // resolveHrefForRole translates legacy /admin/projects & /admin/tasks links into /admin/workspace for ops_admin
+  // resolveHrefForRole keeps /admin/projects direct for ops_admin while translating /admin/tasks into /admin/workspace?tab=tasks
   assert.equal(
     navMod.resolveHrefForRole("/admin/projects?project=p1&view=chat", "ops_admin"),
-    "/admin/workspace?tab=projects&project=p1&view=chat",
+    "/admin/projects?project=p1&view=chat",
   );
   assert.equal(
     navMod.resolveHrefForRole("/admin/tasks?task=t1", "ops_admin"),
@@ -421,9 +433,38 @@ await test("buildTaskReassignAttribution skips unchanged assignees, preserves cr
   assert.equal(changed.assignmentHistory![0].assignedBy, "u1", "Oldest entry u0 dropped");
 });
 
-await test("Legacy task attribution labels fall back cleanly without crashing", () => {
-  assert.equal(attrMod.getTaskAssignerLabel({}), "Legacy / Unrecorded");
-  assert.equal(attrMod.getTaskAssignerLabel({ createdByName: "Doaa" }), "Doaa");
+await test("resolveTaskAssigner & legacy attribution labels unify emails, UIDs, and canonical admin names cleanly", () => {
+  const workers = [
+    { id: "w_sara", firstName: "Sara", lastName: "Nabil", email: "sara@mft.com", role: "designer" },
+    { id: "w_noemail", firstName: "Karim", lastName: "Adel" },
+  ];
+
+  // Legacy empty task
+  const legacy = attrMod.resolveTaskAssigner({}, workers);
+  assert.equal(legacy.key, "__legacy__");
+  assert.equal(legacy.label, "Unrecorded (Legacy)");
+  assert.equal(legacy.isLegacy, true);
+  assert.equal(attrMod.getTaskAssignerLabel({}), "Unrecorded (Legacy)");
+
+  // Bare canonical admin names ("Doaa", "Admin", "Super Admin") unify with canonical email keys!
+  const byBareDoaa = attrMod.resolveTaskAssigner({ createdByName: "Doaa" }, workers);
+  assert.equal(byBareDoaa.key, "doaa@mft.com");
+  assert.equal(byBareDoaa.label, "Doaa");
+  assert.equal(byBareDoaa.isLegacy, false);
+
+  const byBareSuper = attrMod.resolveTaskAssigner({ createdByName: "Admin" }, workers);
+  assert.equal(byBareSuper.key, "admin@mft.com");
+  assert.equal(byBareSuper.label, "Super Admin");
+
+  // Worker UID resolution (both with email and without email)
+  const byWorkerUid = attrMod.resolveTaskAssigner({ createdBy: "w_sara" }, workers);
+  assert.equal(byWorkerUid.key, "sara@mft.com");
+  assert.equal(byWorkerUid.label, "Sara Nabil");
+
+  const byWorkerUidNoEmail = attrMod.resolveTaskAssigner({ createdBy: "w_noemail" }, workers);
+  assert.equal(byWorkerUidNoEmail.key, "uid:w_noemail");
+  assert.equal(byWorkerUidNoEmail.label, "Karim Adel");
+
   assert.equal(attrMod.getTaskAssignerLabel({ assignedByEmail: "gloria@mft.com" }), "Gloria");
   assert.equal(
     attrMod.hasDistinctCreator({
@@ -443,6 +484,19 @@ await test("Legacy task attribution labels fall back cleanly without crashing", 
     }),
     false,
   );
+
+  // backfillIfMissing stamps legacy task even when assignees did not change
+  const actor = attrMod.resolveTaskActor({ uid: "uid_super", email: "admin@mft.com" });
+  const backfilled = attrMod.buildTaskReassignAttribution({
+    actor,
+    prevAssignedTo: ["w1"],
+    nextAssignedTo: ["w1"],
+    assignedWorkerName: "Ahmed",
+    existingAssignedByEmail: null,
+    backfillIfMissing: true,
+  });
+  assert.equal(backfilled.assignedByEmail, "admin@mft.com");
+  assert.equal(backfilled.assignedByName, "Super Admin");
 });
 
 /* ─────────────────────────── [4] Pure Workspace Logic ─────────────────────────── */
@@ -590,7 +644,57 @@ await test("computeAmWorkloads, discoverUnassignedClients & summarizeTaskAssigne
   assert.equal(assigners[0].name, "Doaa");
   assert.equal(assigners[0].count, 2);
   assert.equal(assigners[1].name, "Gloria");
-  assert.equal(assigners[2].key, "legacy");
+  assert.equal(assigners[2].key, "__legacy__");
+  assert.equal(assigners[2].isLegacy, true);
+
+  // Standalone open task assigned by bare canonical name ("Doaa") counts in BOTH Assigned & Open!
+  const extraTasks = [
+    ...tasks,
+    { id: "t5", title: "Standalone follow-up", status: "assigned", createdByName: "Doaa" },
+  ];
+  const { workloads: wl2 } = wsMod.computeAmWorkloads({
+    accounts,
+    projects,
+    tasks: extraTasks,
+    todayYmd: "2026-11-29",
+  });
+  const doaa2 = wl2.find((w) => w.profile.email === "doaa@mft.com")!;
+  assert.equal(doaa2.tasksAssignedByCount, 3, "Bare canonical name 'Doaa' must unify with doaa@mft.com");
+  assert.equal(doaa2.openTasksCount, 2, "Open standalone task assigned by Doaa must count in openTasksCount");
+
+  // Punctuation-only clientName ("......") falls back to project name, & matching existing account name is NOT dropped
+  const messyProjects = [
+    ...projects,
+    { id: "p5", name: "Cairo Coffee Rebrand", clientName: "Cairo Coffee" },
+    { id: "p6", name: "Summer Reels Pack", clientName: "......" },
+  ];
+  const messySuggestions = wsMod.discoverUnassignedClients(accounts, messyProjects, tasks);
+  assert.ok(
+    messySuggestions.some((s) => s.clientName === "Summer Reels Pack" && s.projectIds.includes("p6")),
+    "Punctuation-only clientName '......' must fall back cleanly to project name",
+  );
+  assert.ok(
+    messySuggestions.some((s) => s.clientName === "Cairo Coffee" && s.projectIds.includes("p5")),
+    "Unassigned project sharing an existing account's clientName must NOT be silently dropped",
+  );
+});
+
+await test("settings/workspace helpers (canAmEmailChooseProjects / canAmEmailUnclaimProjects) mirror firestore.rules exactly", () => {
+  // Missing doc -> choose defaults true, unclaim defaults false
+  assert.equal(wsSettingsMod.canAmEmailChooseProjects(null, "doaa@mft.com"), true);
+  assert.equal(wsSettingsMod.canAmEmailUnclaimProjects(null, "doaa@mft.com"), false);
+
+  // Locked to Super Admin -> both choose & unclaim false even if allowAmUnclaim was left true
+  const locked = { allowAmChooseProjects: false, allowedAmEmails: [], allowAmUnclaim: true };
+  assert.equal(wsSettingsMod.canAmEmailChooseProjects(locked, "doaa@mft.com"), false);
+  assert.equal(wsSettingsMod.canAmEmailUnclaimProjects(locked, "doaa@mft.com"), false);
+
+  // Per-AM allowlist -> only listed AMs allowed
+  const doaaOnly = { allowAmChooseProjects: true, allowedAmEmails: ["DOAA@MFT.COM"], allowAmUnclaim: true };
+  assert.equal(wsSettingsMod.canAmEmailChooseProjects(doaaOnly, "doaa@mft.com"), true);
+  assert.equal(wsSettingsMod.canAmEmailUnclaimProjects(doaaOnly, "doaa@mft.com"), true);
+  assert.equal(wsSettingsMod.canAmEmailChooseProjects(doaaOnly, "gloria@mft.com"), false);
+  assert.equal(wsSettingsMod.canAmEmailUnclaimProjects(doaaOnly, "gloria@mft.com"), false);
 });
 
 await test("WS-2 & WS-3: findStaleAccountProjectLinks prevents split-brain & taskDueYmd uses Africa/Cairo calendar day", () => {
@@ -680,6 +784,28 @@ await test("workspace/page.tsx & useAdminBadges.ts query workspaceAccounts by ow
   assert.match(badges, /if \(isSuper\) \{[\s\S]*?collection\(db, "submissions"\)/);
   // AM-4: Initial-load toast race prevented by waiting for all 3 ownership snapshots
   assert.match(badges, /accountsReady && projectsReady && tasksReady/);
+  // Account-linked projects included in ownedProjectIds (matches firestore.rules isOwnedProject)
+  assert.match(badges, /p\.accountId && ownedAccountIds\.has\(p\.accountId\)/);
+
+  // Scoped /admin/projects page invariants for ops_admin
+  const projPage = fs.readFileSync(
+    path.join(rootDir, "src/app/admin/projects/page.tsx"),
+    "utf8",
+  );
+  assert.match(projPage, /where\("ownerEmail", "==", currentAdminInfo\.email\)/);
+  assert.match(projPage, /if \(!authResolved\)/);
+  assert.match(projPage, /allProjects=\{scopedProjects\}/);
+  assert.match(projPage, /projects=\{scopedProjects\}/);
+  assert.match(projPage, /ClaimUnassignedProjectsModal/);
+  assert.match(projPage, /linkedProjectIds:\s*arrayRemove\(projectId\)/);
+
+  // workers/page.tsx task write paths MUST stamp full attribution
+  const workersPage = fs.readFileSync(
+    path.join(rootDir, "src/app/admin/workers/page.tsx"),
+    "utf8",
+  );
+  assert.match(workersPage, /buildTaskCreateAttribution\(/);
+  assert.match(workersPage, /buildTaskReassignAttribution\(/);
 });
 
 await test("AM-2: Cross-AM lock-screen Web Push & adminNotifications privacy isolation", () => {

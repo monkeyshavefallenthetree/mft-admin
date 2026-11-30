@@ -43,15 +43,28 @@ import {
   discoverUnassignedClients,
   getProjectsForAccount,
   getTasksForAccount,
+  resolveDisplayClientLabel,
   type WorkspaceAccount,
   type WorkspaceAccountFormInput,
   type WorkspaceAccountPriority,
   type WorkspaceAccountStatus,
 } from "@/lib/admin/workspace";
 import {
+  DEFAULT_WORKSPACE_SETTINGS,
+  WORKSPACE_SETTINGS_COLLECTION,
+  WORKSPACE_SETTINGS_DOC_ID,
+  canAmEmailChooseProjects,
+  canAmEmailUnclaimProjects,
+  normalizeWorkspaceSettings,
+  type WorkspaceSettings,
+} from "@/lib/admin/workspaceSettings";
+import {
+  assignProjectsDirectToAm,
   createWorkspaceAccount,
   deleteWorkspaceAccount,
   reassignWorkspaceAccount,
+  releaseProjectFromAm,
+  saveWorkspaceSettings,
   updateWorkspaceAccount,
 } from "@/lib/admin/workspaceStore";
 import {
@@ -129,6 +142,11 @@ export default function AdminWorkspacePage() {
   const [chatNotifications, setChatNotifications] = useState<ChatNotification[]>([]);
   const [todayStaffSessions, setTodayStaffSessions] = useState<WorkspaceStaffSession[]>([]);
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings>(
+    DEFAULT_WORKSPACE_SETTINGS,
+  );
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [showAllUnassigned, setShowAllUnassigned] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // URL-synced & UI state
@@ -140,7 +158,6 @@ export default function AdminWorkspacePage() {
   const [taskStatusUrl, setTaskStatusUrl] = useUrlState("status", "all");
   const [newUrl, setNewUrl] = useUrlState("new", "");
 
-  const [superTab, setSuperTab] = useState<SuperTab>("who-works");
   const [viewMode, setViewMode] = useState<"cards" | "table">("cards");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | WorkspaceAccountStatus>("all");
@@ -258,6 +275,15 @@ export default function AdminWorkspacePage() {
           setPortals(Object.values(map));
         })
       : () => {};
+    const uSettings = onSnapshot(
+      doc(db, WORKSPACE_SETTINGS_COLLECTION, WORKSPACE_SETTINGS_DOC_ID),
+      (snap) => {
+        setWorkspaceSettings(
+          snap.exists() ? normalizeWorkspaceSettings(snap.data()) : DEFAULT_WORKSPACE_SETTINGS,
+        );
+      },
+      () => setWorkspaceSettings(DEFAULT_WORKSPACE_SETTINGS),
+    );
 
     return () => {
       u1();
@@ -266,6 +292,7 @@ export default function AdminWorkspacePage() {
       u4();
       uChat();
       u5();
+      uSettings();
     };
   }, [authUser, isSuperAdmin, currentEmail]);
 
@@ -401,10 +428,10 @@ export default function AdminWorkspacePage() {
     [scopedChatNotifications],
   );
 
-  // Super Admin cross-AM workload summaries
+  // Super Admin cross-AM workload summaries (canonically resolves assigners across emails, UIDs & names)
   const { workloads, unassignedProjects } = useMemo(
-    () => computeAmWorkloads({ accounts, projects, tasks, todayYmd }),
-    [accounts, projects, tasks, todayYmd],
+    () => computeAmWorkloads({ accounts, projects, tasks, todayYmd, workers }),
+    [accounts, projects, tasks, todayYmd, workers],
   );
 
   const unassignedClientSuggestions = useMemo(
@@ -412,7 +439,21 @@ export default function AdminWorkspacePage() {
     [isSuperAdmin, accounts, projects, tasks],
   );
 
-  // URL-derived AM tab & active embedded views (zero useEffect setState!)
+  const canChooseProjects = useMemo(
+    () => canAmEmailChooseProjects(workspaceSettings, currentEmail),
+    [workspaceSettings, currentEmail],
+  );
+  const canUnclaimProjects = useMemo(
+    () => canAmEmailUnclaimProjects(workspaceSettings, currentEmail),
+    [workspaceSettings, currentEmail],
+  );
+
+  // URL-derived tabs & active embedded views (zero useEffect setState!)
+  const superTab: SuperTab =
+    tabUrl === "who-assigned" || tabUrl === "personal" || tabUrl === "who-works"
+      ? tabUrl
+      : "who-works";
+
   const amTab: AmTab =
     tabUrl === "projects" || tabUrl === "tasks" || tabUrl === "accounts"
       ? tabUrl
@@ -567,36 +608,87 @@ export default function AdminWorkspacePage() {
     toast.success(`Removed "${acc.name}" from workspace`);
   };
 
-  const handleQuickAssignUnassignedClient = async (
-    clientName: string,
+  const handleUpdateWorkspaceSettings = async (
+    patch: Partial<Pick<WorkspaceSettings, "allowAmChooseProjects" | "allowedAmEmails" | "allowAmUnclaim">>,
+  ) => {
+    if (!authUser || !isSuperAdmin) return;
+    const next = normalizeWorkspaceSettings({
+      ...workspaceSettings,
+      ...patch,
+    });
+    setSavingSettings(true);
+    try {
+      await saveWorkspaceSettings(
+        {
+          allowAmChooseProjects: next.allowAmChooseProjects,
+          allowedAmEmails: next.allowedAmEmails,
+          allowAmUnclaim: next.allowAmUnclaim,
+        },
+        { email: authUser.email, name: currentProfile.name },
+      );
+      toast.success(
+        next.allowAmChooseProjects
+          ? "Account Manager project selection enabled"
+          : "Project selection locked to Super Admin",
+      );
+    } catch (err) {
+      console.error("[workspace] save settings failed", err);
+      toast.error("Could not update workspace settings");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleReleaseProject = async (proj: Project) => {
+    if (!authUser) return;
+    const ok = await confirmDialog({
+      title: `Release "${proj.name}" back to unassigned?`,
+      message:
+        "This removes the project from your workspace so you or another Account Manager (or Super Admin) can reassign it.",
+      confirmLabel: "Release project",
+    });
+    if (!ok) return;
+    try {
+      await releaseProjectFromAm({
+        project: proj,
+        actorName: currentProfile.name,
+        actorEmail: currentEmail,
+        ownedAccounts: isSuperAdmin ? accounts : myAccounts,
+      });
+      if (projectUrl === proj.id) setProjectUrl("");
+      toast.success(`Released "${proj.name}" back to unassigned`);
+    } catch (err) {
+      console.error("[workspace] release project failed", err);
+      toast.error("Could not release project", {
+        description: "Super Admin must enable project release in workspace settings.",
+      });
+    }
+  };
+
+  const handleQuickAssignUnassignedDirect = async (
+    clientLabel: string,
     projectIds: string[],
+    projectNames: string[],
     targetOwnerEmail: string,
   ) => {
     if (!authUser || !isSuperAdmin) return;
     try {
-      await createWorkspaceAccount(
-        {
-          name: clientName,
-          status: "active",
-          priority: "normal",
-          ownerEmail: targetOwnerEmail,
-          linkedProjectIds: projectIds,
-        },
-        {
-          uid: authUser.uid,
-          email: authUser.email,
-          name: currentProfile.name,
-          isSuperAdmin,
-        },
-        accounts,
-      );
+      const { assignedCount, reusedAccountName } = await assignProjectsDirectToAm({
+        projectIds,
+        projectNames,
+        targetOwnerEmail,
+        existingAccounts: accounts,
+        matchClientName: clientLabel,
+      });
       const prof = getAccountManagerProfile(targetOwnerEmail);
-      toast.success(`Assigned "${clientName}" to ${prof.name}`, {
-        description: `Linked ${projectIds.length} project(s) automatically.`,
+      toast.success(`Assigned ${assignedCount} project${assignedCount === 1 ? "" : "s"} to ${prof.name}`, {
+        description: reusedAccountName
+          ? `Linked to existing account "${reusedAccountName}".`
+          : `Added directly to ${prof.name}'s Projects.`,
       });
     } catch (err) {
-      console.error("[workspace] quick assign failed", err);
-      toast.error("Could not assign client account");
+      console.error("[workspace] direct assign failed", err);
+      toast.error("Could not assign project");
     }
   };
 
@@ -1863,6 +1955,19 @@ export default function AdminWorkspacePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {!isSuperAdmin && canChooseProjects && unassignedLegacyProjects.length > 0 && (
+            <button
+              type="button"
+              id="btn-header-choose-projects"
+              onClick={() => setShowClaimModal(true)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 shadow-2xs transition-colors hover:bg-amber-100"
+            >
+              <span>Choose Your Projects</span>
+              <span className="rounded-full bg-amber-600 px-1.5 py-[1px] font-code text-[10px] font-bold text-white">
+                {unassignedLegacyProjects.length}
+              </span>
+            </button>
+          )}
           {!isSuperAdmin && (
             <button
               type="button"
@@ -1900,7 +2005,8 @@ export default function AdminWorkspacePage() {
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
           {workloads.map((wl) => {
             const selected =
-              amFilterUrl.toLowerCase() === wl.profile.email && superTab === "who-works";
+              amFilterUrl.toLowerCase() === wl.profile.email &&
+              (superTab === "who-works" || superTab === "who-assigned");
             const shiftSess = todayAmShiftByEmail.get(wl.profile.email.toLowerCase());
             const shiftMs = shiftSess
               ? effectiveSessionWorkMs(shiftSess, liveNowMs, {
@@ -1941,7 +2047,9 @@ export default function AdminWorkspacePage() {
                 key={wl.profile.email}
                 type="button"
                 onClick={() => {
-                  setSuperTab("who-works");
+                  if (superTab !== "who-assigned") {
+                    setTabUrl("who-works");
+                  }
                   setAmFilterUrl(selected ? "all" : wl.profile.email);
                 }}
                 className={`ui-card ui-card-hover cursor-pointer p-4 text-left transition-all ${
@@ -2015,7 +2123,7 @@ export default function AdminWorkspacePage() {
           <button
             type="button"
             onClick={() => {
-              setSuperTab("who-works");
+              setTabUrl("who-works");
               setAmFilterUrl(amFilterUrl === "unassigned" ? "all" : "unassigned");
             }}
             className={`ui-card ui-card-hover cursor-pointer p-4 text-left transition-all ${
@@ -2128,6 +2236,150 @@ export default function AdminWorkspacePage() {
         </div>
       )}
 
+      {/* Super Admin Control Panel: Account Manager Project Selection (`settings/workspace`) */}
+      {isSuperAdmin ? (
+        <div
+          id="am-project-selection-control"
+          className="ui-card flex flex-col gap-3 border-zinc-200/90 bg-white p-4 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-bold text-zinc-950">
+                Account Manager Project Selection
+              </p>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-code text-[10px] font-semibold ${
+                  workspaceSettings.allowAmChooseProjects
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : "border-zinc-200 bg-zinc-100 text-zinc-600"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    workspaceSettings.allowAmChooseProjects ? "bg-emerald-500" : "bg-zinc-400"
+                  }`}
+                />
+                {workspaceSettings.allowAmChooseProjects ? "Enabled" : "Locked to Super Admin"}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              {workspaceSettings.allowAmChooseProjects
+                ? workspaceSettings.allowedAmEmails.length === 0
+                  ? "All Account Managers can choose unassigned projects from My Workspace and the Projects tab."
+                  : `Only selected Account Managers (${workspaceSettings.allowedAmEmails.map((e) => getAccountManagerProfile(e).name).join(", ")}) can choose unassigned projects.`
+                : "Only Super Admin can assign unassigned projects. Account Managers see a read-only notice."}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 sm:justify-end">
+            {/* Master Toggle */}
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50/80 px-3 py-1.5 text-xs font-semibold text-zinc-800">
+              <input
+                type="checkbox"
+                checked={workspaceSettings.allowAmChooseProjects}
+                disabled={savingSettings}
+                onChange={(e) =>
+                  void handleUpdateWorkspaceSettings({
+                    allowAmChooseProjects: e.target.checked,
+                  })
+                }
+                className="h-4 w-4 cursor-pointer accent-red-600"
+              />
+              <span>Allow Account Managers to choose their projects</span>
+            </label>
+
+            {workspaceSettings.allowAmChooseProjects && (
+              <>
+                <div className="flex flex-wrap items-center gap-1 rounded-xl border border-zinc-200 bg-white p-1">
+                  <button
+                    type="button"
+                    disabled={savingSettings}
+                    onClick={() => void handleUpdateWorkspaceSettings({ allowedAmEmails: [] })}
+                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      workspaceSettings.allowedAmEmails.length === 0
+                        ? "bg-zinc-900 text-white"
+                        : "text-zinc-600 hover:bg-zinc-100"
+                    }`}
+                  >
+                    All AMs
+                  </button>
+                  {opsManagers.map((am) => {
+                    const isExplicit = workspaceSettings.allowedAmEmails.includes(am.email);
+                    return (
+                      <button
+                        key={am.email}
+                        type="button"
+                        disabled={savingSettings}
+                        onClick={() => {
+                          const current = workspaceSettings.allowedAmEmails;
+                          const next = current.includes(am.email)
+                            ? current.filter((x) => x !== am.email)
+                            : [...current, am.email];
+                          // If every ops manager is individually selected, normalize back to [] ("All AMs")
+                          const normalized =
+                            next.length >= opsManagers.length &&
+                            opsManagers.every((m) => next.includes(m.email))
+                              ? []
+                              : next;
+                          void handleUpdateWorkspaceSettings({ allowedAmEmails: normalized });
+                        }}
+                        className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          isExplicit
+                            ? "bg-sky-600 text-white"
+                            : "text-zinc-600 hover:bg-zinc-100"
+                        }`}
+                      >
+                        {am.name}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-zinc-700">
+                  <input
+                    type="checkbox"
+                    checked={workspaceSettings.allowAmUnclaim}
+                    disabled={savingSettings}
+                    onChange={(e) =>
+                      void handleUpdateWorkspaceSettings({
+                        allowAmUnclaim: e.target.checked,
+                      })
+                    }
+                    className="h-3.5 w-3.5 cursor-pointer accent-amber-600"
+                  />
+                  <span>Allow release/unclaim</span>
+                </label>
+              </>
+            )}
+          </div>
+        </div>
+      ) : unassignedLegacyProjects.length > 0 ? (
+        canChooseProjects ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200/90 bg-amber-50/60 px-4 py-3">
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-amber-950">
+                {unassignedLegacyProjects.length} unassigned studio project
+                {unassignedLegacyProjects.length === 1 ? "" : "s"} available to choose
+              </p>
+              <p className="mt-0.5 text-[11px] text-amber-900/80">
+                Pick the projects you manage in 1 step to add them to your Projects tab &amp; workspace.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowClaimModal(true)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-amber-700"
+            >
+              <span>Choose Your Projects ({unassignedLegacyProjects.length} available)</span>
+            </button>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-zinc-200 bg-zinc-50/80 px-4 py-2.5 text-[11px] text-zinc-600">
+            Project assignment is managed by Super Admin. Contact Super Admin if you need an existing project moved to your workspace.
+          </div>
+        )
+      ) : null}
+
       {/* Accessible Role-Scoped Main Tabs (WAI-ARIA roving tabindex + keyboard navigation) */}
       {(() => {
         const activeTabs = isSuperAdmin
@@ -2145,7 +2397,7 @@ export default function AdminWorkspacePage() {
 
         const activateTabById = (id: string) => {
           if (isSuperAdmin) {
-            setSuperTab(id as SuperTab);
+            setTabUrl(id as SuperTab);
           } else {
             setTabUrl(id as AmTab);
             if (id !== "projects") setProjectUrl("");
@@ -2232,6 +2484,10 @@ export default function AdminWorkspacePage() {
             accounts={accounts}
             workers={workers}
             lockedAssignerEmail={null}
+            externalAssignerFilter={amFilterUrl === "unassigned" ? "all" : amFilterUrl}
+            onExternalAssignerFilterChange={(next) => setAmFilterUrl(next)}
+            isSuperAdmin={isSuperAdmin}
+            actorName={currentProfile.name}
           />
         ) : !isSuperAdmin && amTab === "projects" ? (
           activeProject ? (
@@ -2274,10 +2530,13 @@ export default function AdminWorkspacePage() {
               accounts={myAccounts}
               unreadByProject={unreadByProject}
               unassignedProjectsCount={unassignedLegacyProjects.length}
+              canChooseProjects={canChooseProjects}
+              canUnclaimProjects={canUnclaimProjects}
               onOpenProject={(pid) => openProjectInline(pid)}
               onCreateProject={() => setProjectModalCtx({ editingProject: null })}
               onEditProject={(p) => setProjectModalCtx({ editingProject: p })}
               onDeleteProject={handleDeleteProject}
+              onReleaseProject={handleReleaseProject}
               onOpenClaimModal={() => setShowClaimModal(true)}
             />
           )
@@ -2300,51 +2559,81 @@ export default function AdminWorkspacePage() {
           />
         ) : (
           <div className="space-y-5">
-            {/* Super Admin ONLY: 1-Click Assign Unassigned Clients Strip */}
+            {/* Super Admin ONLY: 1-Click Assign Unassigned Clients & Projects Strip */}
             {isSuperAdmin && unassignedClientSuggestions.length > 0 && (
               <div className="rounded-2xl border border-amber-200/90 bg-amber-50/50 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-bold text-amber-950">
-                      Unassigned Clients &amp; Projects ({unassignedClientSuggestions.length})
+                      Unassigned Clients &amp; Projects ({unassignedProjects.length} project
+                      {unassignedProjects.length === 1 ? "" : "s"} · {unassignedClientSuggestions.length} group
+                      {unassignedClientSuggestions.length === 1 ? "" : "s"})
                     </p>
                     <p className="text-[11px] text-amber-900/80">
-                      Existing project clients not yet in any Account Manager workspace. Assign them in 1 click:
+                      Assign directly to an Account Manager in 1 click (reuses any existing matching account without creating duplicates):
                     </p>
                   </div>
+                  {unassignedClientSuggestions.length > 8 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllUnassigned((prev) => !prev)}
+                      className="cursor-pointer rounded-xl border border-amber-300 bg-white px-3 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/70"
+                    >
+                      {showAllUnassigned
+                        ? "Show fewer"
+                        : `Show all (${unassignedClientSuggestions.length})`}
+                    </button>
+                  )}
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {unassignedClientSuggestions.slice(0, 8).map((s) => (
-                    <div
-                      key={s.clientName}
-                      className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs shadow-2xs"
-                    >
-                      <div>
-                        <span className="font-semibold text-zinc-950">{s.clientName}</span>
-                        <span className="ml-1.5 font-code text-[10px] text-zinc-500">
-                          {s.projectIds.length} proj · {s.openTasksCount} open
-                        </span>
+                  {(showAllUnassigned
+                    ? unassignedClientSuggestions
+                    : unassignedClientSuggestions.slice(0, 8)
+                  ).map((s) => {
+                    const projectSummary =
+                      s.projectNames.length === 1 &&
+                      s.projectNames[0].trim().toLowerCase() === s.clientName.trim().toLowerCase()
+                        ? null
+                        : s.projectNames.slice(0, 2).join(", ") +
+                          (s.projectNames.length > 2 ? ` +${s.projectNames.length - 2}` : "");
+                    return (
+                      <div
+                        key={`${s.clientName}-${s.projectIds[0]}`}
+                        className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs shadow-2xs"
+                      >
+                        <div>
+                          <span className="font-semibold text-zinc-950">{s.clientName}</span>
+                          {projectSummary && (
+                            <span className="ml-1.5 text-[11px] text-zinc-500">
+                              ({projectSummary})
+                            </span>
+                          )}
+                          <span className="ml-1.5 font-code text-[10px] text-zinc-500">
+                            {s.projectIds.length} proj · {s.openTasksCount} open
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {opsManagers.map((am) => (
+                            <button
+                              key={am.email}
+                              type="button"
+                              onClick={() =>
+                                void handleQuickAssignUnassignedDirect(
+                                  s.clientName,
+                                  s.projectIds,
+                                  s.projectNames,
+                                  am.email,
+                                )
+                              }
+                              className="cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10.5px] font-semibold text-sky-800 transition-colors hover:bg-sky-600 hover:text-white"
+                            >
+                              Assign → {am.name}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1">
-                        {opsManagers.map((am) => (
-                          <button
-                            key={am.email}
-                            type="button"
-                            onClick={() =>
-                              void handleQuickAssignUnassignedClient(
-                                s.clientName,
-                                s.projectIds,
-                                am.email,
-                              )
-                            }
-                            className="cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10.5px] font-semibold text-sky-800 transition-colors hover:bg-sky-600 hover:text-white"
-                          >
-                            Assign → {am.name}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -2459,34 +2748,41 @@ export default function AdminWorkspacePage() {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-                  {unassignedProjects.map((p) => (
-                    <div key={p.id} className="ui-card flex flex-col justify-between p-4">
-                      <div>
-                        <p className="text-sm font-bold text-zinc-950">{p.name}</p>
-                        <p className="mt-0.5 text-xs text-zinc-500">
-                          {p.clientName || "No client label"} · {p.status || "active"}
-                        </p>
+                  {unassignedProjects.map((p) => {
+                    const displayClient = resolveDisplayClientLabel(p.clientName, p.name);
+                    return (
+                      <div key={p.id} className="ui-card flex flex-col justify-between p-4">
+                        <div>
+                          <p className="text-sm font-bold text-zinc-950">{p.name}</p>
+                          <p className="mt-0.5 text-xs text-zinc-500">
+                            {displayClient.toLowerCase() !== p.name.trim().toLowerCase()
+                              ? `${displayClient} · `
+                              : ""}
+                            {p.status || "active"}
+                          </p>
+                        </div>
+                        <div className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-3">
+                          {opsManagers.map((am) => (
+                            <button
+                              key={am.email}
+                              type="button"
+                              onClick={() =>
+                                void handleQuickAssignUnassignedDirect(
+                                  displayClient,
+                                  [p.id],
+                                  [p.name],
+                                  am.email,
+                                )
+                              }
+                              className="cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-semibold text-sky-800 transition-colors hover:bg-sky-600 hover:text-white"
+                            >
+                              Assign → {am.name}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <div className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-3">
-                        {opsManagers.map((am) => (
-                          <button
-                            key={am.email}
-                            type="button"
-                            onClick={() =>
-                              void handleQuickAssignUnassignedClient(
-                                p.clientName || p.name,
-                                [p.id],
-                                am.email,
-                              )
-                            }
-                            className="cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-semibold text-sky-800 transition-colors hover:bg-sky-600 hover:text-white"
-                          >
-                            Assign to {am.name}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )
             ) : visibleAccounts.length === 0 ? (
@@ -2598,12 +2894,13 @@ export default function AdminWorkspacePage() {
         />
       )}
 
-      {/* Claim Unassigned Legacy Projects Modal (Account Manager ONLY) */}
-      {showClaimModal && !isSuperAdmin && authUser && (
+      {/* Choose Unassigned Projects Modal (Account Manager ONLY, gated by settings/workspace) */}
+      {showClaimModal && !isSuperAdmin && canChooseProjects && authUser && (
         <ClaimUnassignedProjectsModal
           unassignedProjects={unassignedLegacyProjects}
           tasks={tasks}
           myAccounts={myAccounts}
+          currentUid={authUser.uid}
           currentEmail={currentEmail}
           currentName={currentProfile.name}
           onClose={() => setShowClaimModal(false)}

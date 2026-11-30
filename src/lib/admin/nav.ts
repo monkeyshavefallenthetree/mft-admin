@@ -201,7 +201,7 @@ export const NAV_GROUPS: NavGroup[] = [
     title: "Work",
     items: [
       { label: "My Workspace", href: "/admin/workspace", icon: ICONS.workspace, description: "Your accounts, projects & task directives", roles: ["super_admin", "ops_admin"] },
-      { label: "Projects", href: "/admin/projects", icon: ICONS.projects, description: "Client projects, boards & calendars", badge: "unreadChats", roles: ["super_admin"] },
+      { label: "Projects", href: "/admin/projects", icon: ICONS.projects, description: "Client projects, boards & calendars", badge: "unreadChats", roles: ["super_admin", "ops_admin"] },
       { label: "Tasks", href: "/admin/tasks", icon: ICONS.tasks, description: "All task directives across projects", badge: "pendingApprovals", roles: ["super_admin"] },
     ],
   },
@@ -256,8 +256,8 @@ export function isPathAllowedForRole(pathname: string, role: AdminRole): boolean
 
 /**
  * Translates deep links cleanly into role-permitted destinations.
- * Account Managers (`ops_admin`) stay strictly inside `/admin/workspace` so
- * project/task notifications & AI links open the right embedded tab directly.
+ * Account Managers (`ops_admin`) can access `/admin/workspace` and their scoped `/admin/projects`,
+ * while `/admin/tasks` links route into `/admin/workspace?tab=tasks`.
  */
 export function resolveHrefForRole(href: string, role: AdminRole): string {
   const defaultHref = getAdminRoleMeta(role).defaultHref;
@@ -266,16 +266,8 @@ export function resolveHrefForRole(href: string, role: AdminRole): string {
   const pathname = rawPath.replace(/\/+$/, "") || "/";
 
   if (role === "ops_admin") {
-    if (pathname === "/admin/workspace") return href;
+    if (pathname === "/admin/workspace" || pathname === "/admin/projects") return href;
     const params = new URLSearchParams(rawQuery);
-    if (pathname === "/admin/projects") {
-      const next = new URLSearchParams();
-      next.set("tab", "projects");
-      if (params.get("project")) next.set("project", params.get("project")!);
-      if (params.get("view")) next.set("view", params.get("view")!);
-      if (params.get("new")) next.set("new", params.get("new")!);
-      return `/admin/workspace?${next.toString()}`;
-    }
     if (pathname === "/admin/tasks") {
       const next = new URLSearchParams();
       next.set("tab", "tasks");

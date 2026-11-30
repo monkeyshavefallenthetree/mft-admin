@@ -441,11 +441,11 @@ await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips
   assert.match(localHrAttempt.reply, /ops_admin|restricted/i);
   assert.equal(localHrAttempt.draft, null);
 
-  // Action & draft sanitizers allow ONLY /admin/workspace hrefs for ops_admin
+  // Action & draft sanitizers allow ONLY /admin/workspace & scoped /admin/projects hrefs for ops_admin
   const filteredActions = adminAiLocal.sanitizeAdminAiActions(
     [
       { label: "Workspace Projects", href: "/admin/workspace?tab=projects" },
-      { label: "Studio Projects", href: "/admin/projects" },
+      { label: "My Projects", href: "/admin/projects" },
       { label: "Studio Tasks", href: "/admin/tasks" },
       { label: "Submissions", href: "/admin/submissions" },
       { label: "Client Portal", href: "/admin/client-portal" },
@@ -457,7 +457,7 @@ await test("ops_admin is strictly isolated to OWN accounts/projects/tasks, skips
   );
   assert.deepEqual(
     filteredActions.map((a) => a.href),
-    ["/admin/workspace?tab=projects"],
+    ["/admin/workspace?tab=projects", "/admin/projects"],
   );
   assert.equal(
     adminAiLocal.sanitizeAdminAiDraft(

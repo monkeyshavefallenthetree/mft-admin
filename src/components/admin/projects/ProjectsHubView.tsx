@@ -13,6 +13,12 @@ interface Props {
   workers: Worker[];
   workspaceAccounts?: WorkspaceAccount[];
   unreadByProject: Map<string, number>;
+  isSuperAdmin?: boolean;
+  canChooseProjects?: boolean;
+  canUnclaimProjects?: boolean;
+  unassignedProjectsCount?: number;
+  onOpenChooseProjects?: () => void;
+  onReleaseProject?: (project: Project) => void;
   onSelectProject: (projectId: string) => void;
   onOpenProjectChat?: (project: Project) => void;
   onOpenCreateProject: () => void;
@@ -30,6 +36,12 @@ export default function ProjectsHubView({
   workers,
   workspaceAccounts = [],
   unreadByProject,
+  isSuperAdmin = true,
+  canChooseProjects = false,
+  canUnclaimProjects = false,
+  unassignedProjectsCount = 0,
+  onOpenChooseProjects,
+  onReleaseProject,
   onSelectProject,
   onOpenProjectChat,
   onOpenCreateProject,
@@ -173,7 +185,7 @@ export default function ProjectsHubView({
       if (filterTab === "needs-approval" && !projectsNeedingApproval.has(p.id)) return false;
       if (filterTab === "unread" && !projectsWithUnread.has(p.id)) return false;
       if (clientFilter !== "all" && (p.clientName || "").trim() !== clientFilter) return false;
-      if (amFilter !== "all") {
+      if (isSuperAdmin && amFilter !== "all") {
         const am = getProjectAm(p);
         if (amFilter === "unassigned" && am) return false;
         if (amFilter !== "unassigned" && am?.email !== amFilter) return false;
@@ -217,6 +229,7 @@ export default function ProjectsHubView({
     search,
     filterTab,
     clientFilter,
+    isSuperAdmin,
     amFilter,
     sortField,
     sortDir,
@@ -253,7 +266,20 @@ export default function ProjectsHubView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {!isSuperAdmin && canChooseProjects && unassignedProjectsCount > 0 && onOpenChooseProjects && (
+            <button
+              type="button"
+              id="btn-choose-your-projects"
+              onClick={onOpenChooseProjects}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900 shadow-2xs transition-colors hover:bg-amber-100"
+            >
+              <span>Choose Your Projects</span>
+              <span className="rounded-full bg-amber-600 px-1.5 py-[1px] font-code text-[10px] font-bold text-white">
+                {unassignedProjectsCount} available
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowAnalytics((v) => !v)}
@@ -278,6 +304,13 @@ export default function ProjectsHubView({
           </button>
         </div>
       </div>
+
+      {/* Account Manager Locked Project Assignment Notice */}
+      {!isSuperAdmin && !canChooseProjects && unassignedProjectsCount > 0 && (
+        <div className="rounded-xl border border-zinc-200 bg-zinc-50/80 px-4 py-2.5 text-[11px] text-zinc-600">
+          Project assignment is managed by Super Admin. You see only the projects assigned to your workspace here.
+        </div>
+      )}
 
       {/* Interactive KPI Filter Ribbon */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -467,21 +500,23 @@ export default function ProjectsHubView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Account Manager Filter */}
-            <select
-              value={amFilter}
-              onChange={(e) => setAmFilter(e.target.value)}
-              aria-label="Filter by account manager"
-              className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:bg-white focus:outline-none cursor-pointer"
-            >
-              <option value="all">All Account Mgrs</option>
-              {amDirectory.map((am) => (
-                <option key={am.email} value={am.email}>
-                  AM: {am.name}
-                </option>
-              ))}
-              <option value="unassigned">Unassigned AM</option>
-            </select>
+            {/* Account Manager Filter (Super Admin ONLY — AMs are strictly scoped to own projects) */}
+            {isSuperAdmin && (
+              <select
+                value={amFilter}
+                onChange={(e) => setAmFilter(e.target.value)}
+                aria-label="Filter by account manager"
+                className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:bg-white focus:outline-none cursor-pointer"
+              >
+                <option value="all">All Account Mgrs</option>
+                {amDirectory.map((am) => (
+                  <option key={am.email} value={am.email}>
+                    AM: {am.name}
+                  </option>
+                ))}
+                <option value="unassigned">Unassigned AM</option>
+              </select>
+            )}
 
             {/* Client Filter */}
             {uniqueClients.length > 0 && (
@@ -616,25 +651,51 @@ export default function ProjectsHubView({
             </svg>
           </div>
           <p className="text-sm font-semibold text-zinc-900">
-            {filterTab === "needs-approval" ? "No projects with pending approvals" : "No projects match your current filters"}
+            {projects.length === 0
+              ? !isSuperAdmin
+                ? "No projects in your workspace yet"
+                : "No projects created yet"
+              : filterTab === "needs-approval"
+                ? "No projects with pending approvals"
+                : "No projects match your current filters"}
           </p>
           <p className="mt-1 text-xs text-zinc-500">
-            Try clearing your search query or switching back to all projects.
+            {projects.length === 0 && !isSuperAdmin
+              ? canChooseProjects && unassignedProjectsCount > 0
+                ? "Choose from available studio projects or create a new project to get started."
+                : "Project assignment is managed by Super Admin, or you can create a new project."
+              : "Try clearing your search query or switching back to all projects."}
           </p>
-          {(filterTab !== "all" || clientFilter !== "all" || amFilter !== "all" || search) && (
-            <button
-              type="button"
-              onClick={() => {
-                setFilterTab("all");
-                setClientFilter("all");
-                setAmFilter("all");
-                setSearch("");
-              }}
-              className="mt-4 brutal-btn"
-            >
-              Reset All Filters
-            </button>
-          )}
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            {!isSuperAdmin && canChooseProjects && unassignedProjectsCount > 0 && onOpenChooseProjects && (
+              <button
+                type="button"
+                onClick={onOpenChooseProjects}
+                className="cursor-pointer rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-amber-700"
+              >
+                Choose Your Projects ({unassignedProjectsCount} available)
+              </button>
+            )}
+            {projects.length === 0 && (
+              <button type="button" onClick={onOpenCreateProject} className="brutal-btn">
+                + New Project
+              </button>
+            )}
+            {(filterTab !== "all" || clientFilter !== "all" || (isSuperAdmin && amFilter !== "all") || search) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterTab("all");
+                  setClientFilter("all");
+                  setAmFilter("all");
+                  setSearch("");
+                }}
+                className="brutal-btn"
+              >
+                Reset All Filters
+              </button>
+            )}
+          </div>
         </div>
       ) : hubView === "grid" ? (
         /* ─── Studio Grid View ─── */
@@ -840,6 +901,19 @@ export default function ProjectsHubView({
                         <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
                       </svg>
                     </button>
+                    {!isSuperAdmin && canUnclaimProjects && onReleaseProject && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onReleaseProject(p);
+                        }}
+                        className="px-2 py-1 text-[10.5px] font-semibold rounded-lg border border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100 transition-colors cursor-pointer"
+                        title="Release project back to unassigned"
+                      >
+                        Release
+                      </button>
+                    )}
                   </div>
                   <span className="font-semibold text-xs text-red-600 group-hover:translate-x-0.5 transition-transform inline-flex items-center gap-1">
                     Workspace →

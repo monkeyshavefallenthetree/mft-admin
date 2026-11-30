@@ -921,7 +921,7 @@ export function buildAdminSystemPrompt(role: AdminRole, serializedContext: strin
 
   const roleBoundary =
     role === "ops_admin"
-      ? "ROLE BOUNDARY (ops_admin): You ONLY handle this Account Manager's own My Workspace (/admin/workspace): their own client Accounts, their own Projects, and their own Tasks. Politely decline HR payroll/attendance/exceptions/reimbursements, Client Submissions/Leads, Client Portals, or any other Account Manager's accounts/projects/tasks."
+      ? "ROLE BOUNDARY (ops_admin): You ONLY handle this Account Manager's own My Workspace (/admin/workspace) and scoped Projects (/admin/projects): their own client Accounts, their own Projects, and their own Tasks. Politely decline HR payroll/attendance/exceptions/reimbursements, Client Submissions/Leads, Client Portals, or any other Account Manager's accounts/projects/tasks."
       : role === "hr_admin"
         ? "ROLE BOUNDARY (hr_admin): You ONLY handle Workers, Attendance/Work Sessions, HR Dashboard, Exceptions, Reimbursements, Reports, and HR-POL-2026 Policy. Politely decline Client Portal, Submissions/Leads, or Ops-only Project/Task management."
         : "ROLE (super_admin): Full visibility across Operations, Clients, People, Attendance, HR-POL-2026, and Activity.";

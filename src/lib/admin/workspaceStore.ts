@@ -3,10 +3,12 @@
 import {
   addDoc,
   arrayRemove,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
   serverTimestamp,
+  setDoc,
   updateDoc,
   writeBatch,
 } from "firebase/firestore";
@@ -23,6 +25,12 @@ import {
   type WorkspaceAccountFormInput,
   type WorkspaceProjectLike,
 } from "./workspace";
+import {
+  WORKSPACE_SETTINGS_COLLECTION,
+  WORKSPACE_SETTINGS_DOC_ID,
+  normalizeWorkspaceSettings,
+  type WorkspaceSettings,
+} from "./workspaceSettings";
 
 export async function createWorkspaceAccount(
   input: WorkspaceAccountFormInput,
@@ -272,4 +280,264 @@ export async function deleteWorkspaceAccount(
     label: account.name,
     detail: `Removed from ${account.ownerName}'s workspace`,
   });
+}
+
+export async function saveWorkspaceSettings(
+  input: Pick<WorkspaceSettings, "allowAmChooseProjects" | "allowedAmEmails" | "allowAmUnclaim">,
+  actor: { email?: string | null; name?: string | null },
+): Promise<void> {
+  const norm = normalizeWorkspaceSettings(input);
+  const actorEmail = (actor.email ?? "").trim().toLowerCase() || null;
+  const actorName = (actor.name ?? "").trim() || (actorEmail ? getAccountManagerProfile(actorEmail).name : "Super Admin");
+
+  await setDoc(
+    doc(db, WORKSPACE_SETTINGS_COLLECTION, WORKSPACE_SETTINGS_DOC_ID),
+    {
+      allowAmChooseProjects: norm.allowAmChooseProjects,
+      allowedAmEmails: norm.allowedAmEmails,
+      allowAmUnclaim: norm.allowAmUnclaim,
+      updatedByEmail: actorEmail,
+      updatedByName: actorName,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  void logActivity({
+    action: "updated",
+    entity: "workspace",
+    entityId: WORKSPACE_SETTINGS_DOC_ID,
+    label: "Workspace Project Selection Settings",
+    detail: norm.allowAmChooseProjects
+      ? `Enabled (${norm.allowedAmEmails.length ? norm.allowedAmEmails.join(", ") : "All AMs"})${norm.allowAmUnclaim ? " · Unclaim ON" : ""}`
+      : "Locked to Super Admin",
+  });
+}
+
+/**
+ * Batch-claims one or more unassigned projects into an Account Manager's workspace,
+ * optionally linking them to an existing owned account OR auto-creating a new account.
+ */
+export async function claimProjectsForAm(params: {
+  projectIds: string[];
+  projectNames?: string[];
+  actor: { uid?: string | null; email: string; name?: string | null; isSuperAdmin?: boolean };
+  accountId?: string | null;
+  autoCreateAccountName?: string | null;
+  allAccounts?: WorkspaceAccount[];
+}): Promise<{ claimedCount: number; createdAccountId: string | null }> {
+  const cleanIds = Array.from(new Set(params.projectIds.filter(Boolean)));
+  if (cleanIds.length === 0) return { claimedCount: 0, createdAccountId: null };
+
+  const ownerEmail = params.actor.email.trim().toLowerCase();
+  const ownerName = getAccountManagerProfile(ownerEmail, params.actor.name).name;
+  let targetAccountId = (params.accountId ?? "").trim() || null;
+  let createdAccountId: string | null = null;
+
+  const autoName = (params.autoCreateAccountName ?? "").trim();
+  if (!targetAccountId && autoName) {
+    const payload = normalizeWorkspaceAccountInput(
+      {
+        name: autoName,
+        status: "active",
+        priority: "normal",
+        ownerEmail,
+        linkedProjectIds: cleanIds,
+      },
+      {
+        uid: params.actor.uid,
+        email: ownerEmail,
+        name: ownerName,
+        isSuperAdmin: Boolean(params.actor.isSuperAdmin),
+      },
+    );
+    const accRef = await addDoc(collection(db, WORKSPACE_ACCOUNTS_COLLECTION), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    targetAccountId = accRef.id;
+    createdAccountId = accRef.id;
+  }
+
+  // Commit in chunks (<= 400 ops) so large selections never exceed Firestore's 500-op batch limit.
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < cleanIds.length; i += CHUNK_SIZE) {
+    const slice = cleanIds.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const pid of slice) {
+      batch.update(doc(db, "projects", pid), {
+        accountId: targetAccountId,
+        accountManagerEmail: ownerEmail,
+        accountManagerName: ownerName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (targetAccountId && !createdAccountId && i === 0) {
+      batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, targetAccountId), {
+        linkedProjectIds: arrayUnion(...cleanIds),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  }
+
+  void logActivity({
+    action: "assigned",
+    entity: "project",
+    entityId: cleanIds[0],
+    label:
+      cleanIds.length === 1
+        ? params.projectNames?.[0] || cleanIds[0]
+        : `${cleanIds.length} projects claimed`,
+    detail: `Claimed by ${ownerName} (${ownerEmail})${autoName ? ` · new account "${autoName}"` : ""}`,
+  });
+
+  return { claimedCount: cleanIds.length, createdAccountId };
+}
+
+/**
+ * Releases an AM-owned project back to unassigned (permitted when `settings/workspace.allowAmUnclaim`
+ * is ON for the AM, or anytime by Super Admin), cleaning up `linkedProjectIds` on owned accounts.
+ */
+export async function releaseProjectFromAm(params: {
+  project: WorkspaceProjectLike;
+  actorName: string;
+  actorEmail: string;
+  ownedAccounts: WorkspaceAccount[];
+}): Promise<void> {
+  const { project, actorName, actorEmail, ownedAccounts } = params;
+  const batch = writeBatch(db);
+  batch.update(doc(db, "projects", project.id), {
+    accountId: null,
+    accountManagerEmail: null,
+    accountManagerName: null,
+    updatedAt: serverTimestamp(),
+  });
+
+  for (const acc of ownedAccounts) {
+    const hasLink =
+      acc.id === project.accountId ||
+      (Array.isArray(acc.linkedProjectIds) && acc.linkedProjectIds.includes(project.id));
+    if (hasLink) {
+      batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, acc.id), {
+        linkedProjectIds: arrayRemove(project.id),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  await batch.commit();
+
+  void logActivity({
+    action: "updated",
+    entity: "project",
+    entityId: project.id,
+    label: project.name,
+    detail: `Released back to unassigned by ${actorName} (${actorEmail})`,
+  });
+}
+
+/**
+ * Super Admin 1-click direct assignment of unassigned project(s) to an Account Manager.
+ * Reuses an existing matching workspaceAccount for that AM when one already matches `matchClientName`,
+ * otherwise stamps `accountManagerEmail`/`accountManagerName` directly without creating duplicate accounts.
+ */
+export async function assignProjectsDirectToAm(params: {
+  projectIds: string[];
+  projectNames?: string[];
+  targetOwnerEmail: string;
+  existingAccounts: WorkspaceAccount[];
+  matchClientName?: string | null;
+}): Promise<{ assignedCount: number; reusedAccountName: string | null }> {
+  const cleanIds = Array.from(new Set(params.projectIds.filter(Boolean)));
+  if (cleanIds.length === 0) return { assignedCount: 0, reusedAccountName: null };
+
+  const ownerEmail = params.targetOwnerEmail.trim().toLowerCase();
+  const ownerProfile = getAccountManagerProfile(ownerEmail);
+  const matchNameLower = (params.matchClientName ?? "").trim().toLowerCase();
+
+  const matchingAccount = matchNameLower
+    ? params.existingAccounts.find(
+        (a) =>
+          (a.ownerEmail || "").trim().toLowerCase() === ownerEmail &&
+          (a.name || "").trim().toLowerCase() === matchNameLower,
+      ) ?? null
+    : null;
+
+  const batch = writeBatch(db);
+  for (const pid of cleanIds) {
+    batch.update(doc(db, "projects", pid), {
+      accountId: matchingAccount?.id ?? null,
+      accountManagerEmail: ownerEmail,
+      accountManagerName: ownerProfile.name,
+      updatedAt: serverTimestamp(),
+    });
+  }
+  if (matchingAccount) {
+    batch.update(doc(db, WORKSPACE_ACCOUNTS_COLLECTION, matchingAccount.id), {
+      linkedProjectIds: arrayUnion(...cleanIds),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+
+  void logActivity({
+    action: "assigned",
+    entity: "project",
+    entityId: cleanIds[0],
+    label:
+      cleanIds.length === 1
+        ? params.projectNames?.[0] || cleanIds[0]
+        : `${cleanIds.length} projects`,
+    detail: `Assigned directly to ${ownerProfile.name} (${ownerEmail})${matchingAccount ? ` · linked to existing account "${matchingAccount.name}"` : ""}`,
+  });
+
+  return {
+    assignedCount: cleanIds.length,
+    reusedAccountName: matchingAccount?.name ?? null,
+  };
+}
+
+/**
+ * Super Admin batch attribution for legacy unrecorded tasks (`assignedByEmail` missing).
+ * Stamps `assignedByEmail`, `assignedByName`, `assignedByRole`, and `assignedAt` cleanly.
+ */
+export async function attributeLegacyTasks(params: {
+  assignments: Array<{
+    taskId: string;
+    targetEmail: string;
+    targetName: string;
+    targetRole: string;
+  }>;
+  actorName: string;
+}): Promise<number> {
+  if (params.assignments.length === 0) return 0;
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < params.assignments.length; i += CHUNK_SIZE) {
+    const slice = params.assignments.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const item of slice) {
+      const cleanEmail = item.targetEmail.trim().toLowerCase();
+      batch.update(doc(db, "tasks", item.taskId), {
+        assignedByEmail: cleanEmail,
+        assignedByName: item.targetName,
+        assignedByRole: item.targetRole,
+        assignedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  }
+
+  void logActivity({
+    action: "assigned",
+    entity: "task",
+    entityId: params.assignments[0].taskId,
+    label: `Attributed ${params.assignments.length} legacy task${params.assignments.length === 1 ? "" : "s"}`,
+    detail: `Updated by ${params.actorName}`,
+  });
+
+  return params.assignments.length;
 }

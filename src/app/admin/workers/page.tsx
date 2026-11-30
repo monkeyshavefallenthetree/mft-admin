@@ -23,6 +23,12 @@ import { logActivity } from "@/lib/admin/activity";
 import { downloadCsv } from "@/lib/admin/csv";
 import { bulkSetSystemStartDate } from "@/lib/admin/hrSettings";
 import { cairoYmd } from "@/lib/admin/cairoTime";
+import {
+  buildTaskCreateAttribution,
+  buildTaskReassignAttribution,
+  resolveTaskActor,
+  type TaskAssignmentHistoryEntry,
+} from "@/lib/admin/taskAttribution";
 import { useHrLang } from "@/lib/admin/hrI18n";
 import { BulkBar, BulkButton, EmptyState, PageHeader, SkeletonRows, STATE_ICONS } from "@/components/admin/ui/States";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
@@ -45,6 +51,7 @@ interface WorkerTask {
   photo?: string | null;
   assignedByEmail?: string | null;
   createdByEmail?: string | null;
+  assignmentHistory?: TaskAssignmentHistoryEntry[];
   createdAt?: { toDate?: () => Date } | Date | string | null;
 }
 
@@ -90,6 +97,8 @@ interface Worker {
 interface ProjectOption {
   id: string;
   name: string;
+  clientName?: string | null;
+  accountId?: string | null;
   accountManagerEmail?: string | null;
 }
 
@@ -263,6 +272,8 @@ export default function AdminWorkersPage() {
         list.push({
           id: d.id,
           name: data.name || "Untitled Project",
+          clientName: typeof data.clientName === "string" ? data.clientName : null,
+          accountId: typeof data.accountId === "string" ? data.accountId : null,
           accountManagerEmail:
             typeof data.accountManagerEmail === "string" ? data.accountManagerEmail : null,
         });
@@ -356,16 +367,15 @@ export default function AdminWorkersPage() {
 
     setSavingTask(true);
     try {
-      let projName = editTaskForm.projectName;
-      if (editTaskForm.projectId) {
-        const p = projects.find((x) => x.id === editTaskForm.projectId);
-        if (p) projName = p.name;
-      }
+      const matchedEditProject = editTaskForm.projectId
+        ? projects.find((x) => x.id === editTaskForm.projectId) ?? null
+        : null;
+      const projName = matchedEditProject?.name || editTaskForm.projectName;
 
       const assignedWorkerNames = editTaskForm.assignedWorkerIds
         .map((id) => {
           const w = workers.find((x) => x.id === id);
-          return w ? `${w.firstName} ${w.lastName}` : id;
+          return w ? `${w.firstName} ${w.lastName}`.trim() : id;
         })
         .join(", ");
 
@@ -373,6 +383,18 @@ export default function AdminWorkersPage() {
         editTaskForm.assignedWorkerIds.length === 1
           ? editTaskForm.assignedWorkerIds[0]
           : editTaskForm.assignedWorkerIds;
+
+      const actor = resolveTaskActor(auth.currentUser);
+      const reassignAttribution = buildTaskReassignAttribution({
+        actor,
+        prevAssignedTo: editingTask.assignedTo,
+        nextAssignedTo: assignedTo,
+        assignedWorkerName: assignedWorkerNames || "Unassigned",
+        prevHistory: editingTask.assignmentHistory,
+        existingAssignedByEmail: editingTask.assignedByEmail,
+        backfillIfMissing: true,
+        assignedAtValue: serverTimestamp(),
+      });
 
       const updatePayload: Record<string, unknown> = {
         title: editTaskForm.title.trim(),
@@ -384,8 +406,15 @@ export default function AdminWorkersPage() {
         assignedWorkerName: assignedWorkerNames,
         priority: editTaskForm.priority || "medium",
         status: editTaskForm.status || "assigned",
-        dueDate: editTaskForm.dueDate ? new Date(editTaskForm.dueDate) : null,
+        dueDate: editTaskForm.dueDate ? new Date(`${editTaskForm.dueDate}T12:00:00Z`) : null,
         photo: editTaskForm.photo.trim() || null,
+        ...(matchedEditProject?.accountId
+          ? {
+              accountId: matchedEditProject.accountId,
+              accountName: matchedEditProject.clientName || null,
+            }
+          : {}),
+        ...reassignAttribution,
         updatedAt: serverTimestamp(),
       };
 
@@ -402,8 +431,8 @@ export default function AdminWorkersPage() {
           isRead: false,
           createdAt: serverTimestamp(),
           sentAt: serverTimestamp(),
-          sentBy: "System",
-        });
+          sentBy: actor.name,
+        }).catch(() => {});
       }
 
       if (editTaskForm.assignedWorkerIds.length > 0) {
@@ -416,9 +445,6 @@ export default function AdminWorkersPage() {
         }).catch(() => {});
       }
 
-      const matchedEditProject = editTaskForm.projectId
-        ? projects.find((p) => p.id === editTaskForm.projectId) ?? null
-        : null;
       const editOwnerEmail = (
         matchedEditProject?.accountManagerEmail ||
         editingTask.assignedByEmail ||
@@ -646,13 +672,22 @@ export default function AdminWorkersPage() {
     e.preventDefault();
     if (!assignModalWorker) return;
 
-    let selectedProjectName = taskForm.projectName;
-    if (taskForm.projectId) {
-      const proj = projects.find((p) => p.id === taskForm.projectId);
-      if (proj) selectedProjectName = proj.name;
-    }
+    const matchedAssignProject = taskForm.projectId
+      ? projects.find((p) => p.id === taskForm.projectId) ?? null
+      : null;
+    const selectedProjectName = matchedAssignProject?.name || taskForm.projectName;
 
+    const actor = resolveTaskActor(auth.currentUser);
     const assignedWorkerFullName = `${assignModalWorker.firstName} ${assignModalWorker.lastName}`.trim();
+    const attribution = buildTaskCreateAttribution({
+      actor,
+      assignedTo: assignModalWorker.id,
+      assignedWorkerName: assignedWorkerFullName || "Assigned",
+      accountId: matchedAssignProject?.accountId ?? null,
+      accountName: matchedAssignProject?.clientName ?? null,
+      assignedAtValue: serverTimestamp(),
+    });
+
     const taskRef = await addDoc(collection(db, "tasks"), {
       title: taskForm.title,
       description: taskForm.description,
@@ -662,10 +697,10 @@ export default function AdminWorkersPage() {
       priority: taskForm.priority || "medium",
       assignedTo: assignModalWorker.id,
       assignedWorkerName: assignedWorkerFullName,
-      dueDate: taskForm.dueDate ? new Date(taskForm.dueDate) : null,
+      dueDate: taskForm.dueDate ? new Date(`${taskForm.dueDate}T12:00:00Z`) : null,
       status: "assigned",
+      ...attribution,
       createdAt: serverTimestamp(),
-      assignedAt: serverTimestamp(),
     });
 
     await addDoc(collection(db, "alerts"), {
@@ -677,8 +712,8 @@ export default function AdminWorkersPage() {
       isRead: false,
       createdAt: serverTimestamp(),
       sentAt: serverTimestamp(),
-      sentBy: "System",
-    });
+      sentBy: actor.name,
+    }).catch(() => {});
 
     void sendExpoPushToWorkers(db, {
       recipientUids: [assignModalWorker.id],
@@ -689,9 +724,6 @@ export default function AdminWorkersPage() {
       tab: "tasks",
     }).catch(() => {});
 
-    const matchedAssignProject = taskForm.projectId
-      ? projects.find((p) => p.id === taskForm.projectId) ?? null
-      : null;
     const assignOwnerEmail = (matchedAssignProject?.accountManagerEmail || "").trim().toLowerCase();
     const assignActorEmail = (auth.currentUser?.email || "").trim().toLowerCase();
     const assignNotifyTarget =

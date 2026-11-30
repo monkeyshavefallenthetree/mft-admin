@@ -27,6 +27,7 @@ export interface Worker {
   id: string;
   firstName: string;
   lastName: string;
+  email?: string | null;
   role?: string;
   department?: string;
   status: string;

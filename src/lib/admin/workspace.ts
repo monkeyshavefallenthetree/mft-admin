@@ -5,9 +5,10 @@ import {
   type AccountManagerProfile,
 } from "./nav";
 import {
-  getTaskAssignerKey,
-  getTaskAssignerLabel,
+  LEGACY_ASSIGNER_KEY,
+  resolveTaskAssigner,
   type TaskAttributionFields,
+  type WorkerIdentityLike,
 } from "./taskAttribution";
 
 export type WorkspaceAccountStatus = "active" | "onboarding" | "paused" | "archived";
@@ -115,6 +116,12 @@ export interface UnassignedClientSuggestion {
   projectIds: string[];
   projectNames: string[];
   openTasksCount: number;
+  projects: Array<{
+    id: string;
+    name: string;
+    clientName: string;
+    openTasksCount: number;
+  }>;
 }
 
 export interface TaskAssignerSummary {
@@ -122,6 +129,7 @@ export interface TaskAssignerSummary {
   email: string | null;
   name: string;
   role: string;
+  isLegacy?: boolean;
   count: number;
   openCount: number;
   pendingReviewCount: number;
@@ -315,11 +323,26 @@ export function isTaskOverdueYmd(task: WorkspaceTaskLike, todayYmd: string): boo
   return Boolean(due && due < todayYmd);
 }
 
+function hasReadableLabel(v: string | null | undefined): boolean {
+  const s = cleanStr(v);
+  return s.length > 0 && /[A-Za-z0-9\u0600-\u06FF]/.test(s);
+}
+
+export function resolveDisplayClientLabel(
+  clientName: string | null | undefined,
+  projectName: string | null | undefined,
+): string {
+  if (hasReadableLabel(clientName)) return cleanStr(clientName);
+  if (hasReadableLabel(projectName)) return cleanStr(projectName);
+  return cleanStr(projectName) || cleanStr(clientName) || "Untitled Project";
+}
+
 export function computeAmWorkloads(params: {
   accounts: WorkspaceAccount[];
   projects: WorkspaceProjectLike[];
   tasks: WorkspaceTaskLike[];
   todayYmd: string;
+  workers?: WorkerIdentityLike[] | null;
 }): {
   workloads: AccountManagerWorkload[];
   unassignedProjects: WorkspaceProjectLike[];
@@ -346,6 +369,12 @@ export function computeAmWorkloads(params: {
     (p) => !p.accountId && !cleanStr(p.accountManagerEmail) && !allLinkedProjectIds.has(p.id),
   );
 
+  // Pre-resolve canonical task assigners once across all tasks
+  const resolvedByTaskId = new Map<string, ReturnType<typeof resolveTaskAssigner>>();
+  for (const t of params.tasks) {
+    resolvedByTaskId.set(t.id, resolveTaskAssigner(t, params.workers));
+  }
+
   const workloads: AccountManagerWorkload[] = [];
   for (const profile of profileByEmail.values()) {
     const ownedAccounts = params.accounts.filter(
@@ -364,21 +393,27 @@ export function computeAmWorkloads(params: {
     }
 
     const accountIdSet = new Set(ownedAccounts.map((a) => a.id));
-    const accountTasks = params.tasks.filter(
-      (t) =>
-        (Boolean(t.accountId) && accountIdSet.has(String(t.accountId))) ||
-        (Boolean(t.projectId) && projectIdSet.has(String(t.projectId))),
-    );
-
-    const tasksAssignedByCount = params.tasks.filter(
-      (t) => cleanStr(t.assignedByEmail).toLowerCase() === profile.email,
-    ).length;
-
+    let tasksAssignedByCount = 0;
     let openTasksCount = 0;
     let pendingReviewCount = 0;
     let overdueTasksCount = 0;
     let completedTasksCount = 0;
-    for (const t of accountTasks) {
+
+    for (const t of params.tasks) {
+      const resolved = resolvedByTaskId.get(t.id);
+      const assignedByThisAm =
+        Boolean(resolved && !resolved.isLegacy) &&
+        (resolved!.key === profile.email || resolved!.email === profile.email);
+      if (assignedByThisAm) {
+        tasksAssignedByCount++;
+      }
+
+      const belongsToAm =
+        assignedByThisAm ||
+        (Boolean(t.accountId) && accountIdSet.has(String(t.accountId))) ||
+        (Boolean(t.projectId) && projectIdSet.has(String(t.projectId)));
+      if (!belongsToAm) continue;
+
       if (t.status === "completed") {
         completedTasksCount++;
       } else {
@@ -409,7 +444,6 @@ export function discoverUnassignedClients(
   projects: WorkspaceProjectLike[],
   tasks: WorkspaceTaskLike[],
 ): UnassignedClientSuggestion[] {
-  const existingNames = new Set(accounts.map((a) => cleanStr(a.name).toLowerCase()));
   const linkedProjectIds = new Set<string>();
   for (const acc of accounts) {
     for (const pid of acc.linkedProjectIds ?? []) linkedProjectIds.add(pid);
@@ -419,48 +453,59 @@ export function discoverUnassignedClients(
     (p) => !p.accountId && !cleanStr(p.accountManagerEmail) && !linkedProjectIds.has(p.id),
   );
 
-  const byClient = new Map<
-    string,
-    { clientName: string; projectIds: string[]; projectNames: string[]; openTasksCount: number }
-  >();
+  const byClient = new Map<string, UnassignedClientSuggestion>();
 
   for (const p of unassignedProjects) {
-    const label = cleanStr(p.clientName) || cleanStr(p.name);
+    const label = resolveDisplayClientLabel(p.clientName, p.name);
     if (!label) continue;
     const key = label.toLowerCase();
-    if (existingNames.has(key)) continue;
     const existing = byClient.get(key) ?? {
       clientName: label,
       projectIds: [],
       projectNames: [],
       openTasksCount: 0,
+      projects: [],
     };
+    const pOpenTasks = tasks.filter((t) => t.projectId === p.id && t.status !== "completed").length;
     existing.projectIds.push(p.id);
     existing.projectNames.push(p.name);
-    const pOpenTasks = tasks.filter((t) => t.projectId === p.id && t.status !== "completed").length;
     existing.openTasksCount += pOpenTasks;
+    existing.projects.push({
+      id: p.id,
+      name: cleanStr(p.name) || "Untitled Project",
+      clientName: hasReadableLabel(p.clientName) ? cleanStr(p.clientName) : "",
+      openTasksCount: pOpenTasks,
+    });
     byClient.set(key, existing);
   }
 
   return Array.from(byClient.values()).sort(
-    (a, b) => b.openTasksCount - a.openTasksCount || b.projectIds.length - a.projectIds.length || a.clientName.localeCompare(b.clientName),
+    (a, b) =>
+      b.openTasksCount - a.openTasksCount ||
+      b.projectIds.length - a.projectIds.length ||
+      a.clientName.localeCompare(b.clientName),
   );
 }
 
-export function summarizeTaskAssigners(tasks: WorkspaceTaskLike[]): TaskAssignerSummary[] {
+export function summarizeTaskAssigners(
+  tasks: WorkspaceTaskLike[],
+  workers?: WorkerIdentityLike[] | null,
+): TaskAssignerSummary[] {
   const map = new Map<string, TaskAssignerSummary>();
 
   for (const t of tasks) {
-    const key = getTaskAssignerKey(t);
-    const email = cleanStr(t.assignedByEmail || t.createdByEmail).toLowerCase() || null;
-    const name = getTaskAssignerLabel(t);
-    const role = cleanStr(t.assignedByRole || t.createdByRole) || (key === "legacy" ? "legacy" : "admin");
+    const resolved = resolveTaskAssigner(t, workers);
+    const key = resolved.key;
+    const email = resolved.email;
+    const name = resolved.label;
+    const role = resolved.role || (resolved.isLegacy ? "legacy" : "admin");
 
     const cur = map.get(key) ?? {
       key,
       email,
       name,
       role,
+      isLegacy: resolved.isLegacy,
       count: 0,
       openCount: 0,
       pendingReviewCount: 0,
@@ -476,8 +521,8 @@ export function summarizeTaskAssigners(tasks: WorkspaceTaskLike[]): TaskAssigner
   }
 
   return Array.from(map.values()).sort((a, b) => {
-    if (a.key === "legacy" && b.key !== "legacy") return 1;
-    if (b.key === "legacy" && a.key !== "legacy") return -1;
+    if (a.key === LEGACY_ASSIGNER_KEY && b.key !== LEGACY_ASSIGNER_KEY) return 1;
+    if (b.key === LEGACY_ASSIGNER_KEY && a.key !== LEGACY_ASSIGNER_KEY) return -1;
     return b.count - a.count || a.name.localeCompare(b.name);
   });
 }

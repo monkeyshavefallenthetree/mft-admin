@@ -120,10 +120,10 @@ export default function CommandPalette({
             {
               id: "att-my-chats",
               label: "Read unread project messages",
-              hint: "My Workspace → Projects",
+              hint: "Projects → My unread chats",
               icon: ICONS.projects,
               count: badges.unreadChats,
-              run: nav("/admin/workspace?tab=projects"),
+              run: nav("/admin/projects"),
             },
           ]
         : []),
@@ -227,11 +227,11 @@ export default function CommandPalette({
             {
               id: "ws-new-project",
               group: "Actions" as Group,
-              label: "Create new project in My Workspace",
-              hint: "My Workspace → My Projects",
+              label: "Create new project",
+              hint: "Projects → New project",
               icon: "M12 4v16m8-8H4",
               keywords: "add new project",
-              run: nav("/admin/workspace?tab=projects&new=1"),
+              run: nav("/admin/projects?new=1"),
             },
             {
               id: "ws-my-tasks",

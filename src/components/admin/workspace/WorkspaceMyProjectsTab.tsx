@@ -16,10 +16,13 @@ interface Props {
   accounts: WorkspaceAccount[];
   unreadByProject: Map<string, number>;
   unassignedProjectsCount: number;
+  canChooseProjects?: boolean;
+  canUnclaimProjects?: boolean;
   onOpenProject: (projectId: string) => void;
   onCreateProject: () => void;
   onEditProject: (project: Project) => void;
   onDeleteProject: (projectId: string) => Promise<void>;
+  onReleaseProject?: (project: Project) => Promise<void>;
   onOpenClaimModal: () => void;
 }
 
@@ -29,10 +32,13 @@ export default function WorkspaceMyProjectsTab({
   accounts,
   unreadByProject,
   unassignedProjectsCount,
+  canChooseProjects = true,
+  canUnclaimProjects = false,
   onOpenProject,
   onCreateProject,
   onEditProject,
   onDeleteProject,
+  onReleaseProject,
   onOpenClaimModal,
 }: Props) {
   const [search, setSearch] = useState("");
@@ -131,27 +137,33 @@ export default function WorkspaceMyProjectsTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            id="btn-claim-unassigned-projects"
-            onClick={onOpenClaimModal}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
-              unassignedProjectsCount > 0
-                ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
-                : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
-            }`}
-          >
-            <span>Claim Unassigned Projects</span>
-            <span
-              className={`rounded-full px-1.5 py-[1px] font-code text-[10px] font-bold ${
+          {canChooseProjects ? (
+            <button
+              type="button"
+              id="btn-claim-unassigned-projects"
+              onClick={onOpenClaimModal}
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
                 unassignedProjectsCount > 0
-                  ? "bg-amber-600 text-white"
-                  : "bg-zinc-100 text-zinc-500"
+                  ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
               }`}
             >
-              {unassignedProjectsCount}
+              <span>Choose Your Projects</span>
+              <span
+                className={`rounded-full px-1.5 py-[1px] font-code text-[10px] font-bold ${
+                  unassignedProjectsCount > 0
+                    ? "bg-amber-600 text-white"
+                    : "bg-zinc-100 text-zinc-500"
+                }`}
+              >
+                {unassignedProjectsCount}
+              </span>
+            </button>
+          ) : (
+            <span className="rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-[11px] font-medium text-zinc-500">
+              Project assignment is managed by Super Admin
             </span>
-          </button>
+          )}
 
           <button
             type="button"
@@ -170,19 +182,21 @@ export default function WorkspaceMyProjectsTab({
             {projects.length === 0 ? "No projects in your workspace yet" : "No projects match your filters"}
           </p>
           <p className="mt-1 text-xs text-zinc-500">
-            Create a new project directly inside your workspace or claim an unassigned legacy project.
+            {canChooseProjects
+              ? "Create a new project directly inside your workspace or choose from available studio projects."
+              : "Project assignment is managed by Super Admin, or you can create a new project below."}
           </p>
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <button type="button" onClick={onCreateProject} className="brutal-btn">
               + New Project
             </button>
-            {unassignedProjectsCount > 0 && (
+            {canChooseProjects && unassignedProjectsCount > 0 && (
               <button
                 type="button"
                 onClick={onOpenClaimModal}
                 className="cursor-pointer rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100"
               >
-                Claim Unassigned ({unassignedProjectsCount})
+                Choose Your Projects ({unassignedProjectsCount} available)
               </button>
             )}
           </div>
@@ -301,6 +315,15 @@ export default function WorkspaceMyProjectsTab({
                     >
                       Edit
                     </button>
+                    {canUnclaimProjects && onReleaseProject && (
+                      <button
+                        type="button"
+                        onClick={() => void onReleaseProject(p)}
+                        className="cursor-pointer rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-100"
+                      >
+                        Release
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void onDeleteProject(p.id)}
