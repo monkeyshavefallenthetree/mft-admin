@@ -77,7 +77,7 @@ export default function WorkspaceMyProjectsTab({
           .map((id) => accountById.get(id)?.name || "")
           .join(" ");
         return (
-          p.name.toLowerCase().includes(q) ||
+          (p.name || "").toLowerCase().includes(q) ||
           (p.clientName || "").toLowerCase().includes(q) ||
           (p.description || "").toLowerCase().includes(q) ||
           accNames.toLowerCase().includes(q)

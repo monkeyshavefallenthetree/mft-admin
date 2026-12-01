@@ -6,6 +6,8 @@ import { getProjectAmProfiles, type WorkspaceAccount } from "@/lib/admin/workspa
 import {
   getAssigneeIds,
   getProjectMemberIds,
+  getWorkerDisplayName,
+  getWorkerSortKey,
   parseDate,
   type Project,
   type TaskRow,
@@ -80,9 +82,9 @@ export default function WorkspaceProjectDetail({
 
   const approvedWorkers = useMemo(
     () =>
-      workers
-        .filter((w) => !w.status || w.status === "approved")
-        .sort((a, b) => a.firstName.localeCompare(b.firstName)),
+      (Array.isArray(workers) ? workers : [])
+        .filter((w) => w && (!w.status || w.status === "approved"))
+        .sort((a, b) => getWorkerSortKey(a).localeCompare(getWorkerSortKey(b))),
     [workers],
   );
 
@@ -323,7 +325,7 @@ export default function WorkspaceProjectDetail({
               <option value="">All Assignees</option>
               {approvedWorkers.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.firstName} {w.lastName}
+                  {getWorkerDisplayName(w)}
                 </option>
               ))}
             </select>

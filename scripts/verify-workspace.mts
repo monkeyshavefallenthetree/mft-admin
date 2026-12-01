@@ -45,6 +45,7 @@ const navMod = await import("../src/lib/admin/nav.ts");
 const attrMod = await import("../src/lib/admin/taskAttribution.ts");
 const wsMod = await import("../src/lib/admin/workspace.ts");
 const wsSettingsMod = await import("../src/lib/admin/workspaceSettings.ts");
+const projTypesMod = await import("../src/components/admin/projects/types.ts");
 
 let passed = 0;
 const failures: string[] = [];
@@ -1152,6 +1153,193 @@ await test("AM-2: Cross-AM lock-screen Web Push & adminNotifications privacy iso
       `${rel} must never broadcast unscoped ops_admin notifications`,
     );
   }
+});
+
+/* ─────────────────────────── [6] Round-13 Crash-Safety & Task Assigner Notifications ─────────────────────────── */
+console.log("\n[6] Round-13: Workspace Project Crash-Safety & Task Assigner Notifications");
+
+await test("crash-safety: getWorkerSortKey & getWorkerDisplayName never throw on missing/null/malformed worker names", () => {
+  const dirtyWorkers = [
+    { id: "w1", firstName: undefined, lastName: undefined, email: "zeta@mft.com" },
+    { id: "w2", firstName: null, lastName: "Ali", email: null },
+    { id: "w3", firstName: "Ahmed", lastName: "Hassan", email: "ahmed@mft.com" },
+    { id: "w4", firstName: 12345, lastName: {}, email: undefined },
+    { id: "w5" },
+  ] as unknown as Array<{ id: string; firstName?: string | null; lastName?: string | null; email?: string | null }>;
+
+  const sorted = [...dirtyWorkers].sort((a, b) =>
+    projTypesMod.getWorkerSortKey(a).localeCompare(projTypesMod.getWorkerSortKey(b)),
+  );
+  assert.equal(sorted.length, 5);
+  assert.equal(projTypesMod.getWorkerDisplayName(dirtyWorkers[2]), "Ahmed Hassan");
+  assert.equal(projTypesMod.getWorkerDisplayName(dirtyWorkers[0]), "zeta@mft.com");
+  assert.equal(projTypesMod.getWorkerDisplayName(dirtyWorkers[1]), "Ali");
+  assert.equal(projTypesMod.getWorkerDisplayName(dirtyWorkers[4]), "w5");
+  assert.equal(projTypesMod.getWorkerDisplayName(null, "Fallback"), "Fallback");
+});
+
+await test("crash-safety: parseDate handles Firestore Timestamps, serialized {seconds}, epoch ms, and never returns Invalid Date", () => {
+  const fromToDate = projTypesMod.parseDate({ toDate: () => new Date("2026-05-01T10:00:00Z") });
+  assert.ok(fromToDate instanceof Date && !Number.isNaN(fromToDate.getTime()));
+
+  const fromSeconds = projTypesMod.parseDate({ seconds: 1767225600, nanoseconds: 0 });
+  assert.ok(fromSeconds instanceof Date && fromSeconds.getUTCFullYear() === 2026);
+
+  const fromUnderscoreSeconds = projTypesMod.parseDate({ _seconds: 1767225600, _nanoseconds: 500_000_000 });
+  assert.ok(fromUnderscoreSeconds instanceof Date && fromUnderscoreSeconds.getUTCFullYear() === 2026);
+
+  const fromThrowingToDate = projTypesMod.parseDate({
+    toDate: () => {
+      throw new Error("corrupt timestamp");
+    },
+  });
+  assert.equal(fromThrowingToDate, null);
+
+  assert.equal(projTypesMod.parseDate("not-a-valid-date"), null);
+  assert.equal(projTypesMod.parseDate(new Date("invalid")), null);
+  assert.equal(projTypesMod.parseDate(Number.NaN), null);
+  assert.equal(projTypesMod.parseDate(null), null);
+  assert.equal(projTypesMod.parseDate(undefined), null);
+});
+
+await test("crash-safety: sanitizeSubtasks, getProjectAmProfiles, and resolveTaskAssigner tolerate corrupted/non-string Firestore values", () => {
+  const cleanSubs = projTypesMod.sanitizeSubtasks([
+    null,
+    undefined,
+    { id: 42, title: "Valid Step", completed: true },
+    { title: "   " },
+  ] as unknown as Parameters<typeof projTypesMod.sanitizeSubtasks>[0]);
+  assert.equal(cleanSubs.length, 1);
+  assert.equal(cleanSubs[0].title, "Valid Step");
+  assert.equal(cleanSubs[0].completed, true);
+
+  const profiles = wsMod.getProjectAmProfiles({
+    id: "p-corrupt",
+    name: null as unknown as string,
+    accountManagerEmail: 999 as unknown as string,
+    accountManagerEmails: [null, 42, "doaa@mft.com"] as unknown as string[],
+    accountId: {} as unknown as string,
+    accountIds: [null, undefined] as unknown as string[],
+  });
+  assert.equal(profiles.length, 1);
+  assert.equal(profiles[0].name, "Doaa");
+
+  const resolved = attrMod.resolveTaskAssigner({
+    assignedByName: 123 as unknown as string,
+    assignedByEmail: {} as unknown as string,
+    createdByEmail: "gloria@mft.com",
+  });
+  assert.equal(resolved.label, "Gloria");
+  assert.equal(resolved.isLegacy, false);
+});
+
+await test("crash-safety: /admin/error.tsx boundary exists and zero unguarded firstName.localeCompare remain in workspace views", () => {
+  const errBoundaryPath = path.join(rootDir, "src/app/admin/error.tsx");
+  assert.ok(fs.existsSync(errBoundaryPath), "src/app/admin/error.tsx must exist");
+  const errSrc = fs.readFileSync(errBoundaryPath, "utf8");
+  assert.match(errSrc, /"use client"/);
+  assert.match(errSrc, /reset\(\)/);
+  assert.match(errSrc, /\/admin\/workspace/);
+
+  for (const rel of [
+    "src/components/admin/workspace/WorkspaceProjectDetail.tsx",
+    "src/components/admin/workspace/WorkspaceMyTasksTab.tsx",
+    "src/components/admin/workspace/AccountDetailDrawer.tsx",
+    "src/components/admin/workspace/TaskAttributionLedger.tsx",
+  ]) {
+    const src = fs.readFileSync(path.join(rootDir, rel), "utf8");
+    assert.doesNotMatch(
+      src,
+      /a\.firstName\.localeCompare\(/,
+      `${rel} must never call unguarded a.firstName.localeCompare(...)`,
+    );
+  }
+});
+
+await test("formatTaskAssignAlertCopy always includes actorName in alertTitle, alertMessage, pushTitle, and pushBody across all actions", () => {
+  const actors = ["Doaa", "Gloria", "Super Admin"];
+  const actions: Array<"assigned" | "reassigned" | "updated" | "status" | "approved" | "rejected"> = [
+    "assigned",
+    "reassigned",
+    "updated",
+    "status",
+    "approved",
+    "rejected",
+  ];
+
+  for (const actorName of actors) {
+    for (const action of actions) {
+      const standard = attrMod.formatTaskAssignAlertCopy({
+        actorName,
+        taskTitle: "Design Eid Reel",
+        projectName: "Lumina Campaign",
+        action,
+      });
+      for (const field of [standard.alertTitle, standard.alertMessage, standard.pushTitle, standard.pushBody]) {
+        assert.ok(
+          field.includes(actorName),
+          `Expected "${field}" to include "${actorName}" for action="${action}"`,
+        );
+      }
+
+      const withCustom = attrMod.formatTaskAssignAlertCopy({
+        actorName,
+        taskTitle: "Design Eid Reel",
+        projectName: "Lumina Campaign",
+        customMessage: "Urgent before 5 PM",
+        action,
+      });
+      for (const field of [withCustom.alertTitle, withCustom.alertMessage, withCustom.pushTitle, withCustom.pushBody]) {
+        assert.ok(
+          field.includes(actorName),
+          `Expected custom-message "${field}" to still include "${actorName}" for action="${action}"`,
+        );
+      }
+      assert.ok(withCustom.alertMessage.includes("Urgent before 5 PM"));
+      assert.ok(withCustom.pushBody.includes("Urgent before 5 PM"));
+    }
+  }
+});
+
+await test("firestore.rules allows worker alerts creation for task_assigned alongside schedule while blocking penalty spoofing", () => {
+  const rules = fs.readFileSync(path.join(rootDir, "firestore.rules"), "utf8");
+  const alertsBlock = rules.match(/match \/alerts\/\{id\}\s*\{[\s\S]*?\n    \}/);
+  assert.ok(alertsBlock, "match /alerts/{id} rule block must exist");
+  const body = alertsBlock![0];
+  assert.match(body, /request\.resource\.data\.get\('type', ''\) in \['schedule', 'task_assigned'\]/);
+  assert.match(body, /request\.resource\.data\.get\('hasPenalty', false\) == false/);
+  assert.match(body, /!\('penaltyApplied' in request\.resource\.data\)/);
+});
+
+await test("all 6 admin task write sites + admin notification stack propagate & render assigning Account Manager", () => {
+  const writeSites = [
+    "src/app/admin/workspace/page.tsx",
+    "src/app/admin/projects/page.tsx",
+    "src/app/admin/tasks/page.tsx",
+    "src/app/admin/workers/page.tsx",
+    "src/components/admin/workspace/AccountDetailDrawer.tsx",
+    "src/components/admin/AdminAiDrawer.tsx",
+  ];
+  for (const rel of writeSites) {
+    const src = fs.readFileSync(path.join(rootDir, rel), "utf8");
+    assert.match(src, /formatTaskAssignAlertCopy\(/, `${rel} must use formatTaskAssignAlertCopy`);
+    assert.match(src, /type:\s*(?:"task_assigned"|assigneesChanged \? "task_assigned")/, `${rel} must write type: "task_assigned" alerts`);
+    assert.match(src, /assignedByName:/, `${rel} must stamp assignedByName on alerts & adminNotifications`);
+    assert.match(src, /assignedByEmail:/, `${rel} must stamp assignedByEmail on alerts & adminNotifications`);
+    assert.match(src, /assignedByRole:/, `${rel} must stamp assignedByRole on worker alerts`);
+  }
+
+  const adminNotif = fs.readFileSync(path.join(rootDir, "src/lib/adminNotifications.ts"), "utf8");
+  assert.match(adminNotif, /assignedByName\?: string \| null/);
+  assert.match(adminNotif, /assignedByEmail\?: string \| null/);
+
+  const notifCenter = fs.readFileSync(path.join(rootDir, "src/components/admin/NotificationCenter.tsx"), "utf8");
+  assert.match(notifCenter, /Assigned by \{assignerLabel\}/);
+  assert.match(notifCenter, /Assigned by \{t\.assignedByName\}/);
+
+  const badgesHook = fs.readFileSync(path.join(rootDir, "src/lib/admin/useAdminBadges.ts"), "utf8");
+  assert.match(badgesHook, /formatAdminNotificationBodyWithAssigner/);
+  assert.match(badgesHook, /Assigned by \$\{assigner\}/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

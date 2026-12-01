@@ -82,7 +82,9 @@ export default function AccountModalForm({
       : projects.filter((p) =>
           isProjectManagedByAm(p, cleanCurrentEmail, initialAccSet),
         );
-    const list = scoped.sort((a, b) => a.name.localeCompare(b.name));
+    const list = scoped.sort((a, b) =>
+      String(a.name ?? "").localeCompare(String(b.name ?? "")),
+    );
     if (!q) return list;
     return list.filter((p) => {
       const amNames = getProjectAmProfiles(p)
@@ -90,7 +92,7 @@ export default function AccountModalForm({
         .join(" ")
         .toLowerCase();
       return (
-        p.name.toLowerCase().includes(q) ||
+        (p.name || "").toLowerCase().includes(q) ||
         (p.clientName || "").toLowerCase().includes(q) ||
         amNames.includes(q)
       );

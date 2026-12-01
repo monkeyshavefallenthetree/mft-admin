@@ -45,17 +45,21 @@ export interface SubtaskItem {
   completed: boolean;
 }
 
-export function sanitizeSubtask(st: Partial<SubtaskItem>): SubtaskItem {
+export function sanitizeSubtask(st: Partial<SubtaskItem> | null | undefined): SubtaskItem {
+  const safe = st && typeof st === "object" ? st : {};
   const item: SubtaskItem = {
-    id: st.id || "st_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7),
-    title: (st.title || "").trim(),
-    completed: Boolean(st.completed),
+    id:
+      typeof safe.id === "string" && safe.id.trim()
+        ? safe.id
+        : "st_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7),
+    title: typeof safe.title === "string" ? safe.title.trim() : "",
+    completed: Boolean(safe.completed),
   };
-  const desc = (st.description || "").trim();
+  const desc = typeof safe.description === "string" ? safe.description.trim() : "";
   if (desc) {
     item.description = desc;
   }
-  const link = (st.link || "").trim();
+  const link = typeof safe.link === "string" ? safe.link.trim() : "";
   if (link) {
     item.link = link;
   }
@@ -64,7 +68,10 @@ export function sanitizeSubtask(st: Partial<SubtaskItem>): SubtaskItem {
 
 export function sanitizeSubtasks(list?: SubtaskItem[] | null): SubtaskItem[] {
   if (!Array.isArray(list)) return [];
-  return list.map(sanitizeSubtask);
+  return list
+    .filter((st) => st !== null && st !== undefined && typeof st === "object")
+    .map(sanitizeSubtask)
+    .filter((st) => st.title.length > 0);
 }
 
 export interface TaskRow {
@@ -180,37 +187,102 @@ export const PRIORITY_CONFIG: Record<
   },
 };
 
+export function getWorkerDisplayName(
+  w: Partial<Worker> & { fullName?: string | null; name?: string | null },
+  fallback = "Worker",
+): string {
+  const first = typeof w?.firstName === "string" ? w.firstName.trim() : "";
+  const last = typeof w?.lastName === "string" ? w.lastName.trim() : "";
+  const combined = `${first} ${last}`.trim();
+  if (combined) return combined;
+  if (typeof w?.fullName === "string" && w.fullName.trim()) return w.fullName.trim();
+  if (typeof w?.name === "string" && w.name.trim()) return w.name.trim();
+  if (typeof w?.email === "string" && w.email.trim()) return w.email.trim();
+  return typeof w?.id === "string" && w.id.trim() ? w.id : fallback;
+}
+
+export function getWorkerSortKey(
+  w: Partial<Worker> & { fullName?: string | null; name?: string | null },
+): string {
+  return getWorkerDisplayName(w, "");
+}
+
 export function getAssigneeIds(assignedTo: string | string[] | undefined | null): string[] {
   if (!assignedTo) return [];
-  if (Array.isArray(assignedTo)) return assignedTo.filter(Boolean);
-  if (typeof assignedTo === "string") return [assignedTo];
+  if (Array.isArray(assignedTo)) {
+    return assignedTo.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  }
+  if (typeof assignedTo === "string" && assignedTo.trim().length > 0) return [assignedTo];
   return [];
 }
 
-export function getProjectMemberIds(project: Project, projectTasks: TaskRow[]): string[] {
+export function getProjectMemberIds(
+  project: Project | null | undefined,
+  projectTasks: TaskRow[] | null | undefined,
+): string[] {
   const set = new Set<string>();
-  if (Array.isArray(project.memberIds)) {
+  if (Array.isArray(project?.memberIds)) {
     for (const id of project.memberIds) {
-      if (id) set.add(id);
+      if (typeof id === "string" && id.trim()) set.add(id);
     }
   }
-  for (const t of projectTasks) {
-    for (const id of getAssigneeIds(t.assignedTo)) {
-      if (id) set.add(id);
+  if (Array.isArray(projectTasks)) {
+    for (const t of projectTasks) {
+      for (const id of getAssigneeIds(t?.assignedTo)) {
+        if (id) set.add(id);
+      }
     }
   }
   return Array.from(set);
 }
 
 export function parseDate(val: unknown): Date | null {
-  if (!val) return null;
-  if (typeof (val as { toDate?: () => Date }).toDate === "function") {
-    return (val as { toDate: () => Date }).toDate();
+  if (val == null || val === "") return null;
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val;
   }
-  if (val instanceof Date) return val;
+  if (typeof val === "object") {
+    const rec = val as {
+      toDate?: () => Date;
+      seconds?: unknown;
+      nanoseconds?: unknown;
+      _seconds?: unknown;
+      _nanoseconds?: unknown;
+    };
+    if (typeof rec.toDate === "function") {
+      try {
+        const d = rec.toDate();
+        return d instanceof Date && !Number.isNaN(d.getTime()) ? d : null;
+      } catch {
+        return null;
+      }
+    }
+    const rawSec =
+      typeof rec.seconds === "number"
+        ? rec.seconds
+        : typeof rec._seconds === "number"
+          ? rec._seconds
+          : null;
+    if (rawSec !== null && Number.isFinite(rawSec)) {
+      const rawNs =
+        typeof rec.nanoseconds === "number"
+          ? rec.nanoseconds
+          : typeof rec._nanoseconds === "number"
+            ? rec._nanoseconds
+            : 0;
+      const d = new Date(rawSec * 1000 + Math.floor((Number.isFinite(rawNs) ? rawNs : 0) / 1_000_000));
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+    return null;
+  }
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return null;
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
   if (typeof val === "string") {
     const d = new Date(val);
-    return isNaN(d.getTime()) ? null : d;
+    return Number.isNaN(d.getTime()) ? null : d;
   }
   return null;
 }

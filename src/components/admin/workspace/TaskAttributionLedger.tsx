@@ -264,8 +264,12 @@ export default function TaskAttributionLedger({
   const approvedWorkers = useMemo(
     () =>
       workers
-        .filter((w) => !w.status || w.status === "approved")
-        .sort((a, b) => a.firstName.localeCompare(b.firstName)),
+        .filter((w) => w && (!w.status || w.status === "approved"))
+        .sort((a, b) =>
+          String(a.firstName ?? a.email ?? a.id ?? "").localeCompare(
+            String(b.firstName ?? b.email ?? b.id ?? ""),
+          ),
+        ),
     [workers],
   );
 

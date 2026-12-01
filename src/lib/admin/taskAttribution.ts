@@ -67,6 +67,10 @@ export interface ActorLikeUser {
 
 const MAX_ASSIGNMENT_HISTORY = 10;
 
+function strTrim(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+
 export function normalizeAssigneeIds(
   assignedTo: string | string[] | null | undefined,
 ): string[] {
@@ -78,7 +82,7 @@ export function normalizeAssigneeIds(
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
-    const clean = typeof item === "string" ? item.trim() : "";
+    const clean = strTrim(item);
     if (!clean || clean === "unassigned" || seen.has(clean)) continue;
     seen.add(clean);
     out.push(clean);
@@ -104,11 +108,11 @@ export function resolveTaskActor(
   explicitRole?: AdminRole | "worker" | null,
   claims?: Record<string, unknown> | null,
 ): TaskActor {
-  const email = (user?.email ?? "").trim().toLowerCase() || null;
-  const uid = (user?.uid ?? "").trim() || null;
+  const email = strTrim(user?.email).toLowerCase() || null;
+  const uid = strTrim(user?.uid) || null;
   const detectedAdminRole = resolveAdminRole(email, claims);
   const role: AdminRole | "worker" = explicitRole ?? detectedAdminRole ?? "worker";
-  const displayName = (user?.displayName ?? "").trim() || null;
+  const displayName = strTrim(user?.displayName) || null;
 
   const name =
     role === "worker"
@@ -116,6 +120,113 @@ export function resolveTaskActor(
       : getAccountManagerProfile(email, displayName, role).name;
 
   return { uid, email, name, role };
+}
+
+export type TaskAlertAction =
+  | "assigned"
+  | "reassigned"
+  | "updated"
+  | "status"
+  | "approved"
+  | "rejected";
+
+export interface FormatTaskAssignAlertCopyInput {
+  actorName: string;
+  taskTitle: string;
+  projectName?: string | null;
+  customMessage?: string | null;
+  action: TaskAlertAction;
+}
+
+export interface TaskAssignAlertCopy {
+  alertTitle: string;
+  alertMessage: string;
+  pushTitle: string;
+  pushBody: string;
+}
+
+/**
+ * Formats worker in-app alert & Expo/Web Push titles + bodies so the assigning
+ * Account Manager / Admin name (`Doaa`, `Gloria`, `Super Admin`) is ALWAYS explicitly visible,
+ * even when a custom notification message is provided.
+ */
+export function formatTaskAssignAlertCopy(
+  input: FormatTaskAssignAlertCopyInput,
+): TaskAssignAlertCopy {
+  const actor = strTrim(input.actorName) || "Admin";
+  const title = strTrim(input.taskTitle) || "Task";
+  const proj = strTrim(input.projectName);
+  const custom = strTrim(input.customMessage);
+  const projSuffix = proj ? ` (${proj})` : "";
+
+  switch (input.action) {
+    case "assigned": {
+      const body = custom
+        ? `${actor} assigned you "${title}"${projSuffix} — ${custom}`
+        : `${actor} assigned you "${title}"${projSuffix}`;
+      return {
+        alertTitle: `New Task · Assigned by ${actor}`,
+        alertMessage: body,
+        pushTitle: `New Task · Assigned by ${actor}`,
+        pushBody: body,
+      };
+    }
+    case "reassigned": {
+      const body = custom
+        ? `${actor} assigned you "${title}"${projSuffix} — ${custom}`
+        : `${actor} assigned you "${title}"${projSuffix}`;
+      return {
+        alertTitle: `Task Assigned by ${actor}`,
+        alertMessage: body,
+        pushTitle: `Task Assigned by ${actor}`,
+        pushBody: body,
+      };
+    }
+    case "updated": {
+      const body = custom
+        ? `${actor} updated "${title}"${projSuffix} — ${custom}`
+        : `${actor} updated "${title}"${projSuffix}`;
+      return {
+        alertTitle: `Task Updated by ${actor}`,
+        alertMessage: body,
+        pushTitle: `Task Updated by ${actor}`,
+        pushBody: body,
+      };
+    }
+    case "status": {
+      const body = custom
+        ? `${actor} updated "${title}"${projSuffix} — ${custom}`
+        : `${actor} updated status on "${title}"${projSuffix}`;
+      return {
+        alertTitle: `Task Status · ${actor}`,
+        alertMessage: body,
+        pushTitle: `Task Status · ${actor}`,
+        pushBody: body,
+      };
+    }
+    case "approved": {
+      const body = custom
+        ? `${actor} approved "${title}"${projSuffix} — ${custom}`
+        : `${actor} approved your task "${title}"${projSuffix}`;
+      return {
+        alertTitle: `Task Approved by ${actor}`,
+        alertMessage: body,
+        pushTitle: `Task Approved by ${actor}`,
+        pushBody: body,
+      };
+    }
+    case "rejected": {
+      const body = custom
+        ? `${actor} requested changes on "${title}"${projSuffix}: ${custom}`
+        : `${actor} requested changes on "${title}"${projSuffix}`;
+      return {
+        alertTitle: `Changes Requested by ${actor}`,
+        alertMessage: body,
+        pushTitle: `Changes Requested by ${actor}`,
+        pushBody: body,
+      };
+    }
+  }
 }
 
 export function buildTaskCreateAttribution(params: {
@@ -130,7 +241,7 @@ export function buildTaskCreateAttribution(params: {
   const workerIds = normalizeAssigneeIds(params.assignedTo);
   const iso = params.nowIso ?? new Date().toISOString();
   const assignedAt = params.assignedAtValue !== undefined ? params.assignedAtValue : iso;
-  const workerLabel = (params.assignedWorkerName || "").trim() || (workerIds.length ? "Assigned" : "Unassigned");
+  const workerLabel = strTrim(params.assignedWorkerName) || (workerIds.length ? "Assigned" : "Unassigned");
 
   const history: TaskAssignmentHistoryEntry[] =
     workerIds.length > 0
@@ -178,7 +289,7 @@ export function buildTaskReassignAttribution(params: {
 }): Partial<TaskAttributionFields> {
   const nextIds = normalizeAssigneeIds(params.nextAssignedTo);
   const missingExistingAssigner =
-    params.backfillIfMissing === true && !(params.existingAssignedByEmail ?? "").trim();
+    params.backfillIfMissing === true && !strTrim(params.existingAssignedByEmail);
   const changed =
     params.forceStamp === true ||
     missingExistingAssigner ||
@@ -196,7 +307,7 @@ export function buildTaskReassignAttribution(params: {
     assignedByName: params.actor.name,
     assignedByRole: params.actor.role,
     assignedWorkerIds: nextIds,
-    assignedWorkerName: (params.assignedWorkerName || "").trim() || (nextIds.length ? "Assigned" : "Unassigned"),
+    assignedWorkerName: strTrim(params.assignedWorkerName) || (nextIds.length ? "Assigned" : "Unassigned"),
     assignedAt: iso,
   };
   const assignmentHistory = [...existing, nextEntry].slice(-MAX_ASSIGNMENT_HISTORY);
@@ -212,8 +323,9 @@ export function buildTaskReassignAttribution(params: {
   };
 }
 
-function workerFullName(w: WorkerIdentityLike): string {
-  return `${(w.firstName ?? "").trim()} ${(w.lastName ?? "").trim()}`.trim();
+function workerFullName(w: WorkerIdentityLike | null | undefined): string {
+  if (!w) return "";
+  return `${strTrim(w.firstName)} ${strTrim(w.lastName)}`.trim();
 }
 
 function buildCanonicalAdminMaps() {
@@ -294,11 +406,11 @@ export function resolveTaskAssigner(
       };
     }
     const matchedWorker = workerList.find(
-      (w) => (w.email ?? "").trim().toLowerCase() === email,
+      (w) => strTrim(w?.email).toLowerCase() === email,
     );
     const label =
       (matchedWorker ? workerFullName(matchedWorker) : "") ||
-      fallbackName.trim() ||
+      strTrim(fallbackName) ||
       formatAdminDisplayName(email);
     return {
       key: email,
@@ -310,44 +422,44 @@ export function resolveTaskAssigner(
   };
 
   // 1. Primary: assignedByEmail
-  const assignedByEmail = (task.assignedByEmail ?? "").trim();
+  const assignedByEmail = strTrim(task.assignedByEmail);
   if (assignedByEmail) {
     return resolveByEmail(
       assignedByEmail,
-      (task.assignedByName ?? "").trim(),
-      (task.assignedByRole ?? "").trim() || null,
+      strTrim(task.assignedByName),
+      strTrim(task.assignedByRole) || null,
     );
   }
 
   // 2. Fallback: createdByEmail
-  const createdByEmail = (task.createdByEmail ?? "").trim();
+  const createdByEmail = strTrim(task.createdByEmail);
   if (createdByEmail) {
     return resolveByEmail(
       createdByEmail,
-      (task.createdByName ?? "").trim(),
-      (task.createdByRole ?? "").trim() || null,
+      strTrim(task.createdByName),
+      strTrim(task.createdByRole) || null,
     );
   }
 
   // 3. Fallback: assignedBy / createdBy UID matched against workers
   const uidCandidates = [
     {
-      uid: (task.assignedBy ?? "").trim(),
-      name: (task.assignedByName ?? "").trim(),
-      role: (task.assignedByRole ?? "").trim() || null,
+      uid: strTrim(task.assignedBy),
+      name: strTrim(task.assignedByName),
+      role: strTrim(task.assignedByRole) || null,
     },
     {
-      uid: (task.createdBy ?? "").trim(),
-      name: (task.createdByName ?? "").trim(),
-      role: (task.createdByRole ?? "").trim() || null,
+      uid: strTrim(task.createdBy),
+      name: strTrim(task.createdByName),
+      role: strTrim(task.createdByRole) || null,
     },
   ];
   for (const cand of uidCandidates) {
     if (!cand.uid) continue;
-    const matchedWorker = workerList.find((w) => w.id === cand.uid);
+    const matchedWorker = workerList.find((w) => w?.id === cand.uid);
     if (matchedWorker) {
       const wName = workerFullName(matchedWorker);
-      const wEmail = (matchedWorker.email ?? "").trim().toLowerCase();
+      const wEmail = strTrim(matchedWorker.email).toLowerCase();
       if (wEmail) {
         return resolveByEmail(wEmail, wName || cand.name, cand.role || "worker");
       }
@@ -364,12 +476,12 @@ export function resolveTaskAssigner(
   // 4. Fallback: assignedByName / createdByName matched against canonical admins or workers
   const nameCandidates = [
     {
-      name: (task.assignedByName ?? "").trim(),
-      role: (task.assignedByRole ?? "").trim() || null,
+      name: strTrim(task.assignedByName),
+      role: strTrim(task.assignedByRole) || null,
     },
     {
-      name: (task.createdByName ?? "").trim(),
-      role: (task.createdByRole ?? "").trim() || null,
+      name: strTrim(task.createdByName),
+      role: strTrim(task.createdByRole) || null,
     },
   ];
   for (const cand of nameCandidates) {
@@ -388,7 +500,7 @@ export function resolveTaskAssigner(
     const matchedWorker = workerList.find((w) => workerFullName(w).toLowerCase() === lower);
     if (matchedWorker) {
       const wName = workerFullName(matchedWorker);
-      const wEmail = (matchedWorker.email ?? "").trim().toLowerCase();
+      const wEmail = strTrim(matchedWorker.email).toLowerCase();
       if (wEmail) {
         return resolveByEmail(wEmail, wName || cand.name, cand.role || "worker");
       }
@@ -432,20 +544,20 @@ export function getTaskCreatorLabel(
   workers?: WorkerIdentityLike[] | null,
 ): string | null {
   if (!task) return null;
-  const createdEmail = (task.createdByEmail ?? "").trim().toLowerCase();
+  const createdEmail = strTrim(task.createdByEmail).toLowerCase();
   if (createdEmail) {
     const resolved = resolveTaskAssigner({ createdByEmail: createdEmail, createdByName: task.createdByName }, workers);
     return resolved.isLegacy ? null : resolved.label;
   }
-  const createdUid = (task.createdBy ?? "").trim();
+  const createdUid = strTrim(task.createdBy);
   if (createdUid && Array.isArray(workers)) {
-    const w = workers.find((x) => x.id === createdUid);
+    const w = workers.find((x) => x?.id === createdUid);
     if (w) {
       const full = workerFullName(w);
       if (full) return full;
     }
   }
-  const createdName = (task.createdByName ?? "").trim();
+  const createdName = strTrim(task.createdByName);
   if (createdName) return createdName;
   return null;
 }
@@ -459,8 +571,8 @@ export function hasDistinctCreator(
   if (!creator) return false;
   const assigner = getTaskAssignerLabel(task, "", workers);
   if (!assigner) return false;
-  const cEmail = (task.createdByEmail ?? "").trim().toLowerCase();
-  const aEmail = (task.assignedByEmail ?? "").trim().toLowerCase();
+  const cEmail = strTrim(task.createdByEmail).toLowerCase();
+  const aEmail = strTrim(task.assignedByEmail).toLowerCase();
   if (cEmail && aEmail) return cEmail !== aEmail;
   return creator.toLowerCase() !== assigner.toLowerCase();
 }

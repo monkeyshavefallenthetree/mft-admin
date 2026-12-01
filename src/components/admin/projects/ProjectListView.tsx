@@ -253,16 +253,16 @@ export default function ProjectListView({
                                 </span>
                               )}
 
-                              {task.subtasks && task.subtasks.length > 0 && (
+                              {Array.isArray(task.subtasks) && task.subtasks.length > 0 && (
                                 <span
                                   title="Checklist / Subtasks progress"
                                   className={`font-code text-[10px] px-1.5 py-0.2 rounded-md border font-semibold ${
-                                    task.subtasks.every((s) => s.completed)
+                                    task.subtasks.every((s) => Boolean(s?.completed))
                                       ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                                       : "bg-zinc-100 text-zinc-700 border-zinc-200"
                                   }`}
                                 >
-                                  ☑ {task.subtasks.filter((s) => s.completed).length}/{task.subtasks.length}
+                                  ☑ {task.subtasks.filter((s) => Boolean(s?.completed)).length}/{task.subtasks.length}
                                 </span>
                               )}
 
@@ -287,22 +287,26 @@ export default function ProjectListView({
                             <span className="text-[11px] text-zinc-400">Unassigned</span>
                           ) : (
                             <div className="flex items-center -space-x-1.5">
-                              {taskWorkers.slice(0, 3).map((w) => (
-                                <span
-                                  key={w.id}
-                                  title={`${w.firstName} ${w.lastName}`}
-                                  className="w-6 h-6 rounded-full bg-zinc-900 text-white text-[9px] font-bold flex items-center justify-center border-2 border-white uppercase shadow-2xs shrink-0"
-                                >
-                                  {w.firstName?.[0] || ""}{w.lastName?.[0] || ""}
-                                </span>
-                              ))}
+                              {taskWorkers.slice(0, 3).map((w) => {
+                                const wName = `${w.firstName || ""} ${w.lastName || ""}`.trim() || w.email || w.id || "Worker";
+                                const initials = `${(w.firstName || w.email || "W")[0] || ""}${w.lastName?.[0] || ""}`;
+                                return (
+                                  <span
+                                    key={w.id}
+                                    title={wName}
+                                    className="w-6 h-6 rounded-full bg-zinc-900 text-white text-[9px] font-bold flex items-center justify-center border-2 border-white uppercase shadow-2xs shrink-0"
+                                  >
+                                    {initials}
+                                  </span>
+                                );
+                              })}
                               {taskWorkers.length > 3 && (
                                 <span className="w-6 h-6 rounded-full bg-zinc-100 text-zinc-700 text-[9px] font-bold flex items-center justify-center border-2 border-white shrink-0">
                                   +{taskWorkers.length - 3}
                                 </span>
                               )}
                               <span className="text-xs text-zinc-700 font-medium truncate ml-2">
-                                {taskWorkers[0].firstName}
+                                {taskWorkers[0].firstName || taskWorkers[0].email || taskWorkers[0].id || "Worker"}
                                 {taskWorkers.length > 1 ? ` +${taskWorkers.length - 1}` : ""}
                               </span>
                             </div>

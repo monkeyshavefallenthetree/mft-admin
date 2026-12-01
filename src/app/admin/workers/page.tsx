@@ -26,7 +26,10 @@ import { cairoYmd } from "@/lib/admin/cairoTime";
 import {
   buildTaskCreateAttribution,
   buildTaskReassignAttribution,
+  didAssigneesChange,
+  formatTaskAssignAlertCopy,
   resolveTaskActor,
+  resolveTaskAssigner,
   type TaskAssignmentHistoryEntry,
 } from "@/lib/admin/taskAttribution";
 import { useHrLang } from "@/lib/admin/hrI18n";
@@ -420,13 +423,37 @@ export default function AdminWorkersPage() {
 
       await updateDoc(doc(db, "tasks", editingTask.id), updatePayload);
 
+      const assigneesChanged = didAssigneesChange(editingTask.assignedTo, assignedTo);
+      const editProjectName = matchedEditProject?.name || editTaskForm.projectName || editingTask.projectName || null;
+      const copy = formatTaskAssignAlertCopy({
+        actorName: actor.name,
+        taskTitle: editTaskForm.title.trim(),
+        projectName: editProjectName,
+        customMessage: editTaskForm.notificationMessage.trim() || null,
+        action: assigneesChanged ? "reassigned" : "updated",
+      });
+      const existingAssigner = resolveTaskAssigner(editingTask);
+      const effectiveAssignerName = assigneesChanged
+        ? actor.name
+        : existingAssigner.isLegacy
+          ? actor.name
+          : existingAssigner.label;
+      const effectiveAssignerEmail = assigneesChanged
+        ? actor.email
+        : existingAssigner.email || actor.email;
+
       for (const workerId of editTaskForm.assignedWorkerIds) {
         await addDoc(collection(db, "alerts"), {
           recipients: [workerId],
-          title: "Task Directive Updated",
-          message:
-            editTaskForm.notificationMessage.trim() || `Task directive updated: ${editTaskForm.title}`,
-          type: "schedule",
+          title: copy.alertTitle,
+          message: copy.alertMessage,
+          type: assigneesChanged ? "task_assigned" : "task",
+          taskId: editingTask.id,
+          projectId: editTaskForm.projectId || editingTask.projectId || null,
+          projectName: editProjectName,
+          assignedByName: effectiveAssignerName,
+          assignedByEmail: effectiveAssignerEmail,
+          assignedByRole: assigneesChanged ? actor.role : (existingAssigner.role ?? actor.role),
           priority: editTaskForm.priority || "medium",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -438,8 +465,8 @@ export default function AdminWorkersPage() {
       if (editTaskForm.assignedWorkerIds.length > 0) {
         void sendExpoPushToWorkers(db, {
           recipientUids: editTaskForm.assignedWorkerIds,
-          title: "Task Directive Updated",
-          body: editTaskForm.notificationMessage.trim() || `Task directive updated: ${editTaskForm.title}`,
+          title: copy.pushTitle,
+          body: copy.pushBody,
           taskId: editingTask.id,
           taskTitle: editTaskForm.title,
         }).catch(() => {});
@@ -465,12 +492,18 @@ export default function AdminWorkersPage() {
       void notifyAdmins(db, {
         ...editNotifyTarget,
         category: "task",
-        eventType: "task_updated",
-        title: `✏️ Task Updated: ${editTaskForm.title.trim()}`,
-        body: `${auth.currentUser?.email || "Admin"} updated "${editTaskForm.title.trim()}" (assigned to ${assignedWorkerNames}).`,
+        eventType: assigneesChanged ? "task_assigned" : "task_updated",
+        title: assigneesChanged
+          ? `📋 Task Assigned by ${actor.name}: ${editTaskForm.title.trim()}`
+          : `✏️ Task Updated by ${actor.name}: ${editTaskForm.title.trim()}`,
+        body: assigneesChanged
+          ? `${actor.name} assigned "${editTaskForm.title.trim()}" to ${assignedWorkerNames}.`
+          : `${actor.name} updated "${editTaskForm.title.trim()}" (assigned to ${assignedWorkerNames}).`,
         href: `/admin/tasks?task=${encodeURIComponent(editingTask.id)}`,
         actorUid: auth.currentUser?.uid,
-        actorName: auth.currentUser?.email || "Admin",
+        actorName: actor.name,
+        assignedByName: effectiveAssignerName,
+        assignedByEmail: effectiveAssignerEmail,
         taskId: editingTask.id,
         projectId: editTaskForm.projectId || undefined,
       });
@@ -703,11 +736,26 @@ export default function AdminWorkersPage() {
       createdAt: serverTimestamp(),
     });
 
+    const assignProjectName = matchedAssignProject?.name || taskForm.projectName || null;
+    const copy = formatTaskAssignAlertCopy({
+      actorName: actor.name,
+      taskTitle: taskForm.title,
+      projectName: assignProjectName,
+      customMessage: taskForm.notificationMessage || null,
+      action: "assigned",
+    });
+
     await addDoc(collection(db, "alerts"), {
       recipients: [assignModalWorker.id],
-      title: "New Task Assigned",
-      message: taskForm.notificationMessage || `You have been assigned to task: ${taskForm.title}`,
-      type: "schedule",
+      title: copy.alertTitle,
+      message: copy.alertMessage,
+      type: "task_assigned",
+      taskId: taskRef.id,
+      projectId: taskForm.projectId || null,
+      projectName: assignProjectName,
+      assignedByName: actor.name,
+      assignedByEmail: actor.email,
+      assignedByRole: actor.role,
       priority: taskForm.priority || "medium",
       isRead: false,
       createdAt: serverTimestamp(),
@@ -717,8 +765,8 @@ export default function AdminWorkersPage() {
 
     void sendExpoPushToWorkers(db, {
       recipientUids: [assignModalWorker.id],
-      title: "New Task Assigned 📋",
-      body: taskForm.notificationMessage || `You have been assigned to task: ${taskForm.title}`,
+      title: copy.pushTitle,
+      body: copy.pushBody,
       taskId: taskRef.id,
       taskTitle: taskForm.title,
       tab: "tasks",
@@ -738,11 +786,13 @@ export default function AdminWorkersPage() {
       ...assignNotifyTarget,
       category: "task",
       eventType: "task_created",
-      title: `📋 New Task Assigned: ${taskForm.title}`,
-      body: `${auth.currentUser?.email || "Admin"} assigned "${taskForm.title}" to ${assignedWorkerFullName}.`,
+      title: `📋 Task Assigned by ${actor.name}: ${taskForm.title}`,
+      body: `${actor.name} assigned "${taskForm.title}" to ${assignedWorkerFullName}.`,
       href: `/admin/tasks?task=${encodeURIComponent(taskRef.id)}`,
       actorUid: auth.currentUser?.uid,
-      actorName: auth.currentUser?.email || "Admin",
+      actorName: actor.name,
+      assignedByName: actor.name,
+      assignedByEmail: actor.email,
       taskId: taskRef.id,
       projectId: taskForm.projectId || undefined,
     });

@@ -433,6 +433,17 @@ export default function NotificationCenter({
     const meta = categoryMeta(ev);
     const ms = getAdminNotificationCreatedMs(ev);
     const rtl = isRtlText(ev.title) || isRtlText(ev.body);
+    const isTaskOrProject = ev.category === "task" || ev.category === "project";
+    const explicitAssigner = typeof ev.assignedByName === "string" ? ev.assignedByName.trim() : "";
+    const actorName = typeof ev.actorName === "string" ? ev.actorName.trim() : "";
+    const isAssignmentEvent =
+      ev.eventType === "task_created" || ev.eventType === "task_assigned";
+    const assignerLabel = explicitAssigner || (isAssignmentEvent ? actorName : "");
+    const showDistinctActor =
+      isTaskOrProject &&
+      Boolean(actorName) &&
+      (!assignerLabel || actorName.toLowerCase() !== assignerLabel.toLowerCase());
+
     return (
       <div
         key={ev.id}
@@ -487,6 +498,21 @@ export default function NotificationCenter({
             >
               {ev.body}
             </span>
+            {isTaskOrProject && (assignerLabel || showDistinctActor) && (
+              <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {assignerLabel && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-200/90 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                    Assigned by {assignerLabel}
+                  </span>
+                )}
+                {showDistinctActor && (
+                  <span className="inline-flex items-center rounded-full border border-zinc-200/80 bg-zinc-100/80 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-300">
+                    By {actorName}
+                  </span>
+                )}
+              </span>
+            )}
           </span>
         </button>
 
@@ -834,29 +860,62 @@ export default function NotificationCenter({
                       />
                     ) : (
                       <div>
-                        {alertRows.map((r) => (
-                          <Link
-                            key={r.key}
-                            href={r.href}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              onClose();
-                              onNavigate(r.href);
-                            }}
-                            className="flex items-center gap-3 border-b border-zinc-100/90 px-4 py-3 transition-colors hover:bg-zinc-50 dark:border-zinc-800/80 dark:hover:bg-zinc-800/50"
-                          >
-                            <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${ACTION_TONE[r.tone]}`}>
-                              <Svg d={r.icon} className="h-4 w-4" />
-                            </span>
-                            <span className="min-w-0 flex-1 text-[13px] font-medium text-zinc-800 dark:text-zinc-200">
-                              {r.label}
-                            </span>
-                            <span className="rounded-full bg-zinc-900 px-2 py-0.5 font-code text-[10.5px] font-bold text-white dark:bg-zinc-100 dark:text-zinc-950">
-                              {r.count}
-                            </span>
-                            <Svg d="M9 5l7 7-7 7" className="h-3.5 w-3.5 text-zinc-400" />
-                          </Link>
-                        ))}
+                        {alertRows.map((r) => {
+                          const pendingPreviews =
+                            r.key === "pendingApprovals"
+                              ? (badges.pendingApprovalTasksSummary ?? []).slice(0, 3)
+                              : [];
+                          return (
+                            <div
+                              key={r.key}
+                              className="border-b border-zinc-100/90 dark:border-zinc-800/80"
+                            >
+                              <Link
+                                href={r.href}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  onClose();
+                                  onNavigate(r.href);
+                                }}
+                                className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+                              >
+                                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${ACTION_TONE[r.tone]}`}>
+                                  <Svg d={r.icon} className="h-4 w-4" />
+                                </span>
+                                <span className="min-w-0 flex-1 text-[13px] font-medium text-zinc-800 dark:text-zinc-200">
+                                  {r.label}
+                                </span>
+                                <span className="rounded-full bg-zinc-900 px-2 py-0.5 font-code text-[10.5px] font-bold text-white dark:bg-zinc-100 dark:text-zinc-950">
+                                  {r.count}
+                                </span>
+                                <Svg d="M9 5l7 7-7 7" className="h-3.5 w-3.5 text-zinc-400" />
+                              </Link>
+                              {pendingPreviews.length > 0 && (
+                                <div className="space-y-1 bg-zinc-50/60 px-4 pb-2.5 pt-0.5 dark:bg-zinc-900/40">
+                                  {pendingPreviews.map((t) => (
+                                    <Link
+                                      key={t.id}
+                                      href={t.href}
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        onClose();
+                                        onNavigate(t.href);
+                                      }}
+                                      className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] text-zinc-700 transition-colors hover:bg-white dark:text-zinc-300 dark:hover:bg-zinc-800"
+                                    >
+                                      <span className="truncate font-medium">{t.title}</span>
+                                      {t.assignedByName && (
+                                        <span className="shrink-0 rounded-full border border-sky-200/90 bg-sky-50 px-2 py-0.5 text-[9.5px] font-semibold text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300">
+                                          Assigned by {t.assignedByName}
+                                        </span>
+                                      )}
+                                    </Link>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )
                   )}

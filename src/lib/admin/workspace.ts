@@ -164,8 +164,8 @@ export interface TaskAssignerSummary {
   completedCount: number;
 }
 
-function cleanStr(v: string | null | undefined): string {
-  return (v ?? "").trim();
+function cleanStr(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
 }
 
 function uniqueStrings(list: string[] | null | undefined, lowercase = false): string[] {

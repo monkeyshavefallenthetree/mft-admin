@@ -24,9 +24,11 @@ import { getAuth } from "firebase/auth";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
 import { resolveAdminRole } from "@/lib/admin/nav";
 import {
+  formatTaskAssignAlertCopy,
   getTaskAssignerLabel,
   getTaskCreatorLabel,
   hasDistinctCreator,
+  resolveTaskActor,
 } from "@/lib/admin/taskAttribution";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import LinkifiedText from "@/components/admin/ui/LinkifiedText";
@@ -109,8 +111,9 @@ export default function TaskDetailDrawer({
       const admin = getAuth().currentUser;
       const tokenRes = admin ? await admin.getIdTokenResult().catch(() => null) : null;
       const callerRole = resolveAdminRole(admin?.email, tokenRes?.claims);
+      const actor = resolveTaskActor(admin);
       const senderUid = admin?.uid ?? "admin";
-      const senderName = admin?.displayName || admin?.email || "Admin";
+      const senderName = actor.name;
 
       await sendTaskMessage(db, task.id, {
         text: chatInput,
@@ -167,7 +170,7 @@ export default function TaskDetailDrawer({
     const assignedWorkerNames = nextIds
       .map((id) => {
         const w = workers.find((x) => x.id === id);
-        return w ? `${w.firstName} ${w.lastName}` : id;
+        return w ? `${w.firstName || ""} ${w.lastName || ""}`.trim() || w.email || w.id : id;
       })
       .join(", ");
 
@@ -183,10 +186,18 @@ export default function TaskDetailDrawer({
     try {
       const recipientUids = getAssigneeIds(task.assignedTo);
       if (recipientUids.length > 0) {
+        const actor = resolveTaskActor(getAuth().currentUser);
+        const copy = formatTaskAssignAlertCopy({
+          actorName: actor.name,
+          taskTitle: task.title,
+          projectName,
+          customMessage: pushAlertInput.trim(),
+          action: "updated",
+        });
         await sendExpoPushToWorkers(db, {
           recipientUids,
-          title: `Update: ${task.title}`,
-          body: pushAlertInput.trim(),
+          title: copy.pushTitle,
+          body: copy.pushBody,
           taskId: task.id,
           taskTitle: task.title,
         });
@@ -303,10 +314,10 @@ export default function TaskDetailDrawer({
   };
 
   const assignedIds = getAssigneeIds(task.assignedTo);
-  const approvedWorkers = workers.filter((w) => w.status === "approved");
+  const approvedWorkers = (Array.isArray(workers) ? workers : []).filter((w) => w && w.status === "approved");
   const isPending = task.status === "pending-approval";
-  const subtasksList = task.subtasks || [];
-  const completedSubtasksCount = subtasksList.filter((s) => s.completed).length;
+  const subtasksList = Array.isArray(task.subtasks) ? task.subtasks.filter(Boolean) : [];
+  const completedSubtasksCount = subtasksList.filter((s) => Boolean(s?.completed)).length;
   const subtasksPercent = subtasksList.length > 0 ? Math.round((completedSubtasksCount / subtasksList.length) * 100) : 0;
 
   return (

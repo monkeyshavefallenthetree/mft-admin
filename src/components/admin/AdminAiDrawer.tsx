@@ -8,7 +8,11 @@ import { WORKSPACE_ACCOUNTS_COLLECTION } from "@/lib/admin/workspace";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
 import { confirmDialog, toast } from "@/lib/admin/feedback";
 import { logActivity } from "@/lib/admin/activity";
-import { buildTaskCreateAttribution, resolveTaskActor } from "@/lib/admin/taskAttribution";
+import {
+  buildTaskCreateAttribution,
+  formatTaskAssignAlertCopy,
+  resolveTaskActor,
+} from "@/lib/admin/taskAttribution";
 import { sanitizeSubtasks } from "@/components/admin/projects/types";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
@@ -309,15 +313,25 @@ async function executeCreateTaskFromDraft(params: {
 
   // Write real worker in-app `alerts` docs + Expo push notifications
   if (workerIds.length > 0) {
-    const alertTitle = chosenProject ? `New Task in ${chosenProject.name}` : "New Task Assigned";
-    const alertBody = `${actorName} assigned you: ${cleanTitle}`;
+    const copy = formatTaskAssignAlertCopy({
+      actorName,
+      taskTitle: cleanTitle,
+      projectName: chosenProject?.name ?? chosenAccount?.name ?? null,
+      action: "assigned",
+    });
     await Promise.all(
       workerIds.map((workerId) =>
         addDoc(collection(db, "alerts"), {
           recipients: [workerId],
-          title: alertTitle,
-          message: alertBody,
-          type: "schedule",
+          title: copy.alertTitle,
+          message: copy.alertMessage,
+          type: "task_assigned",
+          taskId: ref.id,
+          projectId: chosenProject?.id || null,
+          projectName: chosenProject?.name || chosenAccount?.name || null,
+          assignedByName: actorName,
+          assignedByEmail: actor.email,
+          assignedByRole: actor.role,
           priority: state.priority || "medium",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -329,8 +343,8 @@ async function executeCreateTaskFromDraft(params: {
 
     void sendExpoPushToWorkers(db, {
       recipientUids: workerIds,
-      title: alertTitle,
-      body: alertBody,
+      title: copy.pushTitle,
+      body: copy.pushBody,
       taskId: ref.id,
       taskTitle: cleanTitle,
     }).catch(() => {});
@@ -364,11 +378,13 @@ async function executeCreateTaskFromDraft(params: {
     ...notifyTarget,
     category: "task",
     eventType: "task_created",
-    title: `📋 New Task Created: ${cleanTitle}`,
+    title: `📋 Task Assigned by ${actorName}: ${cleanTitle}`,
     body: `${actorName} assigned "${cleanTitle}" to ${assignedWorkerName} via MFT Super AI.`,
     href: openHref,
     actorUid: currentAdmin?.uid,
     actorName,
+    assignedByName: actorName,
+    assignedByEmail: actor.email,
     taskId: ref.id,
     projectId: chosenProject?.id,
   });

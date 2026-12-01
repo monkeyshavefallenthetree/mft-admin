@@ -8,6 +8,8 @@ import {
   STATUS_CONFIG,
   formatSmartDate,
   getAssigneeIds,
+  getWorkerDisplayName,
+  getWorkerSortKey,
   parseDate,
   type Project,
   type TaskRow,
@@ -67,7 +69,7 @@ export default function WorkspaceMyTasksTab({
   const workerNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const w of workers) {
-      map.set(w.id, `${w.firstName} ${w.lastName}`.trim());
+      if (w?.id) map.set(w.id, getWorkerDisplayName(w));
     }
     return map;
   }, [workers]);
@@ -75,8 +77,8 @@ export default function WorkspaceMyTasksTab({
   const approvedWorkers = useMemo(
     () =>
       workers
-        .filter((w) => !w.status || w.status === "approved")
-        .sort((a, b) => a.firstName.localeCompare(b.firstName)),
+        .filter((w) => w && (!w.status || w.status === "approved"))
+        .sort((a, b) => getWorkerSortKey(a).localeCompare(getWorkerSortKey(b))),
     [workers],
   );
 

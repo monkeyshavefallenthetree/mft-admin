@@ -12,6 +12,7 @@ import { logActivity } from "@/lib/admin/activity";
 import { getAccountManagerDirectory, getAccountManagerProfile } from "@/lib/admin/nav";
 import {
   buildTaskCreateAttribution,
+  formatTaskAssignAlertCopy,
   getTaskAssignerLabel,
   resolveTaskActor,
 } from "@/lib/admin/taskAttribution";
@@ -27,6 +28,8 @@ import {
 import {
   STATUS_CONFIG,
   getAssigneeIds,
+  getWorkerDisplayName,
+  getWorkerSortKey,
   type Project,
   type TaskRow,
   type Worker,
@@ -80,12 +83,17 @@ export default function AccountDetailDrawer({
     [account.clientPortalId, portals],
   );
   const approvedWorkers = useMemo(
-    () => workers.filter((w) => !w.status || w.status === "approved").sort((a, b) => a.firstName.localeCompare(b.firstName)),
+    () =>
+      (Array.isArray(workers) ? workers : [])
+        .filter((w) => w && (!w.status || w.status === "approved"))
+        .sort((a, b) => getWorkerSortKey(a).localeCompare(getWorkerSortKey(b))),
     [workers],
   );
   const workerNameById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const w of workers) map.set(w.id, `${w.firstName} ${w.lastName}`.trim());
+    for (const w of Array.isArray(workers) ? workers : []) {
+      if (w?.id) map.set(w.id, getWorkerDisplayName(w, w.id));
+    }
     return map;
   }, [workers]);
 
@@ -165,12 +173,25 @@ export default function AccountDetailDrawer({
 
       const ref = await addDoc(collection(db, "tasks"), payload);
 
+      const copy = formatTaskAssignAlertCopy({
+        actorName: actor.name,
+        taskTitle: taskTitle.trim(),
+        projectName: selectedProj?.name || account.name,
+        action: "assigned",
+      });
+
       for (const workerId of selectedWorkerIds) {
         await addDoc(collection(db, "alerts"), {
           recipients: [workerId],
-          title: `New Task · ${account.name}`,
-          message: `${actor.name} assigned you: ${taskTitle.trim()}`,
-          type: "schedule",
+          title: copy.alertTitle,
+          message: copy.alertMessage,
+          type: "task_assigned",
+          taskId: ref.id,
+          projectId: selectedProj?.id || null,
+          projectName: selectedProj?.name || account.name || null,
+          assignedByName: actor.name,
+          assignedByEmail: actor.email,
+          assignedByRole: actor.role,
           priority: taskPriority || "medium",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -182,8 +203,8 @@ export default function AccountDetailDrawer({
       if (selectedWorkerIds.length > 0) {
         void sendExpoPushToWorkers(db, {
           recipientUids: selectedWorkerIds,
-          title: `New Task · ${account.name}`,
-          body: `${actor.name} assigned you: ${taskTitle.trim()}`,
+          title: copy.pushTitle,
+          body: copy.pushBody,
           taskId: ref.id,
           taskTitle: taskTitle.trim(),
         }).catch(() => {});
@@ -203,13 +224,15 @@ export default function AccountDetailDrawer({
         ...notifyTarget,
         category: "task",
         eventType: "task_created",
-        title: `New Task (${account.name}): ${taskTitle.trim()}`,
+        title: `Task Assigned by ${actor.name} (${account.name}): ${taskTitle.trim()}`,
         body: `${actor.name} assigned "${taskTitle.trim()}" to ${assignedWorkerNames || "Unassigned"}.`,
         href: !isSuperAdmin
           ? `/admin/workspace?tab=tasks&task=${encodeURIComponent(ref.id)}`
           : `/admin/tasks?task=${encodeURIComponent(ref.id)}`,
         actorUid: currentUser?.uid,
         actorName: actor.name,
+        assignedByName: actor.name,
+        assignedByEmail: actor.email,
         taskId: ref.id,
         projectId: selectedProj?.id,
       });
@@ -389,9 +412,9 @@ export default function AccountDetailDrawer({
             </div>
 
             {/* Services, Contact & Notes */}
-            {(account.services?.length || account.contactPhone || account.contactEmail || account.notes || (isSuperAdmin && linkedPortal)) && (
+            {((Array.isArray(account.services) && account.services.length > 0) || account.contactPhone || account.contactEmail || account.notes || (isSuperAdmin && linkedPortal)) && (
               <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-white p-4">
-                {account.services && account.services.length > 0 && (
+                {Array.isArray(account.services) && account.services.length > 0 && (
                   <div>
                     <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                       Services

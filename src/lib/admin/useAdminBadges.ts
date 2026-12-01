@@ -19,12 +19,45 @@ import {
 } from "@/lib/admin/nav";
 import { toast } from "@/lib/admin/feedback";
 import { initSoundUnlock, playAdminSound } from "@/lib/admin/sound";
+import { resolveTaskAssigner } from "@/lib/admin/taskAttribution";
+
+export interface PendingApprovalTaskPreview {
+  id: string;
+  title: string;
+  assignedByName: string | null;
+  href: string;
+}
 
 export type AdminBadges = Record<BadgeKey, number> & {
   chatNotifications: ChatNotification[];
   adminNotifications: AdminNotificationDoc[];
   unreadAdminNotifs: number;
+  pendingApprovalTasksSummary?: PendingApprovalTaskPreview[];
 };
+
+function formatAdminNotificationBodyWithAssigner(item: AdminNotificationDoc): string {
+  const baseBody = (item.body || "").trim();
+  const titleLower = (item.title || "").toLowerCase();
+  const bodyLower = baseBody.toLowerCase();
+  const assigner = typeof item.assignedByName === "string" ? item.assignedByName.trim() : "";
+  if (assigner) {
+    const lower = assigner.toLowerCase();
+    if (!titleLower.includes(lower) && !bodyLower.includes(lower)) {
+      return baseBody ? `${baseBody} · Assigned by ${assigner}` : `Assigned by ${assigner}`;
+    }
+    return baseBody;
+  }
+  if (item.category === "task" || item.category === "project") {
+    const actor = typeof item.actorName === "string" ? item.actorName.trim() : "";
+    if (actor) {
+      const lower = actor.toLowerCase();
+      if (!titleLower.includes(lower) && !bodyLower.includes(lower)) {
+        return baseBody ? `${baseBody} · By ${actor}` : `By ${actor}`;
+      }
+    }
+  }
+  return baseBody;
+}
 
 const DEFAULT_VAPID_PUBLIC_KEY =
   process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
@@ -71,6 +104,7 @@ const EMPTY: AdminBadges = {
   chatNotifications: [],
   adminNotifications: [],
   unreadAdminNotifs: 0,
+  pendingApprovalTasksSummary: [],
 };
 
 const DESKTOP_KEY = "mft.desktopNotify";
@@ -459,11 +493,13 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
     let latestChatsFromCache = true;
     let latestTasksSnapDocs: Array<{
       id: string;
+      title: string;
       status: string;
       projectId: string;
       accountId: string;
       createdByEmail: string;
       assignedByEmail: string;
+      assignedByName: string | null;
     }> = [];
     let latestProjectsSnapDocs: Array<{
       id: string;
@@ -501,13 +537,29 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
 
       ownedTaskIds.clear();
       let pendingApprovalsCount = 0;
+      const pendingSummary: PendingApprovalTaskPreview[] = [];
       for (const t of latestTasksSnapDocs) {
         if (taskOwnedByAm(t)) {
           ownedTaskIds.add(t.id);
-          if (t.status === "pending-approval") pendingApprovalsCount += 1;
+          if (t.status === "pending-approval") {
+            pendingApprovalsCount += 1;
+            if (pendingSummary.length < 5) {
+              pendingSummary.push({
+                id: t.id,
+                title: t.title || "Untitled task",
+                assignedByName: t.assignedByName,
+                href: `/admin/workspace?tab=tasks&task=${encodeURIComponent(t.id)}`,
+              });
+            }
+          }
         }
       }
-      track("pendingApprovals", pendingApprovalsCount, undefined, latestTasksFromCache);
+      track(
+        "pendingApprovals",
+        pendingApprovalsCount,
+        { pendingApprovalTasksSummary: pendingSummary },
+        latestTasksFromCache,
+      );
 
       const scopedChats = latestRawChats.filter((n) => {
         const nAny = n as ChatNotification & { projectId?: string };
@@ -555,13 +607,14 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
             const createdMs = getAdminNotificationCreatedMs(item);
             const isFresh = createdMs !== null && createdMs >= mountedAtMs - ALERT_RECENCY_WINDOW_MS;
             if (item.actorUid !== auth.currentUser?.uid && !alreadyRead && isFresh) {
+              const toastBody = formatAdminNotificationBodyWithAssigner(item);
               playAdminSound();
               toast.info(item.title, {
-                description: item.body,
+                description: toastBody,
                 action: { label: "View", onClick: () => navigateTo(item.href) },
               });
               if (desktopNotifyEnabled() && isTabHidden() && !hasStoredWebPushSub()) {
-                void showSwOrDesktopNotification(item.title, item.body, `mft-ev-${item.id}`, item.href, true);
+                void showSwOrDesktopNotification(item.title, toastBody, `mft-ev-${item.id}`, item.href, true);
               }
             }
           }
@@ -600,15 +653,16 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
               const createdMs = getAdminNotificationCreatedMs(item);
               const isFresh = createdMs !== null && createdMs >= mountedAtMs - ALERT_RECENCY_WINDOW_MS;
               if (item.actorUid !== auth.currentUser?.uid && !alreadyRead && isFresh) {
+                const toastBody = formatAdminNotificationBodyWithAssigner(item);
                 playAdminSound();
                 toast.info(item.title, {
-                  description: item.body,
+                  description: toastBody,
                   action: { label: "View", onClick: () => navigateTo(item.href) },
                 });
                 // Skip local SW/desktop fallback when tab is visible (in-page toast is shown)
                 // or when Web Push is already subscribed on this device (avoids duplicate OS alerts).
                 if (desktopNotifyEnabled() && isTabHidden() && !hasStoredWebPushSub()) {
-                  void showSwOrDesktopNotification(item.title, item.body, `mft-ev-${item.id}`, item.href, true);
+                  void showSwOrDesktopNotification(item.title, toastBody, `mft-ev-${item.id}`, item.href, true);
                 }
               }
             }
@@ -631,7 +685,33 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
       safe(() =>
         onSnapshot(
           query(collection(db, "tasks"), where("status", "==", "pending-approval")),
-          (s) => track("pendingApprovals", s.size, undefined, s.metadata.fromCache),
+          (s) => {
+            const pendingSummary: PendingApprovalTaskPreview[] = s.docs.slice(0, 5).map((d) => {
+              const data = d.data();
+              const resolved = resolveTaskAssigner({
+                assignedByName: typeof data.assignedByName === "string" ? data.assignedByName : null,
+                assignedByEmail: typeof data.assignedByEmail === "string" ? data.assignedByEmail : null,
+                assignedBy: typeof data.assignedBy === "string" ? data.assignedBy : null,
+                assignedByRole: typeof data.assignedByRole === "string" ? data.assignedByRole : null,
+                createdByName: typeof data.createdByName === "string" ? data.createdByName : null,
+                createdByEmail: typeof data.createdByEmail === "string" ? data.createdByEmail : null,
+                createdBy: typeof data.createdBy === "string" ? data.createdBy : null,
+                createdByRole: typeof data.createdByRole === "string" ? data.createdByRole : null,
+              });
+              return {
+                id: d.id,
+                title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : "Untitled task",
+                assignedByName: resolved.isLegacy ? null : resolved.label,
+                href: `/admin/tasks?task=${encodeURIComponent(d.id)}`,
+              };
+            });
+            track(
+              "pendingApprovals",
+              s.size,
+              { pendingApprovalTasksSummary: pendingSummary },
+              s.metadata.fromCache,
+            );
+          },
           () => {},
         ),
       );
@@ -713,13 +793,25 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
             latestTasksFromCache = s.metadata.fromCache;
             latestTasksSnapDocs = s.docs.map((d) => {
               const data = d.data();
+              const resolved = resolveTaskAssigner({
+                assignedByName: typeof data.assignedByName === "string" ? data.assignedByName : null,
+                assignedByEmail: typeof data.assignedByEmail === "string" ? data.assignedByEmail : null,
+                assignedBy: typeof data.assignedBy === "string" ? data.assignedBy : null,
+                assignedByRole: typeof data.assignedByRole === "string" ? data.assignedByRole : null,
+                createdByName: typeof data.createdByName === "string" ? data.createdByName : null,
+                createdByEmail: typeof data.createdByEmail === "string" ? data.createdByEmail : null,
+                createdBy: typeof data.createdBy === "string" ? data.createdBy : null,
+                createdByRole: typeof data.createdByRole === "string" ? data.createdByRole : null,
+              });
               return {
                 id: d.id,
+                title: typeof data.title === "string" ? data.title : "",
                 status: String(data.status || ""),
                 projectId: String(data.projectId || ""),
                 accountId: String(data.accountId || ""),
                 createdByEmail: String(data.createdByEmail || "").trim().toLowerCase(),
                 assignedByEmail: String(data.assignedByEmail || "").trim().toLowerCase(),
+                assignedByName: resolved.isLegacy ? null : resolved.label,
               };
             });
             tasksReady = true;

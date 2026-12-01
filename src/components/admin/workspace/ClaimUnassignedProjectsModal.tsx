@@ -50,7 +50,7 @@ export default function ClaimUnassignedProjectsModal({
     () =>
       unassignedProjects
         .filter((p) => !isProjectManagedByAm(p, cleanEmail, myAccountIdSet))
-        .sort((a, b) => a.name.localeCompare(b.name)),
+        .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? ""))),
     [unassignedProjects, cleanEmail, myAccountIdSet],
   );
 

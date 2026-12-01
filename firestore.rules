@@ -697,10 +697,10 @@ service cloud.firestore {
 
     match /alerts/{id} {
       allow read: if isSignedIn();
-      // Admins can create alerts; workers can only create non-penalty task schedule notifications.
+      // Admins can create alerts; workers can only create non-penalty task/schedule notifications.
       allow create: if isAdmin() || (
         isSignedIn()
-        && request.resource.data.get('type', '') == 'schedule'
+        && request.resource.data.get('type', '') in ['schedule', 'task_assigned']
         && request.resource.data.get('isRead', false) == false
         && request.resource.data.get('hasPenalty', false) == false
         && !('penaltyApplied' in request.resource.data)

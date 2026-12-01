@@ -78,7 +78,10 @@ import {
 import {
   buildTaskCreateAttribution,
   buildTaskReassignAttribution,
+  didAssigneesChange,
+  formatTaskAssignAlertCopy,
   resolveTaskActor,
+  resolveTaskAssigner,
 } from "@/lib/admin/taskAttribution";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import {
@@ -89,6 +92,7 @@ import {
 import { sendProjectMessage } from "@/lib/projectChat";
 import {
   getAssigneeIds,
+  getWorkerDisplayName,
   sanitizeSubtasks,
   type Project,
   type SubtaskItem,
@@ -254,7 +258,7 @@ export default function AdminWorkspacePage() {
       (snap) => {
         const list: WorkspaceAccount[] = [];
         snap.forEach((d) => list.push({ id: d.id, ...d.data() } as WorkspaceAccount));
-        list.sort((a, b) => a.name.localeCompare(b.name));
+        list.sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
         setAccounts(list);
         setLoading(false);
       },
@@ -263,7 +267,7 @@ export default function AdminWorkspacePage() {
     const u2 = onSnapshot(collection(db, "projects"), (snap) => {
       const list: Project[] = [];
       snap.forEach((d) => list.push({ id: d.id, ...d.data() } as Project));
-      list.sort((a, b) => a.name.localeCompare(b.name));
+      list.sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
       setProjects(list);
     });
     const u3 = onSnapshot(collection(db, "tasks"), (snap) => {
@@ -558,12 +562,12 @@ export default function AdminWorkspacePage() {
           .join(" ")
           .toLowerCase();
         return (
-          acc.name.toLowerCase().includes(q) ||
+          (acc.name || "").toLowerCase().includes(q) ||
           (acc.code || "").toLowerCase().includes(q) ||
           (acc.industry || "").toLowerCase().includes(q) ||
           (acc.ownerName || "").toLowerCase().includes(q) ||
           (acc.ownerEmail || "").toLowerCase().includes(q) ||
-          (acc.services || []).join(" ").toLowerCase().includes(q) ||
+          (Array.isArray(acc.services) ? acc.services : []).join(" ").toLowerCase().includes(q) ||
           projNames.includes(q)
         );
       });
@@ -1174,7 +1178,7 @@ export default function AdminWorkspacePage() {
     const assignedWorkerNames = formData.workerIds
       .map((id) => {
         const w = workers.find((x) => x.id === id);
-        return w ? `${w.firstName} ${w.lastName}`.trim() : id;
+        return w ? getWorkerDisplayName(w, id) : id;
       })
       .join(", ");
     const assignedToVal =
@@ -1242,12 +1246,25 @@ export default function AdminWorkspacePage() {
       }
 
       if (formData.workerIds.length > 0) {
+        const copy = formatTaskAssignAlertCopy({
+          actorName,
+          taskTitle: formData.title,
+          projectName: targetProject?.name ?? targetAccount?.name ?? null,
+          customMessage: formData.notificationMessage || null,
+          action: "assigned",
+        });
         for (const workerId of formData.workerIds) {
           await addDoc(collection(db, "alerts"), {
             recipients: [workerId],
-            title: targetProject ? `New Task in ${targetProject.name}` : "New Task Assigned",
-            message: formData.notificationMessage || `${actorName} assigned you: ${formData.title}`,
-            type: "schedule",
+            title: copy.alertTitle,
+            message: copy.alertMessage,
+            type: "task_assigned",
+            taskId: taskRef.id,
+            projectId: targetProject?.id || null,
+            projectName: targetProject?.name || targetAccount?.name || null,
+            assignedByName: actorName,
+            assignedByEmail: actor.email,
+            assignedByRole: actor.role,
             priority: formData.priority || "medium",
             isRead: false,
             createdAt: serverTimestamp(),
@@ -1257,8 +1274,8 @@ export default function AdminWorkspacePage() {
         }
         void sendExpoPushToWorkers(db, {
           recipientUids: formData.workerIds,
-          title: targetProject ? `New Task in ${targetProject.name}` : "New Task Assigned",
-          body: formData.notificationMessage || formData.title,
+          title: copy.pushTitle,
+          body: copy.pushBody,
           taskId: taskRef.id,
           taskTitle: formData.title,
         }).catch(() => {});
@@ -1268,13 +1285,15 @@ export default function AdminWorkspacePage() {
         ...resolveAdminNotifyTarget(targetProject?.accountManagerEmail ?? targetAccount?.ownerEmail),
         category: "task",
         eventType: "task_created",
-        title: `New Task${targetProject ? ` (${targetProject.name})` : ""}: ${formData.title}`,
+        title: `Task Assigned by ${actorName}${targetProject ? ` (${targetProject.name})` : ""}: ${formData.title}`,
         body: `${actorName} assigned "${formData.title}" to ${assignedWorkerNames || "Unassigned"}.`,
         href: isSuperAdmin
           ? `/admin/tasks?task=${encodeURIComponent(taskRef.id)}`
           : `/admin/workspace?tab=tasks&task=${encodeURIComponent(taskRef.id)}`,
         actorUid: currentAdmin?.uid,
         actorName,
+        assignedByName: actorName,
+        assignedByEmail: actor.email,
         taskId: taskRef.id,
         projectId: targetProject?.id,
       });
@@ -1337,14 +1356,43 @@ export default function AdminWorkspacePage() {
 
     await updateDoc(doc(db, "tasks", editingTask.id), updatePayload);
 
-    const updateMsg = formData.notificationMessage || `Task details updated: ${formData.title}`;
+    const assigneesChanged = didAssigneesChange(editingTask.assignedTo, assignedToVal);
+    const editProjId =
+      formData.projectId !== undefined ? formData.projectId : editingTask.projectId ?? null;
+    const editProjName =
+      (editProjId ? ownProjectPool.find((p) => p.id === editProjId)?.name : null) ??
+      editingTask.projectName ??
+      null;
+    const existingAssigner = resolveTaskAssigner(editingTask);
+    const effectiveAssignerName = assigneesChanged
+      ? actorName
+      : existingAssigner.isLegacy
+        ? actorName
+        : existingAssigner.label;
+    const effectiveAssignerEmail = assigneesChanged
+      ? actor.email
+      : existingAssigner.email || actor.email;
+
     if (formData.workerIds.length > 0) {
+      const copy = formatTaskAssignAlertCopy({
+        actorName,
+        taskTitle: formData.title,
+        projectName: editProjName,
+        customMessage: formData.notificationMessage || null,
+        action: assigneesChanged ? "reassigned" : "updated",
+      });
       for (const workerId of formData.workerIds) {
         await addDoc(collection(db, "alerts"), {
           recipients: [workerId],
-          title: "Task Directive Updated",
-          message: updateMsg,
-          type: "schedule",
+          title: copy.alertTitle,
+          message: copy.alertMessage,
+          type: assigneesChanged ? "task_assigned" : "task",
+          taskId: editingTask.id,
+          projectId: editProjId || null,
+          projectName: editProjName,
+          assignedByName: effectiveAssignerName,
+          assignedByEmail: effectiveAssignerEmail,
+          assignedByRole: assigneesChanged ? actor.role : (existingAssigner.role ?? actor.role),
           priority: formData.priority || "medium",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -1354,8 +1402,8 @@ export default function AdminWorkspacePage() {
       }
       void sendExpoPushToWorkers(db, {
         recipientUids: formData.workerIds,
-        title: "Task Directive Updated",
-        body: updateMsg,
+        title: copy.pushTitle,
+        body: copy.pushBody,
         taskId: editingTask.id,
         taskTitle: formData.title,
       }).catch(() => {});
@@ -1364,16 +1412,22 @@ export default function AdminWorkspacePage() {
     void notifyAdmins(db, {
       ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(editingTask)),
       category: "task",
-      eventType: "task_updated",
-      title: `Task Updated: ${formData.title}`,
-      body: `${actorName} updated "${formData.title}".`,
+      eventType: assigneesChanged ? "task_assigned" : "task_updated",
+      title: assigneesChanged
+        ? `Task Assigned by ${actorName}: ${formData.title}`
+        : `Task Updated by ${actorName}: ${formData.title}`,
+      body: assigneesChanged
+        ? `${actorName} assigned "${formData.title}" to ${assignedWorkerNames || "Unassigned"}.`
+        : `${actorName} updated "${formData.title}".`,
       href: isSuperAdmin
         ? `/admin/tasks?task=${encodeURIComponent(editingTask.id)}`
         : `/admin/workspace?tab=tasks&task=${encodeURIComponent(editingTask.id)}`,
       actorUid: currentAdmin?.uid,
       actorName,
+      assignedByName: effectiveAssignerName,
+      assignedByEmail: effectiveAssignerEmail,
       taskId: editingTask.id,
-      projectId: editingTask.projectId,
+      projectId: editProjId || undefined,
     });
     toast.success("Task updated");
     void logActivity({
@@ -1418,30 +1472,79 @@ export default function AdminWorkspacePage() {
 
       await updateDoc(doc(db, "tasks", activeTaskDrawer.id), payload);
 
+      const nextTitle = updatedFields.title || activeTaskDrawer.title;
       const ids = getAssigneeIds(updatedFields.assignedTo ?? activeTaskDrawer.assignedTo);
-      const msgBody =
-        notificationMsg ||
-        `Task "${updatedFields.title || activeTaskDrawer.title}" was updated.`;
+      const assigneesChanged =
+        updatedFields.assignedTo !== undefined &&
+        didAssigneesChange(activeTaskDrawer.assignedTo, updatedFields.assignedTo);
+      const existingAssigner = resolveTaskAssigner(activeTaskDrawer);
+      const effectiveAssignerName = assigneesChanged
+        ? actorName
+        : existingAssigner.isLegacy
+          ? actorName
+          : existingAssigner.label;
+      const effectiveAssignerEmail = assigneesChanged
+        ? actor.email
+        : existingAssigner.email || actor.email;
+      const drawerProjName =
+        (activeTaskDrawer.projectId
+          ? projects.find((p) => p.id === activeTaskDrawer.projectId)?.name
+          : null) ??
+        activeTaskDrawer.projectName ??
+        null;
+      const copy = formatTaskAssignAlertCopy({
+        actorName,
+        taskTitle: nextTitle,
+        projectName: drawerProjName,
+        customMessage: notificationMsg || null,
+        action: assigneesChanged ? "reassigned" : "updated",
+      });
+
       if (ids.length > 0) {
+        if (assigneesChanged) {
+          for (const workerId of ids) {
+            await addDoc(collection(db, "alerts"), {
+              recipients: [workerId],
+              title: copy.alertTitle,
+              message: copy.alertMessage,
+              type: "task_assigned",
+              taskId: activeTaskDrawer.id,
+              projectId: activeTaskDrawer.projectId || null,
+              projectName: drawerProjName,
+              assignedByName: effectiveAssignerName,
+              assignedByEmail: effectiveAssignerEmail,
+              assignedByRole: actor.role,
+              priority: updatedFields.priority || activeTaskDrawer.priority || "medium",
+              isRead: false,
+              createdAt: serverTimestamp(),
+              sentAt: serverTimestamp(),
+              sentBy: actorName,
+            }).catch(() => {});
+          }
+        }
         void sendExpoPushToWorkers(db, {
           recipientUids: ids,
-          title: `Update: ${updatedFields.title || activeTaskDrawer.title}`,
-          body: msgBody,
+          title: copy.pushTitle,
+          body: copy.pushBody,
           taskId: activeTaskDrawer.id,
-          taskTitle: updatedFields.title || activeTaskDrawer.title,
+          taskTitle: nextTitle,
         }).catch(() => {});
       }
       void notifyAdmins(db, {
         ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(activeTaskDrawer)),
         category: "task",
-        eventType: "task_field_updated",
-        title: `Task Updated: ${updatedFields.title || activeTaskDrawer.title}`,
-        body: `${actorName}: ${msgBody}`,
+        eventType: assigneesChanged ? "task_assigned" : "task_field_updated",
+        title: assigneesChanged
+          ? `Task Assigned by ${actorName}: ${nextTitle}`
+          : `Task Updated by ${actorName}: ${nextTitle}`,
+        body: copy.alertMessage,
         href: isSuperAdmin
           ? `/admin/tasks?task=${encodeURIComponent(activeTaskDrawer.id)}`
           : `/admin/workspace?tab=tasks&task=${encodeURIComponent(activeTaskDrawer.id)}`,
         actorUid: currentAdmin?.uid,
         actorName,
+        assignedByName: effectiveAssignerName,
+        assignedByEmail: effectiveAssignerEmail,
         taskId: activeTaskDrawer.id,
         projectId: activeTaskDrawer.projectId,
       });
@@ -1460,29 +1563,44 @@ export default function AdminWorkspacePage() {
       const pool = isSuperAdmin ? tasks : myTasks;
       const t = pool.find((x) => x.id === taskId);
       if (t) {
+        const currentAdmin = getAuth().currentUser;
+        const actor = resolveTaskActor(currentAdmin);
+        const existingAssigner = resolveTaskAssigner(t);
+        const statusLabel = newStatus.replace(/-/g, " ");
+        const statusProjName =
+          (t.projectId ? projects.find((p) => p.id === t.projectId)?.name : null) ??
+          t.projectName ??
+          null;
+        const copy = formatTaskAssignAlertCopy({
+          actorName: actor.name,
+          taskTitle: t.title,
+          projectName: statusProjName,
+          customMessage: `moved to ${statusLabel}`,
+          action: "status",
+        });
         const ids = getAssigneeIds(t.assignedTo);
         if (ids.length > 0) {
           void sendExpoPushToWorkers(db, {
             recipientUids: ids,
-            title: `Task Status: ${newStatus.replace(/-/g, " ").toUpperCase()}`,
-            body: `"${t.title}" moved to ${newStatus.replace(/-/g, " ")}.`,
+            title: copy.pushTitle,
+            body: copy.pushBody,
             taskId,
             taskTitle: t.title,
           }).catch(() => {});
         }
-        const currentAdmin = getAuth().currentUser;
-        const actor = resolveTaskActor(currentAdmin);
         void notifyAdmins(db, {
           ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(t)),
           category: "task",
           eventType: "task_status_changed",
-          title: `Task Status: ${t.title}`,
-          body: `${actor.name} moved "${t.title}" to ${newStatus.replace(/-/g, " ")}.`,
+          title: `Task Status · ${actor.name}: ${t.title}`,
+          body: `${actor.name} moved "${t.title}" to ${statusLabel}.`,
           href: isSuperAdmin
             ? `/admin/tasks?task=${encodeURIComponent(taskId)}`
             : `/admin/workspace?tab=tasks&task=${encodeURIComponent(taskId)}`,
           actorUid: currentAdmin?.uid,
           actorName: actor.name,
+          assignedByName: existingAssigner.isLegacy ? null : existingAssigner.label,
+          assignedByEmail: existingAssigner.email,
           taskId,
           projectId: t.projectId,
         });
@@ -1537,12 +1655,28 @@ export default function AdminWorkspacePage() {
       }
 
       const ids = getAssigneeIds(task.assignedTo);
+      const approveAssigner = resolveTaskAssigner(task);
+      const approveProjName =
+        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
+        task.projectName ??
+        null;
+      const approveCopy = formatTaskAssignAlertCopy({
+        actorName,
+        taskTitle: task.title,
+        projectName: approveProjName,
+        action: "approved",
+      });
       for (const workerId of ids) {
         await addDoc(collection(db, "alerts"), {
           recipients: [workerId],
-          title: "Task Approved",
-          message: `Your task "${task.title}" has been approved by ${actorName}.`,
+          title: approveCopy.alertTitle,
+          message: approveCopy.alertMessage,
           type: "task",
+          taskId: task.id,
+          projectId: task.projectId || null,
+          projectName: approveProjName,
+          assignedByName: approveAssigner.isLegacy ? actorName : approveAssigner.label,
+          assignedByEmail: approveAssigner.email || actor.email,
           priority: "medium",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -1553,8 +1687,8 @@ export default function AdminWorkspacePage() {
       if (ids.length > 0) {
         void sendExpoPushToWorkers(db, {
           recipientUids: ids,
-          title: "Task Approved",
-          body: `Your task "${task.title}" has been approved!`,
+          title: approveCopy.pushTitle,
+          body: approveCopy.pushBody,
           taskId: task.id,
           taskTitle: task.title,
         }).catch(() => {});
@@ -1564,13 +1698,15 @@ export default function AdminWorkspacePage() {
         ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(task)),
         category: "task",
         eventType: "task_approved",
-        title: `Task Approved: ${task.title}`,
+        title: `Task Approved by ${actorName}: ${task.title}`,
         body: `${actorName} approved task "${task.title}".`,
         href: isSuperAdmin
           ? `/admin/tasks?task=${encodeURIComponent(task.id)}`
           : `/admin/workspace?tab=tasks&task=${encodeURIComponent(task.id)}`,
         actorUid: currentAdmin?.uid,
         actorName,
+        assignedByName: approveAssigner.isLegacy ? null : approveAssigner.label,
+        assignedByEmail: approveAssigner.email,
         taskId: task.id,
         projectId: task.projectId,
       });
@@ -1612,16 +1748,30 @@ export default function AdminWorkspacePage() {
       });
 
       const ids = getAssigneeIds(task.assignedTo);
-      const body = reason.trim()
-        ? `${actorName} requested changes on "${task.title}": ${reason.trim()}`
-        : `${actorName} requested changes on "${task.title}".`;
+      const rejectAssigner = resolveTaskAssigner(task);
+      const rejectProjName =
+        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
+        task.projectName ??
+        null;
+      const rejectCopy = formatTaskAssignAlertCopy({
+        actorName,
+        taskTitle: task.title,
+        projectName: rejectProjName,
+        customMessage: reason.trim() || null,
+        action: "rejected",
+      });
 
       for (const workerId of ids) {
         await addDoc(collection(db, "alerts"), {
           recipients: [workerId],
-          title: "Changes Requested on Task",
-          message: body,
+          title: rejectCopy.alertTitle,
+          message: rejectCopy.alertMessage,
           type: "task",
+          taskId: task.id,
+          projectId: task.projectId || null,
+          projectName: rejectProjName,
+          assignedByName: rejectAssigner.isLegacy ? actorName : rejectAssigner.label,
+          assignedByEmail: rejectAssigner.email || actor.email,
           priority: "high",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -1632,8 +1782,8 @@ export default function AdminWorkspacePage() {
       if (ids.length > 0) {
         void sendExpoPushToWorkers(db, {
           recipientUids: ids,
-          title: "Changes Requested",
-          body,
+          title: rejectCopy.pushTitle,
+          body: rejectCopy.pushBody,
           taskId: task.id,
           taskTitle: task.title,
         }).catch(() => {});
@@ -1643,13 +1793,15 @@ export default function AdminWorkspacePage() {
         ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(task)),
         category: "task",
         eventType: "task_rejected",
-        title: `Changes Requested: ${task.title}`,
-        body,
+        title: `Changes Requested by ${actorName}: ${task.title}`,
+        body: rejectCopy.alertMessage,
         href: isSuperAdmin
           ? `/admin/tasks?task=${encodeURIComponent(task.id)}`
           : `/admin/workspace?tab=tasks&task=${encodeURIComponent(task.id)}`,
         actorUid: currentAdmin?.uid,
         actorName,
+        assignedByName: rejectAssigner.isLegacy ? null : rejectAssigner.label,
+        assignedByEmail: rejectAssigner.email,
         taskId: task.id,
         projectId: task.projectId,
       });
