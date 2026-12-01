@@ -93,15 +93,26 @@ import { sendProjectMessage } from "@/lib/projectChat";
 import {
   getAssigneeIds,
   getWorkerDisplayName,
+  sanitizeBriefItems,
+  sanitizeSubmissions,
   sanitizeSubtasks,
+  sanitizeTaskEdits,
+  type BriefStrategyItem,
   type Project,
+  type StatusCategory,
   type SubtaskItem,
   type TaskRow,
   type Worker,
 } from "@/components/admin/projects/types";
+import {
+  approveTaskBySherif,
+  returnTaskWithFileEdits,
+  sendTaskToSherifReview,
+} from "@/lib/admin/taskWorkflow";
 import ProjectModalForm from "@/components/admin/projects/ProjectModalForm";
 import TaskModalForm from "@/components/admin/projects/TaskModalForm";
 import TaskDetailDrawer from "@/components/admin/projects/TaskDetailDrawer";
+import GlobalVaultSearchModal from "@/components/admin/projects/GlobalVaultSearchModal";
 import AccountModalForm from "@/components/admin/workspace/AccountModalForm";
 import AccountDetailDrawer from "@/components/admin/workspace/AccountDetailDrawer";
 import TaskAttributionLedger from "@/components/admin/workspace/TaskAttributionLedger";
@@ -148,6 +159,7 @@ export default function AdminWorkspacePage() {
   // Realtime Firestore collections
   const [accounts, setAccounts] = useState<WorkspaceAccount[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [showGlobalVaultSearch, setShowGlobalVaultSearch] = useState(false);
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [portals, setPortals] = useState<ClientRolloutPortal[]>([]);
@@ -159,6 +171,10 @@ export default function AdminWorkspacePage() {
   );
   const [savingSettings, setSavingSettings] = useState(false);
   const [showAllUnassigned, setShowAllUnassigned] = useState(false);
+  const [settingsPopoverOpen, setSettingsPopoverOpen] = useState(false);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [unassignedOpen, setUnassignedOpen] = useState(false);
+  const [sharedPanelOpen, setSharedPanelOpen] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // URL-synced & UI state
@@ -512,7 +528,7 @@ export default function AdminWorkspacePage() {
           : "accounts";
 
   const activeProjectView: ProjectDetailViewMode =
-    viewUrl === "board" || viewUrl === "chat" ? viewUrl : "list";
+    viewUrl === "board" || viewUrl === "chat" || viewUrl === "vault" ? viewUrl : "list";
 
   const activeProject = useMemo(() => {
     if (!projectUrl || isSuperAdmin) return null;
@@ -1166,6 +1182,7 @@ export default function AdminWorkspacePage() {
     photo: string;
     workerIds: string[];
     notificationMessage: string;
+    briefItems?: BriefStrategyItem[];
     subtasks?: SubtaskItem[];
     projectId?: string | null;
     accountId?: string | null;
@@ -1175,12 +1192,20 @@ export default function AdminWorkspacePage() {
     const actorName = actor.name;
     const editingTask = effectiveTaskModalCtx?.editingTask ?? null;
 
-    const assignedWorkerNames = formData.workerIds
-      .map((id) => {
-        const w = workers.find((x) => x.id === id);
-        return w ? getWorkerDisplayName(w, id) : id;
-      })
-      .join(", ");
+    if (
+      !isSuperAdmin &&
+      formData.status === "completed" &&
+      editingTask?.status !== "completed"
+    ) {
+      toast.warning("Only Sherif can mark a task completed");
+      return;
+    }
+
+    const assignedWorkerNamesList = formData.workerIds.map((id) => {
+      const w = workers.find((x) => x.id === id);
+      return w ? getWorkerDisplayName(w, id) : id;
+    });
+    const assignedWorkerNames = assignedWorkerNamesList.join(", ");
     const assignedToVal =
       formData.workerIds.length === 1 ? formData.workerIds[0] : formData.workerIds;
 
@@ -1209,6 +1234,11 @@ export default function AdminWorkspacePage() {
         ? ownAccountPool.find((a) => a.id === requestedAccountId) ?? null
         : null;
 
+      const safeStatus =
+        !isSuperAdmin && formData.status === "completed"
+          ? "assigned"
+          : formData.status || "assigned";
+
       const attribution = buildTaskCreateAttribution({
         actor,
         assignedTo: assignedToVal,
@@ -1226,12 +1256,16 @@ export default function AdminWorkspacePage() {
         assignedTo: assignedToVal,
         assignedWorkerName: assignedWorkerNames || "Unassigned",
         priority: formData.priority,
-        status: formData.status || "assigned",
+        status: safeStatus,
         startDate: formData.startDate ? new Date(`${formData.startDate}T12:00:00Z`) : null,
         dueDate: formData.dueDate ? new Date(`${formData.dueDate}T12:00:00Z`) : null,
         photo: formData.photo || null,
+        briefItems: sanitizeBriefItems(formData.briefItems),
         subtasks: sanitizeSubtasks(formData.subtasks),
         ...attribution,
+        ...(safeStatus === "pending-approval"
+          ? { sentToSherifReviewAt: serverTimestamp(), sentToSherifByName: actorName }
+          : {}),
         createdAt: serverTimestamp(),
       };
       if (targetProject) payload.projectId = targetProject.id;
@@ -1262,9 +1296,11 @@ export default function AdminWorkspacePage() {
             taskId: taskRef.id,
             projectId: targetProject?.id || null,
             projectName: targetProject?.name || targetAccount?.name || null,
+            taskStage: safeStatus,
             assignedByName: actorName,
             assignedByEmail: actor.email,
             assignedByRole: actor.role,
+            workerNames: assignedWorkerNamesList,
             priority: formData.priority || "medium",
             isRead: false,
             createdAt: serverTimestamp(),
@@ -1285,6 +1321,7 @@ export default function AdminWorkspacePage() {
         ...resolveAdminNotifyTarget(targetProject?.accountManagerEmail ?? targetAccount?.ownerEmail),
         category: "task",
         eventType: "task_created",
+        taskStage: safeStatus as StatusCategory,
         title: `Task Assigned by ${actorName}${targetProject ? ` (${targetProject.name})` : ""}: ${formData.title}`,
         body: `${actorName} assigned "${formData.title}" to ${assignedWorkerNames || "Unassigned"}.`,
         href: isSuperAdmin
@@ -1294,6 +1331,7 @@ export default function AdminWorkspacePage() {
         actorName,
         assignedByName: actorName,
         assignedByEmail: actor.email,
+        workerNames: assignedWorkerNamesList,
         taskId: taskRef.id,
         projectId: targetProject?.id,
       });
@@ -1323,6 +1361,7 @@ export default function AdminWorkspacePage() {
       assignedAtValue: serverTimestamp(),
     });
 
+    const cleanBrief = sanitizeBriefItems(formData.briefItems);
     const updatePayload: Record<string, unknown> = {
       title: formData.title,
       description: formData.description,
@@ -1334,7 +1373,11 @@ export default function AdminWorkspacePage() {
       startDate: formData.startDate ? new Date(`${formData.startDate}T12:00:00Z`) : null,
       dueDate: formData.dueDate ? new Date(`${formData.dueDate}T12:00:00Z`) : null,
       photo: formData.photo || null,
-      subtasks: sanitizeSubtasks(formData.subtasks),
+      briefItems: cleanBrief,
+      ...(cleanBrief.length === 0 ? { subtasks: [] } : {}),
+      ...(formData.status === "pending-approval" && editingTask.status !== "pending-approval"
+        ? { sentToSherifReviewAt: serverTimestamp(), sentToSherifByName: actorName, returnedBySherif: false }
+        : {}),
       ...reassignAttribution,
       updatedAt: serverTimestamp(),
     };
@@ -1452,8 +1495,21 @@ export default function AdminWorkspacePage() {
         ...updatedFields,
         updatedAt: serverTimestamp(),
       };
+      if (updatedFields.status === "completed" && !isSuperAdmin) {
+        toast.warning("Only Sherif can mark a task completed");
+        return;
+      }
       if (updatedFields.subtasks !== undefined) {
         payload.subtasks = sanitizeSubtasks(updatedFields.subtasks);
+      }
+      if (updatedFields.briefItems !== undefined) {
+        payload.briefItems = sanitizeBriefItems(updatedFields.briefItems);
+      }
+      if (updatedFields.submissions !== undefined) {
+        payload.submissions = sanitizeSubmissions(updatedFields.submissions);
+      }
+      if (updatedFields.edits !== undefined) {
+        payload.edits = sanitizeTaskEdits(updatedFields.edits);
       }
       if (updatedFields.assignedTo !== undefined) {
         const reassignAttr = buildTaskReassignAttribution({
@@ -1555,13 +1611,50 @@ export default function AdminWorkspacePage() {
   };
 
   const handleQuickUpdateStatus = async (taskId: string, newStatus: string) => {
+    const pool = isSuperAdmin ? tasks : myTasks;
+    const t = pool.find((x) => x.id === taskId);
+    if (newStatus === "completed" && !isSuperAdmin) {
+      toast.warning("Only Sherif can mark a task completed", {
+        description: "Send this task to Review by Sherif first.",
+      });
+      return;
+    }
+    const callerRole: AdminRole = isSuperAdmin ? "super_admin" : "ops_admin";
     try {
+      if (t && newStatus === "pending-approval" && t.status !== "pending-approval") {
+        const statusProjName =
+          (t.projectId ? projects.find((p) => p.id === t.projectId)?.name : null) ??
+          t.projectName ??
+          null;
+        await sendTaskToSherifReview(db, {
+          task: t,
+          workers,
+          projectName: statusProjName,
+          currentUser: getAuth().currentUser,
+          callerRole,
+        });
+        toast.success("Sent to Review by Sherif");
+        return;
+      }
+      if (t && newStatus === "completed" && isSuperAdmin) {
+        const statusProjName =
+          (t.projectId ? projects.find((p) => p.id === t.projectId)?.name : null) ??
+          t.projectName ??
+          null;
+        await approveTaskBySherif(db, {
+          task: t,
+          workers,
+          projectName: statusProjName,
+          currentUser: getAuth().currentUser,
+          callerRole: "super_admin",
+        });
+        toast.success("Approved & marked completed by Sherif");
+        return;
+      }
       await updateDoc(doc(db, "tasks", taskId), {
         status: newStatus,
         updatedAt: serverTimestamp(),
       });
-      const pool = isSuperAdmin ? tasks : myTasks;
-      const t = pool.find((x) => x.id === taskId);
       if (t) {
         const currentAdmin = getAuth().currentUser;
         const actor = resolveTaskActor(currentAdmin);
@@ -1592,6 +1685,7 @@ export default function AdminWorkspacePage() {
           ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(t)),
           category: "task",
           eventType: "task_status_changed",
+          taskStage: newStatus as StatusCategory,
           title: `Task Status · ${actor.name}: ${t.title}`,
           body: `${actor.name} moved "${t.title}" to ${statusLabel}.`,
           href: isSuperAdmin
@@ -1629,16 +1723,23 @@ export default function AdminWorkspacePage() {
   };
 
   const handleApproveTask = async (task: TaskRow) => {
+    if (!isSuperAdmin) {
+      toast.warning("Only Sherif can approve and mark a task completed", {
+        description: "Send this task to Review by Sherif first.",
+      });
+      return;
+    }
     try {
-      const currentAdmin = getAuth().currentUser;
-      const actor = resolveTaskActor(currentAdmin);
-      const actorName = actor.name;
-      await updateDoc(doc(db, "tasks", task.id), {
-        status: "completed",
-        approvedAt: serverTimestamp(),
-        approvedBy: actorName,
-        approvedByEmail: actor.email,
-        updatedAt: serverTimestamp(),
+      const approveProjName =
+        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
+        task.projectName ??
+        null;
+      await approveTaskBySherif(db, {
+        task,
+        workers,
+        projectName: approveProjName,
+        currentUser: getAuth().currentUser,
+        callerRole: "super_admin",
       });
 
       if (task.projectId) {
@@ -1653,169 +1754,53 @@ export default function AdminWorkspacePage() {
           }).catch(() => {});
         }
       }
-
-      const ids = getAssigneeIds(task.assignedTo);
-      const approveAssigner = resolveTaskAssigner(task);
-      const approveProjName =
-        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
-        task.projectName ??
-        null;
-      const approveCopy = formatTaskAssignAlertCopy({
-        actorName,
-        taskTitle: task.title,
-        projectName: approveProjName,
-        action: "approved",
-      });
-      for (const workerId of ids) {
-        await addDoc(collection(db, "alerts"), {
-          recipients: [workerId],
-          title: approveCopy.alertTitle,
-          message: approveCopy.alertMessage,
-          type: "task",
-          taskId: task.id,
-          projectId: task.projectId || null,
-          projectName: approveProjName,
-          assignedByName: approveAssigner.isLegacy ? actorName : approveAssigner.label,
-          assignedByEmail: approveAssigner.email || actor.email,
-          priority: "medium",
-          isRead: false,
-          createdAt: serverTimestamp(),
-          sentAt: serverTimestamp(),
-          sentBy: actorName,
-        }).catch(() => {});
-      }
-      if (ids.length > 0) {
-        void sendExpoPushToWorkers(db, {
-          recipientUids: ids,
-          title: approveCopy.pushTitle,
-          body: approveCopy.pushBody,
-          taskId: task.id,
-          taskTitle: task.title,
-        }).catch(() => {});
-      }
-
-      void notifyAdmins(db, {
-        ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(task)),
-        category: "task",
-        eventType: "task_approved",
-        title: `Task Approved by ${actorName}: ${task.title}`,
-        body: `${actorName} approved task "${task.title}".`,
-        href: isSuperAdmin
-          ? `/admin/tasks?task=${encodeURIComponent(task.id)}`
-          : `/admin/workspace?tab=tasks&task=${encodeURIComponent(task.id)}`,
-        actorUid: currentAdmin?.uid,
-        actorName,
-        assignedByName: approveAssigner.isLegacy ? null : approveAssigner.label,
-        assignedByEmail: approveAssigner.email,
-        taskId: task.id,
-        projectId: task.projectId,
-      });
-      toast.success("Task approved", { description: task.title });
-      void logActivity({
-        action: "approved",
-        entity: "task",
-        entityId: task.id,
-        label: task.title,
-      });
+      toast.success("Task approved & completed by Sherif", { description: task.title });
     } catch (err) {
       console.error("[workspace] approve task failed", err);
-      toast.error("Failed to approve task");
+      toast.error(err instanceof Error ? err.message : "Failed to approve task");
     }
   };
 
   const handleRejectTask = async (task: TaskRow) => {
     const reason = await promptDialog({
-      title: `Request changes on "${task.title}"`,
-      message:
-        "The task goes back to In progress and assignees are notified with your feedback.",
-      placeholder: "What needs to be revised? (optional)",
+      title: isSuperAdmin
+        ? `Edits by Sherif on "${task.title}"`
+        : `Request edits on "${task.title}"`,
+      message: isSuperAdmin
+        ? "Task returns to AM Edit with Edits by Sherif and notifies Worker & Account Manager."
+        : "Enter file edit notes to log on this task.",
+      placeholder: "Which file and what edits are needed?",
       multiline: true,
-      confirmLabel: "Send back",
+      confirmLabel: isSuperAdmin ? "Send Edits by Sherif" : "Send Edits",
     });
     if (reason === null) return;
 
     try {
-      const currentAdmin = getAuth().currentUser;
-      const actor = resolveTaskActor(currentAdmin);
-      const actorName = actor.name;
-      await updateDoc(doc(db, "tasks", task.id), {
-        status: "in-progress",
-        rejectedAt: serverTimestamp(),
-        rejectedBy: actorName,
-        rejectedByEmail: actor.email,
-        rejectionReason: reason.trim() || null,
-        updatedAt: serverTimestamp(),
-      });
-
-      const ids = getAssigneeIds(task.assignedTo);
-      const rejectAssigner = resolveTaskAssigner(task);
       const rejectProjName =
         (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
         task.projectName ??
         null;
-      const rejectCopy = formatTaskAssignAlertCopy({
-        actorName,
-        taskTitle: task.title,
+      await returnTaskWithFileEdits(db, {
+        task,
+        workers,
         projectName: rejectProjName,
-        customMessage: reason.trim() || null,
-        action: "rejected",
+        currentUser: getAuth().currentUser,
+        callerRole: isSuperAdmin ? "super_admin" : "ops_admin",
+        newEdits: [
+          {
+            fileName: task.submissions?.[0]?.title || "General Deliverable",
+            fileLink: task.submissions?.[0]?.link,
+            notes: reason.trim() || "Needs revision",
+          },
+        ],
+        targetStatus: "edit",
       });
-
-      for (const workerId of ids) {
-        await addDoc(collection(db, "alerts"), {
-          recipients: [workerId],
-          title: rejectCopy.alertTitle,
-          message: rejectCopy.alertMessage,
-          type: "task",
-          taskId: task.id,
-          projectId: task.projectId || null,
-          projectName: rejectProjName,
-          assignedByName: rejectAssigner.isLegacy ? actorName : rejectAssigner.label,
-          assignedByEmail: rejectAssigner.email || actor.email,
-          priority: "high",
-          isRead: false,
-          createdAt: serverTimestamp(),
-          sentAt: serverTimestamp(),
-          sentBy: actorName,
-        }).catch(() => {});
-      }
-      if (ids.length > 0) {
-        void sendExpoPushToWorkers(db, {
-          recipientUids: ids,
-          title: rejectCopy.pushTitle,
-          body: rejectCopy.pushBody,
-          taskId: task.id,
-          taskTitle: task.title,
-        }).catch(() => {});
-      }
-
-      void notifyAdmins(db, {
-        ...resolveAdminNotifyTarget(resolveTaskOwnerEmail(task)),
-        category: "task",
-        eventType: "task_rejected",
-        title: `Changes Requested by ${actorName}: ${task.title}`,
-        body: rejectCopy.alertMessage,
-        href: isSuperAdmin
-          ? `/admin/tasks?task=${encodeURIComponent(task.id)}`
-          : `/admin/workspace?tab=tasks&task=${encodeURIComponent(task.id)}`,
-        actorUid: currentAdmin?.uid,
-        actorName,
-        assignedByName: rejectAssigner.isLegacy ? null : rejectAssigner.label,
-        assignedByEmail: rejectAssigner.email,
-        taskId: task.id,
-        projectId: task.projectId,
-      });
-      toast.success("Task sent back for revision", { description: task.title });
-      void logActivity({
-        action: "rejected",
-        entity: "task",
-        entityId: task.id,
-        label: task.title,
-        detail: reason.trim() || undefined,
+      toast.success(isSuperAdmin ? "Returned to AM Edit (Edits by Sherif)" : "Edits logged", {
+        description: task.title,
       });
     } catch (err) {
       console.error("[workspace] reject task failed", err);
-      toast.error("Failed to send task back");
+      toast.error("Failed to return task with edits");
     }
   };
 
@@ -2239,65 +2224,105 @@ export default function AdminWorkspacePage() {
   );
 
   return (
-    <div className="space-y-6">
-      {/* Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="space-y-4">
+      {/* Slim Page Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-[11px] font-semibold tracking-wide text-zinc-600 shadow-2xs">
-            <span className="h-1.5 w-1.5 rounded-full bg-red-600" />
-            <span>
-              {isSuperAdmin
-                ? "SUPER ADMIN OVERSIGHT · ACCOUNT MANAGERS & WORKSPACES"
-                : `${currentProfile.name.toUpperCase()} · PRIVATE ACCOUNT MANAGER WORKSPACE`}
-            </span>
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight text-zinc-950 sm:text-3xl">
+          <h1 className="text-2xl font-bold tracking-tight text-zinc-950">
             {isSuperAdmin ? "Account Managers & Workspaces" : `${currentProfile.name}\u2019s Workspace`}
           </h1>
-          <p className="mt-1 text-xs text-zinc-500 sm:text-sm">
+          <p className="mt-0.5 text-xs text-zinc-500">
             {isSuperAdmin
-              ? "See which Account Manager owns every client account, linked projects, live shift status, and who assigned each team directive."
-              : "Manage your own client accounts, studio projects, group chats, and team tasks in one private workspace."}
+              ? "Client accounts, linked projects, live AM shift status & directive attribution."
+              : "Your client accounts, studio projects, group chats & team directives."}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isSuperAdmin && (
+            <button
+              type="button"
+              id="btn-workspace-settings"
+              onClick={() => setSettingsPopoverOpen((v) => !v)}
+              aria-expanded={settingsPopoverOpen}
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                settingsPopoverOpen
+                  ? "border-zinc-900 bg-zinc-900 text-white"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50"
+              }`}
+            >
+              <span>⚙ Settings</span>
+              <span
+                className={`rounded-full px-1.5 py-[1px] font-code text-[9.5px] font-bold ${
+                  workspaceSettings.allowAmChooseProjects
+                    ? "bg-emerald-500/20 text-emerald-700"
+                    : "bg-zinc-200 text-zinc-600"
+                }`}
+              >
+                Self-Pick: {workspaceSettings.allowAmChooseProjects ? "ON" : "OFF"}
+              </span>
+            </button>
+          )}
+
           {!isSuperAdmin && canChooseProjects && availableToJoinProjects.length > 0 && (
             <button
               type="button"
               id="btn-header-choose-projects"
               onClick={() => setShowClaimModal(true)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 shadow-2xs transition-colors hover:bg-amber-100"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100"
             >
-              <span>Choose Your Projects</span>
+              <span>Choose Projects</span>
               <span className="rounded-full bg-amber-600 px-1.5 py-[1px] font-code text-[10px] font-bold text-white">
                 {availableToJoinProjects.length}
               </span>
             </button>
           )}
-          {!isSuperAdmin && (
+
+          {/* Compact Secondary + Menu */}
+          <div className="relative">
             <button
               type="button"
-              id="btn-add-workspace-task"
-              onClick={() => setTaskModalCtx({ editingTask: null })}
-              className="brutal-btn-outline px-3.5 py-2 text-xs"
+              onClick={() => setQuickCreateOpen((v) => !v)}
+              aria-expanded={quickCreateOpen}
+              className="cursor-pointer rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50"
             >
-              + Assign Task
+              + More ▾
             </button>
-          )}
-          <button
-            type="button"
-            id="btn-add-workspace-project"
-            onClick={() => setProjectModalCtx({ editingProject: null })}
-            className="cursor-pointer rounded-xl border border-zinc-200 bg-white px-3.5 py-2 text-xs font-semibold text-zinc-800 shadow-2xs transition-colors hover:border-zinc-300 hover:bg-zinc-50"
-          >
-            {isSuperAdmin ? "+ Add Project for AM" : "+ New Project"}
-          </button>
+            {quickCreateOpen && (
+              <div className="absolute right-0 mt-1.5 w-48 rounded-xl border border-zinc-200 bg-white py-1 shadow-xl z-40 animate-scale-in">
+                <button
+                  type="button"
+                  id="btn-add-workspace-project"
+                  onClick={() => {
+                    setQuickCreateOpen(false);
+                    setProjectModalCtx({ editingProject: null });
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                >
+                  <span>{isSuperAdmin ? "+ Add Project for AM" : "+ New Project"}</span>
+                </button>
+                {!isSuperAdmin && (
+                  <button
+                    type="button"
+                    id="btn-add-workspace-task"
+                    onClick={() => {
+                      setQuickCreateOpen(false);
+                      setTaskModalCtx({ editingTask: null });
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                  >
+                    <span>+ Assign Task</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             id="btn-add-workspace-account"
             onClick={() => openAddAccountModal(null)}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-red-600/20 transition-all hover:bg-red-700 active:scale-[0.99]"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-red-600/20 transition-all hover:bg-red-700 active:scale-[0.99]"
           >
             <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.25}>
               <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
@@ -2306,6 +2331,131 @@ export default function AdminWorkspacePage() {
           </button>
         </div>
       </div>
+
+      {/* Super Admin Settings Popover Panel (opened via ⚙ Settings button) */}
+      {isSuperAdmin && settingsPopoverOpen && (
+        <div
+          id="am-project-selection-control"
+          className="ui-card flex flex-col gap-3 border-zinc-200/90 bg-white p-4 sm:flex-row sm:items-center sm:justify-between animate-fade-in"
+        >
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-bold text-zinc-950">
+                Account Manager Project Selection
+              </p>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-code text-[10px] font-semibold ${
+                  workspaceSettings.allowAmChooseProjects
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : "border-zinc-200 bg-zinc-100 text-zinc-600"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    workspaceSettings.allowAmChooseProjects ? "bg-emerald-500" : "bg-zinc-400"
+                  }`}
+                />
+                {workspaceSettings.allowAmChooseProjects ? "Enabled" : "Locked to Super Admin"}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              {workspaceSettings.allowAmChooseProjects
+                ? workspaceSettings.allowedAmEmails.length === 0
+                  ? "Both Account Managers can add/join any studio project into their workspace (including co-working on the same client)."
+                  : `Only selected Account Managers (${workspaceSettings.allowedAmEmails.map((e) => getAccountManagerProfile(e).name).join(", ")}) can choose or join projects.`
+                : "Only Super Admin can assign projects to workspaces. Account Managers still see all studio projects in the Projects tab."}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50/80 px-3 py-1.5 text-xs font-semibold text-zinc-800">
+              <input
+                type="checkbox"
+                checked={workspaceSettings.allowAmChooseProjects}
+                disabled={savingSettings}
+                onChange={(e) =>
+                  void handleUpdateWorkspaceSettings({
+                    allowAmChooseProjects: e.target.checked,
+                  })
+                }
+                className="h-4 w-4 cursor-pointer accent-red-600"
+              />
+              <span>Allow AMs to choose projects</span>
+            </label>
+
+            {workspaceSettings.allowAmChooseProjects && (
+              <>
+                <div className="flex flex-wrap items-center gap-1 rounded-xl border border-zinc-200 bg-white p-1">
+                  <button
+                    type="button"
+                    disabled={savingSettings}
+                    onClick={() => void handleUpdateWorkspaceSettings({ allowedAmEmails: [] })}
+                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      workspaceSettings.allowedAmEmails.length === 0
+                        ? "bg-zinc-900 text-white"
+                        : "text-zinc-600 hover:bg-zinc-100"
+                    }`}
+                  >
+                    All AMs
+                  </button>
+                  {opsManagers.map((am) => {
+                    const isExplicit = workspaceSettings.allowedAmEmails.includes(am.email);
+                    return (
+                      <button
+                        key={am.email}
+                        type="button"
+                        disabled={savingSettings}
+                        onClick={() => {
+                          const current = workspaceSettings.allowedAmEmails;
+                          const next = current.includes(am.email)
+                            ? current.filter((x) => x !== am.email)
+                            : [...current, am.email];
+                          const normalized =
+                            next.length >= opsManagers.length &&
+                            opsManagers.every((m) => next.includes(m.email))
+                              ? []
+                              : next;
+                          void handleUpdateWorkspaceSettings({ allowedAmEmails: normalized });
+                        }}
+                        className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          isExplicit
+                            ? "bg-sky-600 text-white"
+                            : "text-zinc-600 hover:bg-zinc-100"
+                        }`}
+                      >
+                        {am.name}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-zinc-700">
+                  <input
+                    type="checkbox"
+                    checked={workspaceSettings.allowAmUnclaim}
+                    disabled={savingSettings}
+                    onChange={(e) =>
+                      void handleUpdateWorkspaceSettings({
+                        allowAmUnclaim: e.target.checked,
+                      })
+                    }
+                    className="h-3.5 w-3.5 cursor-pointer accent-amber-600"
+                  />
+                  <span>Allow release</span>
+                </label>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSettingsPopoverOpen(false)}
+              className="cursor-pointer rounded-lg px-2 py-1 text-xs font-semibold text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Top KPIs / Workload Cards */}
       {isSuperAdmin ? (
@@ -2558,168 +2708,47 @@ export default function AdminWorkspacePage() {
             type="button"
             onClick={() => {
               setTabUrl("tasks");
-              setTaskStatusUrl("pending-approval");
+              setTaskStatusUrl("edit");
             }}
             className={`ui-card ui-card-hover cursor-pointer p-4 text-left ${
-              myPendingReviewCount > 0 ? "border-amber-200 bg-amber-50/25" : ""
+              myTasks.filter((t) => t.status === "edit").length > 0 ? "border-violet-200 bg-violet-50/25" : ""
             }`}
           >
             <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-              Pending Reviews
+              AM Edit Queue
             </span>
             <p
               className={`mt-1.5 font-code text-2xl font-bold tabular-nums ${
-                myPendingReviewCount > 0 ? "text-amber-700" : "text-zinc-400"
+                myTasks.filter((t) => t.status === "edit").length > 0 ? "text-violet-700" : "text-zinc-400"
               }`}
             >
-              {myPendingReviewCount}
+              {myTasks.filter((t) => t.status === "edit").length}
             </p>
             <p className="mt-1 text-[11px] text-zinc-500">
-              {myPendingReviewCount > 0 ? "Click to review now →" : "All caught up"}
+              {myPendingReviewCount > 0 ? `${myPendingReviewCount} in Review by Sherif` : "Click to review edits →"}
             </p>
           </button>
         </div>
       )}
 
-      {/* Super Admin Control Panel: Account Manager Project Selection (`settings/workspace`) */}
-      {isSuperAdmin ? (
-        <div
-          id="am-project-selection-control"
-          className="ui-card flex flex-col gap-3 border-zinc-200/90 bg-white p-4 sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="text-xs font-bold text-zinc-950">
-                Account Manager Project Selection
-              </p>
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-code text-[10px] font-semibold ${
-                  workspaceSettings.allowAmChooseProjects
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                    : "border-zinc-200 bg-zinc-100 text-zinc-600"
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    workspaceSettings.allowAmChooseProjects ? "bg-emerald-500" : "bg-zinc-400"
-                  }`}
-                />
-                {workspaceSettings.allowAmChooseProjects ? "Enabled" : "Locked to Super Admin"}
-              </span>
-            </div>
-            <p className="text-[11px] text-zinc-500">
-              {workspaceSettings.allowAmChooseProjects
-                ? workspaceSettings.allowedAmEmails.length === 0
-                  ? "Both Account Managers can add/join any studio project into their workspace (including co-working on the same client)."
-                  : `Only selected Account Managers (${workspaceSettings.allowedAmEmails.map((e) => getAccountManagerProfile(e).name).join(", ")}) can choose or join projects.`
-                : "Only Super Admin can assign projects to workspaces. Account Managers still see all studio projects in the Projects tab."}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 sm:justify-end">
-            {/* Master Toggle */}
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50/80 px-3 py-1.5 text-xs font-semibold text-zinc-800">
-              <input
-                type="checkbox"
-                checked={workspaceSettings.allowAmChooseProjects}
-                disabled={savingSettings}
-                onChange={(e) =>
-                  void handleUpdateWorkspaceSettings({
-                    allowAmChooseProjects: e.target.checked,
-                  })
-                }
-                className="h-4 w-4 cursor-pointer accent-red-600"
-              />
-              <span>Allow Account Managers to choose their projects</span>
-            </label>
-
-            {workspaceSettings.allowAmChooseProjects && (
-              <>
-                <div className="flex flex-wrap items-center gap-1 rounded-xl border border-zinc-200 bg-white p-1">
-                  <button
-                    type="button"
-                    disabled={savingSettings}
-                    onClick={() => void handleUpdateWorkspaceSettings({ allowedAmEmails: [] })}
-                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                      workspaceSettings.allowedAmEmails.length === 0
-                        ? "bg-zinc-900 text-white"
-                        : "text-zinc-600 hover:bg-zinc-100"
-                    }`}
-                  >
-                    All AMs
-                  </button>
-                  {opsManagers.map((am) => {
-                    const isExplicit = workspaceSettings.allowedAmEmails.includes(am.email);
-                    return (
-                      <button
-                        key={am.email}
-                        type="button"
-                        disabled={savingSettings}
-                        onClick={() => {
-                          const current = workspaceSettings.allowedAmEmails;
-                          const next = current.includes(am.email)
-                            ? current.filter((x) => x !== am.email)
-                            : [...current, am.email];
-                          // If every ops manager is individually selected, normalize back to [] ("All AMs")
-                          const normalized =
-                            next.length >= opsManagers.length &&
-                            opsManagers.every((m) => next.includes(m.email))
-                              ? []
-                              : next;
-                          void handleUpdateWorkspaceSettings({ allowedAmEmails: normalized });
-                        }}
-                        className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                          isExplicit
-                            ? "bg-sky-600 text-white"
-                            : "text-zinc-600 hover:bg-zinc-100"
-                        }`}
-                      >
-                        {am.name}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-zinc-700">
-                  <input
-                    type="checkbox"
-                    checked={workspaceSettings.allowAmUnclaim}
-                    disabled={savingSettings}
-                    onChange={(e) =>
-                      void handleUpdateWorkspaceSettings({
-                        allowAmUnclaim: e.target.checked,
-                      })
-                    }
-                    className="h-3.5 w-3.5 cursor-pointer accent-amber-600"
-                  />
-                  <span>Allow release/unclaim</span>
-                </label>
-              </>
-            )}
-          </div>
-        </div>
-      ) : availableToJoinProjects.length > 0 ? (
+      {/* Account Manager Studio Project Discovery Strip (Super Admin settings live in ⚙ Settings header button) */}
+      {!isSuperAdmin && availableToJoinProjects.length > 0 ? (
         canChooseProjects ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200/90 bg-amber-50/60 px-4 py-3">
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-amber-950">
-                {availableToJoinProjects.length} studio project
-                {availableToJoinProjects.length === 1 ? "" : "s"} available to add or co-work
-              </p>
-              <p className="mt-0.5 text-[11px] text-amber-900/80">
-                Add unassigned projects or join projects already with another Account Manager — both AMs stay assigned when co-working.
-              </p>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200/80 bg-amber-50/50 px-3.5 py-2">
+            <p className="text-xs font-semibold text-amber-950">
+              {availableToJoinProjects.length} studio project
+              {availableToJoinProjects.length === 1 ? "" : "s"} available to add or co-work
+            </p>
             <button
               type="button"
               onClick={() => setShowClaimModal(true)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-amber-700"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-700"
             >
-              <span>Choose Your Projects ({availableToJoinProjects.length} available)</span>
+              <span>Choose Projects ({availableToJoinProjects.length})</span>
             </button>
           </div>
         ) : (
-          <div className="rounded-xl border border-zinc-200 bg-zinc-50/80 px-4 py-2.5 text-[11px] text-zinc-600">
+          <div className="rounded-xl border border-zinc-200 bg-zinc-50/80 px-3.5 py-2 text-[11px] text-zinc-600">
             Project workspace assignment is managed by Super Admin. You can still view all studio projects in the Projects tab.
           </div>
         )
@@ -2843,6 +2872,7 @@ export default function AdminWorkspacePage() {
               tasks={activeProjectTasks}
               workers={workers}
               linkedAccount={activeProjectAccount}
+              callerRole={isSuperAdmin ? "super_admin" : "ops_admin"}
               canDeleteProject={isSoleProjectOwner(activeProject, currentEmail, myAccountIdSet)}
               unreadTaskIdSet={unreadTaskIdSet}
               unreadChatCount={unreadByProject.get(activeProject.id) ?? 0}
@@ -2870,6 +2900,7 @@ export default function AdminWorkspacePage() {
               onRejectTask={handleRejectTask}
               onQuickUpdateStatus={handleQuickUpdateStatus}
               onQuickUpdatePriority={handleQuickUpdatePriority}
+              onOpenGlobalVaultSearch={() => setShowGlobalVaultSearch(true)}
             />
           ) : (
             <WorkspaceMyProjectsTab
@@ -2896,6 +2927,7 @@ export default function AdminWorkspacePage() {
             accounts={myAccounts}
             workers={workers}
             unreadTaskIdSet={unreadTaskIdSet}
+            callerRole={isSuperAdmin ? "super_admin" : "ops_admin"}
             statusFilter={taskStatusUrl || "all"}
             onStatusFilterChange={(next) => setTaskStatusUrl(next)}
             onOpenCreateTask={() => setTaskModalCtx({ editingTask: null })}
@@ -2903,30 +2935,36 @@ export default function AdminWorkspacePage() {
             onOpenEditTask={(t) => setTaskModalCtx({ editingTask: t })}
             onApproveTask={handleApproveTask}
             onRejectTask={handleRejectTask}
+            onQuickUpdateStatus={handleQuickUpdateStatus}
             onDeleteTask={handleDeleteTask}
             onOpenProject={(pid) => openProjectInline(pid)}
           />
         ) : (
           <div className="space-y-5">
-            {/* Super Admin ONLY: 1-Click Assign Unassigned Clients & Projects Strip */}
+            {/* Super Admin ONLY: Collapsible Unassigned Clients & Projects Accordion */}
             {isSuperAdmin && unassignedClientSuggestions.length > 0 && (
-              <div className="rounded-2xl border border-amber-200/90 bg-amber-50/50 p-4">
+              <div className="rounded-xl border border-amber-200/80 bg-amber-50/45 px-3.5 py-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-bold text-amber-950">
+                  <button
+                    type="button"
+                    onClick={() => setUnassignedOpen((v) => !v)}
+                    aria-expanded={unassignedOpen}
+                    className="inline-flex cursor-pointer items-center gap-2 text-left text-xs font-bold text-amber-950"
+                  >
+                    <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-amber-200/80 text-[10px]">
+                      {unassignedOpen ? "▾" : "▸"}
+                    </span>
+                    <span>
                       Unassigned Clients &amp; Projects ({unassignedProjects.length} project
                       {unassignedProjects.length === 1 ? "" : "s"} · {unassignedClientSuggestions.length} group
                       {unassignedClientSuggestions.length === 1 ? "" : "s"})
-                    </p>
-                    <p className="text-[11px] text-amber-900/80">
-                      Assign directly to an Account Manager in 1 click (reuses any existing matching account without creating duplicates):
-                    </p>
-                  </div>
-                  {unassignedClientSuggestions.length > 8 && (
+                    </span>
+                  </button>
+                  {unassignedOpen && unassignedClientSuggestions.length > 8 && (
                     <button
                       type="button"
                       onClick={() => setShowAllUnassigned((prev) => !prev)}
-                      className="cursor-pointer rounded-xl border border-amber-300 bg-white px-3 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/70"
+                      className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100/70"
                     >
                       {showAllUnassigned
                         ? "Show fewer"
@@ -2934,6 +2972,7 @@ export default function AdminWorkspacePage() {
                     </button>
                   )}
                 </div>
+                {unassignedOpen && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   {(showAllUnassigned
                     ? unassignedClientSuggestions
@@ -3001,6 +3040,7 @@ export default function AdminWorkspacePage() {
                     );
                   })}
                 </div>
+                )}
               </div>
             )}
 
@@ -3132,33 +3172,40 @@ export default function AdminWorkspacePage() {
               </div>
             </div>
 
-            {/* Super Admin ONLY: Shared Accounts & Projects (Working Together) */}
+            {/* Super Admin ONLY: Collapsible Shared Accounts & Projects Accordion */}
             {isSuperAdmin &&
               superTab === "who-works" &&
               amFilterUrl !== "unassigned" &&
-              (amFilterUrl === "shared" || filteredSharedAccounts.length > 0) && (
+              (amFilterUrl === "shared" || filteredSharedAccounts.length > 0) && (() => {
+                const isSharedExpanded = sharedPanelOpen || amFilterUrl === "shared";
+                return (
                 <div
                   id="shared-accounts-projects-panel"
-                  className="rounded-2xl border border-violet-200/90 bg-violet-50/35 p-4 space-y-3"
+                  className="rounded-xl border border-violet-200/80 bg-violet-50/35 px-3.5 py-2.5 space-y-3"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="h-2 w-2 rounded-full bg-violet-600" />
-                        <h2 className="text-xs font-bold uppercase tracking-wider text-violet-950">
-                          Shared Accounts &amp; Projects (Working Together)
-                        </h2>
-                        <span className="rounded-full bg-violet-600 px-2 py-0.5 font-code text-[10px] font-bold text-white">
-                          {filteredSharedAccounts.length} shared
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-[11px] text-violet-900/80">
-                        Automatically detects when both Account Managers manage the same client account name or co-work on the same studio project(s).
-                      </p>
+                  <button
+                    type="button"
+                    onClick={() => setSharedPanelOpen((v) => !v)}
+                    aria-expanded={isSharedExpanded}
+                    className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 text-left"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-violet-200/80 text-[10px] text-violet-900">
+                        {isSharedExpanded ? "▾" : "▸"}
+                      </span>
+                      <h2 className="text-xs font-bold text-violet-950">
+                        Shared Accounts &amp; Projects (Working Together)
+                      </h2>
+                      <span className="rounded-full bg-violet-600 px-2 py-0.5 font-code text-[10px] font-bold text-white">
+                        {filteredSharedAccounts.length} shared
+                      </span>
                     </div>
-                  </div>
+                    <span className="text-[11px] font-medium text-violet-700">
+                      {isSharedExpanded ? "Collapse" : "Expand overlap"}
+                    </span>
+                  </button>
 
-                  {filteredSharedAccounts.length === 0 ? (
+                  {isSharedExpanded && (filteredSharedAccounts.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-violet-200 bg-white/80 p-6 text-center">
                       <p className="text-xs font-semibold text-zinc-900">
                         No shared accounts or overlapping projects yet
@@ -3333,9 +3380,10 @@ export default function AdminWorkspacePage() {
                         );
                       })}
                     </div>
-                  )}
+                  ))}
                 </div>
-              )}
+                );
+              })()}
 
             {/* Unassigned Projects Detail List (Super Admin ONLY) */}
             {isSuperAdmin && amFilterUrl === "unassigned" && superTab === "who-works" ? (
@@ -3530,6 +3578,7 @@ export default function AdminWorkspacePage() {
       {effectiveTaskModalCtx && authUser && (
         <TaskModalForm
           initialTask={effectiveTaskModalCtx.editingTask}
+          callerRole={isSuperAdmin ? "super_admin" : "ops_admin"}
           projectId={effectiveTaskModalCtx.projectId}
           projectName={
             effectiveTaskModalCtx.projectId
@@ -3549,11 +3598,12 @@ export default function AdminWorkspacePage() {
         />
       )}
 
-      {/* Full Task Detail Drawer (Live Task Chat, Assignees, Subtasks, Approve/Reject/Delete) */}
+      {/* Full Task Detail Drawer (Live Task Chat, Assignees, Brief & Strategy, Submissions, Edits) */}
       {activeTaskDrawer && (
         <TaskDetailDrawer
           task={activeTaskDrawer}
           workers={workers}
+          callerRole={isSuperAdmin ? "super_admin" : "ops_admin"}
           projectName={
             (activeTaskDrawer.projectId
               ? (isSuperAdmin ? projects : myProjects).find(
@@ -3566,6 +3616,23 @@ export default function AdminWorkspacePage() {
           onApproveTask={handleApproveTask}
           onRejectTask={handleRejectTask}
           onDeleteTask={handleDeleteTask}
+        />
+      )}
+      {/* Global Smart Vault Search Modal */}
+      {showGlobalVaultSearch && (
+        <GlobalVaultSearchModal
+          projects={projects}
+          callerRole={isSuperAdmin ? "super_admin" : "ops_admin"}
+          onClose={() => setShowGlobalVaultSearch(false)}
+          onOpenProjectVault={(pid) => {
+            if (!isSuperAdmin && myProjects.some((p) => p.id === pid)) {
+              setTabUrl("projects");
+              setProjectUrl(pid);
+              setViewUrl("vault");
+            } else {
+              window.location.href = `/admin/projects?project=${encodeURIComponent(pid)}&view=vault`;
+            }
+          }}
         />
       )}
     </div>

@@ -14,6 +14,7 @@ import {
 import type { ChatNotification } from "@/lib/chatNotifications";
 import type { AdminBadges } from "@/lib/admin/useAdminBadges";
 import { resolveHrefForRole, type AdminRole } from "@/lib/admin/nav";
+import TaskCheckpointNotificationCard from "@/components/admin/TaskCheckpointNotificationCard";
 
 export interface NotificationAlertRow {
   key: string;
@@ -430,15 +431,43 @@ export default function NotificationCenter({
 
   const renderSystemRow = (ev: AdminNotificationDoc) => {
     const unread = isUnreadEvent(ev);
-    const meta = categoryMeta(ev);
     const ms = getAdminNotificationCreatedMs(ev);
+
+    // Render designed Visual 5-Stage Checkpoint Notification Card for all task lifecycle notifications
+    if (ev.category === "task" || Boolean(ev.taskId)) {
+      const targetHref = (() => {
+        const rawHref = (ev.href || "").trim();
+        if (ev.taskId && !rawHref.includes("task=")) {
+          return resolveHrefForRole(`/admin/tasks?task=${encodeURIComponent(ev.taskId)}`, role);
+        }
+        return resolveHrefForRole(rawHref || defaultHref, role);
+      })();
+
+      return (
+        <TaskCheckpointNotificationCard
+          key={ev.id}
+          ev={ev}
+          unread={unread}
+          timeLabel={formatCompactTime(ms, nowMs)}
+          timeTooltip={formatFullCairoTooltip(ms)}
+          onOpen={() => {
+            if (unread) void markAdminNotificationRead(db, ev.id, readerKey);
+            onClose();
+            onNavigate(targetHref);
+          }}
+          onMarkRead={() => {
+            void markAdminNotificationRead(db, ev.id, readerKey);
+          }}
+        />
+      );
+    }
+
+    const meta = categoryMeta(ev);
     const rtl = isRtlText(ev.title) || isRtlText(ev.body);
-    const isTaskOrProject = ev.category === "task" || ev.category === "project";
+    const isTaskOrProject = ev.category === "project";
     const explicitAssigner = typeof ev.assignedByName === "string" ? ev.assignedByName.trim() : "";
     const actorName = typeof ev.actorName === "string" ? ev.actorName.trim() : "";
-    const isAssignmentEvent =
-      ev.eventType === "task_created" || ev.eventType === "task_assigned";
-    const assignerLabel = explicitAssigner || (isAssignmentEvent ? actorName : "");
+    const assignerLabel = explicitAssigner;
     const showDistinctActor =
       isTaskOrProject &&
       Boolean(actorName) &&

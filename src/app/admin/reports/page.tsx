@@ -775,7 +775,7 @@ export default function ReportsPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <PageHeader
         title="Reports & Analytics"
         description={`Workforce attendance, hours, payroll & project delivery · ${rangeLabel}`}

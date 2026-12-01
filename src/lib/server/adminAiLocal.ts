@@ -12,13 +12,22 @@
  *   when an external LLM answers a task-creation prompt without emitting a valid `mft-actions` block.
  */
 
-import { findNavItem, isPathAllowedForRole, type AdminRole } from "@/lib/admin/nav";
+import {
+  ACCOUNT_MANAGER_EMAILS,
+  findNavItem,
+  getAccountManagerProfile,
+  isPathAllowedForRole,
+  type AdminRole,
+} from "@/lib/admin/nav";
 import { addDaysToYmd } from "@/lib/admin/cairoTime";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
 import type {
   AdminAiAction,
   AdminAiCreateTaskDraft,
+  AdminAiDialect,
   AdminAiDraft,
+  AdminAiReportPeriod,
+  AdminAiReportType,
 } from "@/lib/admin/adminAiTypes";
 import type {
   AdminAiWorkspaceContext,
@@ -28,17 +37,45 @@ import type {
 const VALID_DEPARTMENTS = new Set<string>(TASK_DEPARTMENTS);
 const VALID_TASK_PRIORITIES = new Set(["low", "medium", "high", "urgent"]);
 const VALID_ALERT_PRIORITIES = new Set(["low", "medium", "high"]);
+const VALID_TASK_STATUSES = new Set(["assigned", "in-progress", "edit", "pending-approval", "completed"]);
+const VALID_PROJECT_STATUSES = new Set(["active", "on-hold", "completed"]);
+const VALID_ACCOUNT_STATUSES = new Set(["active", "onboarding", "paused", "archived"]);
+const VALID_ACCOUNT_PRIORITIES = new Set(["high", "normal", "low"]);
+const VALID_REPORT_PERIODS = new Set<AdminAiReportPeriod>(["today", "week", "cycle", "month", "all"]);
+const HR_REPORT_TYPES = new Set<AdminAiReportType>([
+  "attendance",
+  "payroll",
+  "exceptions_reimbursements",
+]);
+const OPS_REPORT_TYPES = new Set<AdminAiReportType>(["projects_tasks", "am_workload"]);
 const MAX_BATCH_DRAFTS = 8;
 
 const DRAFT_ROLE_ALLOWLIST: Record<AdminAiDraft["type"], AdminRole[]> = {
   create_task: ["super_admin", "ops_admin"],
+  update_task: ["super_admin", "ops_admin"],
+  create_project: ["super_admin", "ops_admin"],
+  create_workspace_account: ["super_admin", "ops_admin"],
+  assign_project_am: ["super_admin"],
+  review_exception: ["super_admin", "hr_admin"],
+  review_worker: ["super_admin", "hr_admin"],
+  send_hr_alert: ["super_admin", "hr_admin", "ops_admin"],
+  generate_report: ["super_admin", "hr_admin", "ops_admin"],
   client_reply_draft: ["super_admin", "ops_admin"],
-  send_hr_alert: ["super_admin", "hr_admin"],
   hr_notice_draft: ["super_admin", "hr_admin"],
 };
 
 export function isArabicText(text: string): boolean {
   return /[\u0600-\u06FF]/.test(text);
+}
+
+export function isEgyptianArabicText(text: string): boolean {
+  if (!text) return false;
+  return (
+    /(عايز|عاوز|اعمللي|اعملي|اعملنا|طلعلي|طلع|شوفلي|وريني|قولي|ابعتلي|ابعت|اسند|ضيف|دلوقتي|معلش|بكرة|بكره|النهارده|النهاردة|مين|كام|ازاي|إزاي|علشان|عشان|شغلي|تاسكات|الاكونت|الأكونت|المرتبات|موافق|وافق|ارفض|اعتمد|الاتنين)/.test(
+      text,
+    ) ||
+    /\b(e3mel|a3mel|3ayz|3ayez|talla3|shofli|bokra|naharda|meen|kam|ezay|kallef|eddi)\b/i.test(text)
+  );
 }
 
 function normalizeDraftType(raw: unknown): AdminAiDraft["type"] | null {
@@ -54,8 +91,64 @@ function normalizeDraftType(raw: unknown): AdminAiDraft["type"] | null {
   ) {
     return "create_task";
   }
-  if (clean === "send_hr_alert" || clean === "hr_alert" || clean === "alert") {
+  if (
+    clean === "update_task" ||
+    clean === "update_task_status" ||
+    clean === "approve_task" ||
+    clean === "reject_task" ||
+    clean === "reassign_task"
+  ) {
+    return "update_task";
+  }
+  if (clean === "create_project" || clean === "new_project" || clean === "add_project") {
+    return "create_project";
+  }
+  if (
+    clean === "create_workspace_account" ||
+    clean === "create_account" ||
+    clean === "new_account" ||
+    clean === "add_account"
+  ) {
+    return "create_workspace_account";
+  }
+  if (
+    clean === "assign_project_am" ||
+    clean === "set_project_am" ||
+    clean === "assign_am" ||
+    clean === "assign_project_manager"
+  ) {
+    return "assign_project_am";
+  }
+  if (
+    clean === "review_exception" ||
+    clean === "approve_exception" ||
+    clean === "reject_exception"
+  ) {
+    return "review_exception";
+  }
+  if (
+    clean === "review_worker" ||
+    clean === "approve_worker" ||
+    clean === "reject_worker"
+  ) {
+    return "review_worker";
+  }
+  if (
+    clean === "send_hr_alert" ||
+    clean === "send_team_alert" ||
+    clean === "hr_alert" ||
+    clean === "team_alert" ||
+    clean === "alert"
+  ) {
     return "send_hr_alert";
+  }
+  if (
+    clean === "generate_report" ||
+    clean === "report" ||
+    clean === "create_report" ||
+    clean === "export_report"
+  ) {
+    return "generate_report";
   }
   if (clean === "client_reply_draft" || clean === "client_reply") {
     return "client_reply_draft";
@@ -64,6 +157,117 @@ function normalizeDraftType(raw: unknown): AdminAiDraft["type"] | null {
     return "hr_notice_draft";
   }
   return null;
+}
+
+function resolveAmEmailsFromRaw(raw: unknown): string[] {
+  const tokens: string[] = Array.isArray(raw)
+    ? raw.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : typeof raw === "string" && raw.trim()
+      ? raw.split(/[,،+&/]+|\band\b/i).map((x) => x.trim()).filter(Boolean)
+      : [];
+
+  const validAmEmails = new Set<string>(ACCOUNT_MANAGER_EMAILS.map((e) => e.toLowerCase()));
+  const out: string[] = [];
+  const add = (email: string) => {
+    const clean = email.trim().toLowerCase();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+
+  for (const tok of tokens) {
+    const lower = tok.trim().toLowerCase();
+    if (!lower) continue;
+    if (/\b(both|all)\b/.test(lower) || /(الاتنين|الاثنين|كلاهما|سوا)/.test(tok)) {
+      for (const em of ACCOUNT_MANAGER_EMAILS) add(em);
+    }
+    if (validAmEmails.has(lower)) {
+      add(lower);
+    }
+    if (/\bdoaa\b|doaa@mft\.com/.test(lower) || /دعاء/.test(tok)) {
+      add("doaa@mft.com");
+    }
+    if (/\bgloria\b|gloria@mft\.com/.test(lower) || /(جلوريا|غلوريا)/.test(tok)) {
+      add("gloria@mft.com");
+    }
+    for (const em of ACCOUNT_MANAGER_EMAILS) {
+      const prof = getAccountManagerProfile(em);
+      if (prof.name.toLowerCase() === lower || em.split("@")[0] === lower) {
+        add(em);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeReportType(raw: unknown, fallbackText = ""): AdminAiReportType | null {
+  const clean = typeof raw === "string" ? raw.trim().toLowerCase().replace(/[\s-]+/g, "_") : "";
+  if (clean === "attendance" || clean === "shifts" || clean === "work_sessions") return "attendance";
+  if (clean === "payroll" || clean === "salaries" || clean === "salary" || clean === "hr_pol_2026") {
+    return "payroll";
+  }
+  if (
+    clean === "exceptions_reimbursements" ||
+    clean === "exceptions" ||
+    clean === "reimbursements" ||
+    clean === "overtime" ||
+    clean === "leaves"
+  ) {
+    return "exceptions_reimbursements";
+  }
+  if (
+    clean === "projects_tasks" ||
+    clean === "projects" ||
+    clean === "tasks" ||
+    clean === "delivery"
+  ) {
+    return "projects_tasks";
+  }
+  if (
+    clean === "am_workload" ||
+    clean === "workload" ||
+    clean === "account_managers" ||
+    clean === "who_assigned"
+  ) {
+    return "am_workload";
+  }
+
+  const probe = `${clean} ${fallbackText}`.toLowerCase();
+  if (/\b(payroll|salary|salaries|deduction|paycheck)\b/i.test(probe) || /(مرتب|مرتبات|رواتب|كشف المرتبات|الخصومات)/.test(fallbackText)) {
+    return "payroll";
+  }
+  if (/\b(exception|reimbursement|expense|overtime|leave)\b/i.test(probe) || /(استثناء|استثناءات|مصاريف|عهدة|اوفرتايم|أوفرتايم|إجازات|اجازات|أذونات|اذونات)/.test(fallbackText)) {
+    return "exceptions_reimbursements";
+  }
+  if (/\b(attendance|clock[\s-]*in|sessions?|late|hours)\b/i.test(probe) || /(حضور|انصراف|غياب|تأخير|شيفت|شيفتات|جلسات)/.test(fallbackText)) {
+    return "attendance";
+  }
+  if (/\b(workload|account\s*manager|who\s*assigned|am\s*report|shared\s*accounts?)\b/i.test(probe) || /(اكونت\s*مانجر|أكونت\s*مانجر|مدير.*حساب|مين\s*(شغال|عمل|كلف)|حجم\s*الشغل|توزيع\s*الشغل)/.test(fallbackText)) {
+    return "am_workload";
+  }
+  if (/\b(project|task|delivery|workspace|overdue|studio)\b/i.test(probe) || /(مشاريع|مشروع|مهام|تاسك|تاسكات|شغل|مساحة\s*العمل)/.test(fallbackText)) {
+    return "projects_tasks";
+  }
+  return null;
+}
+
+function normalizeReportPeriod(raw: unknown, fallbackText = ""): AdminAiReportPeriod {
+  const clean = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (VALID_REPORT_PERIODS.has(clean as AdminAiReportPeriod)) {
+    return clean as AdminAiReportPeriod;
+  }
+  const probe = `${clean} ${fallbackText}`.toLowerCase();
+  if (/\b(today|daily)\b/i.test(probe) || /(النهارده|النهاردة|اليوم|يومي)/.test(fallbackText)) {
+    return "today";
+  }
+  if (/\b(week|weekly|7\s*days?)\b/i.test(probe) || /(اسبوع|أسبوع|اسبوعي|أسبوعي)/.test(fallbackText)) {
+    return "week";
+  }
+  if (/\b(month|monthly)\b/i.test(probe) || /(شهر|شهري)/.test(fallbackText)) {
+    return "month";
+  }
+  if (/\b(all|full|everything)\b/i.test(probe) || /(كامل|شامل|الكل)/.test(fallbackText)) {
+    return "all";
+  }
+  return "cycle";
 }
 
 function normalizeDepartment(raw: unknown, fallbackText = ""): string {
@@ -557,6 +761,38 @@ export function sanitizeAdminAiDraft(
         : matchedAccount?.name ?? rawAccountName;
 
     const subtasks = sanitizeSubtaskStrings(rec.subtasks ?? rec.checklist ?? rec.steps);
+    const rawBrief = Array.isArray(rec.briefItems) ? rec.briefItems : [];
+    const briefItems = rawBrief
+      .map((item) => {
+        if (typeof item === "string") {
+          const t = item.trim().slice(0, 140);
+          return t ? { title: t } : null;
+        }
+        if (item && typeof item === "object") {
+          const obj = item as Record<string, unknown>;
+          const t = typeof obj.title === "string" ? obj.title.trim().slice(0, 140) : "";
+          if (!t) return null;
+          const desc = typeof obj.description === "string" ? obj.description.trim().slice(0, 300) : "";
+          const rawLink = typeof obj.link === "string" ? obj.link.trim() : "";
+          let safeLink: string | undefined;
+          if (rawLink) {
+            try {
+              const u = new URL(rawLink);
+              if (u.protocol === "http:" || u.protocol === "https:") safeLink = u.toString();
+            } catch {
+              /* ignore invalid URL */
+            }
+          }
+          return {
+            title: t,
+            ...(safeLink ? { link: safeLink } : {}),
+            ...(desc ? { description: desc } : {}),
+          };
+        }
+        return null;
+      })
+      .filter((x): x is { title: string; link?: string; description?: string } => x !== null)
+      .slice(0, 10);
 
     return {
       type: "create_task",
@@ -578,7 +814,345 @@ export function sanitizeAdminAiDraft(
       ...(projectName ? { projectName } : {}),
       ...(accountId ? { accountId } : {}),
       ...(accountName ? { accountName } : {}),
+      ...(briefItems.length > 0 ? { briefItems } : {}),
       ...(subtasks ? { subtasks } : {}),
+    };
+  }
+
+  if (type === "update_task") {
+    const rawTypeAlias = typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
+    const rawAction = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
+    let action: "status" | "approve" | "reject" | "reassign" = "status";
+    if (rawAction === "approve" || rawTypeAlias === "approve_task") action = "approve";
+    else if (rawAction === "reject" || rawTypeAlias === "reject_task") action = "reject";
+    else if (rawAction === "reassign" || rawTypeAlias === "reassign_task") action = "reassign";
+    else if (rawAction === "status") action = "status";
+
+    const statusRaw = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+
+    // STRICT SHERIF-ONLY COMPLETION LOCK: Only `super_admin` (Sherif) can approve or mark a task completed!
+    if (role !== "super_admin" && (action === "approve" || statusRaw === "completed")) {
+      return null;
+    }
+
+    const knownTasks = [
+      ...(ctx?.ops?.pendingApprovalTasks ?? []).map((t) => ({ id: t.id, title: t.title })),
+      ...(ctx?.ops?.overdueTasks ?? []).map((t) => ({ id: t.id, title: t.title })),
+      ...(ctx?.ops?.openTasksList ?? []).map((t) => ({ id: t.id, title: t.title })),
+    ];
+    const byTaskId = new Map(knownTasks.map((t) => [t.id, t]));
+    const rawTaskId = typeof (rec.taskId ?? rec.id) === "string" ? String(rec.taskId ?? rec.id).trim() : "";
+    const rawTaskTitle = typeof (rec.taskTitle ?? rec.title) === "string" ? String(rec.taskTitle ?? rec.title).trim() : "";
+
+    let matchedTask = rawTaskId ? byTaskId.get(rawTaskId) ?? null : null;
+    if (!matchedTask && rawTaskTitle) {
+      const lowerTitle = rawTaskTitle.toLowerCase();
+      matchedTask =
+        knownTasks.find((t) => t.title.toLowerCase() === lowerTitle) ??
+        knownTasks.find(
+          (t) =>
+            lowerTitle.length >= 3 &&
+            (t.title.toLowerCase().includes(lowerTitle) || lowerTitle.includes(t.title.toLowerCase())),
+        ) ??
+        null;
+    }
+
+    // For ops_admin, MUST resolve to an owned/scoped task in ctx.ops (blocks foreign task mutation!)
+    if (role === "ops_admin" && !matchedTask) return null;
+    const taskId = matchedTask?.id ?? (ctx?.ops ? "" : rawTaskId);
+    if (!taskId) return null;
+
+    const status =
+      action === "approve"
+        ? "completed"
+        : action === "reject"
+          ? "edit"
+          : VALID_TASK_STATUSES.has(statusRaw)
+            ? (statusRaw as "assigned" | "in-progress" | "edit" | "pending-approval" | "completed")
+            : undefined;
+
+    const resolvedWorkers = resolveWorkerMatchesFromRaw(
+      rec.assignedTo ?? rec.workerIds ?? rec.assignees,
+      roster,
+    );
+    if (action === "reassign" && resolvedWorkers.ids.length === 0) return null;
+
+    const rejectionReason =
+      typeof (rec.rejectionReason ?? rec.reason ?? rec.note) === "string"
+        ? String(rec.rejectionReason ?? rec.reason ?? rec.note).trim().slice(0, 400)
+        : undefined;
+
+    return {
+      type: "update_task",
+      action,
+      taskId,
+      taskTitle: matchedTask?.title ?? (rawTaskTitle || undefined),
+      ...(status ? { status } : {}),
+      ...(resolvedWorkers.ids.length > 0
+        ? { assignedTo: resolvedWorkers.ids, assignedWorkerNames: resolvedWorkers.names }
+        : {}),
+      ...(rejectionReason ? { rejectionReason } : {}),
+    };
+  }
+
+  if (type === "create_project") {
+    const rawName = rec.name ?? rec.projectName ?? rec.title;
+    const name = typeof rawName === "string" ? rawName.trim().slice(0, 120) : "";
+    if (!name) return null;
+    const clientName =
+      typeof (rec.clientName ?? rec.client) === "string" && String(rec.clientName ?? rec.client).trim()
+        ? String(rec.clientName ?? rec.client).trim().slice(0, 100)
+        : undefined;
+    const description =
+      typeof (rec.description ?? rec.notes) === "string"
+        ? String(rec.description ?? rec.notes).trim().slice(0, 800)
+        : "";
+    const rawStatus = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "active";
+    const status = (VALID_PROJECT_STATUSES.has(rawStatus) ? rawStatus : "active") as
+      | "active"
+      | "on-hold"
+      | "completed";
+
+    const rawAccountId =
+      typeof rec.accountId === "string" && rec.accountId.trim() ? rec.accountId.trim().slice(0, 80) : undefined;
+    const rawAccountName =
+      typeof (rec.accountName ?? rec.account ?? clientName) === "string"
+        ? String(rec.accountName ?? rec.account ?? clientName).trim().slice(0, 100)
+        : undefined;
+    const matchedAccount = matchAccountInContext(rawAccountId, rawAccountName, "", undefined, ctx);
+
+    const accountId =
+      role === "ops_admin"
+        ? matchedAccount?.id
+        : matchedAccount?.id ?? (ctx?.ops ? undefined : rawAccountId);
+    const accountName =
+      role === "ops_admin"
+        ? matchedAccount?.name
+        : matchedAccount?.name ?? rawAccountName;
+
+    const accountManagerEmails =
+      role === "ops_admin"
+        ? ctx?.actorEmail
+          ? [ctx.actorEmail]
+          : undefined
+        : resolveAmEmailsFromRaw(rec.accountManagerEmails ?? rec.accountManagerEmail ?? rec.accountManager);
+
+    return {
+      type: "create_project",
+      name,
+      ...(clientName ? { clientName } : {}),
+      ...(description ? { description } : {}),
+      status,
+      ...(accountId ? { accountId } : {}),
+      ...(accountName ? { accountName } : {}),
+      ...(accountManagerEmails && accountManagerEmails.length > 0 ? { accountManagerEmails } : {}),
+    };
+  }
+
+  if (type === "create_workspace_account") {
+    const rawName = rec.name ?? rec.accountName ?? rec.clientName ?? rec.title;
+    const name = typeof rawName === "string" ? rawName.trim().slice(0, 120) : "";
+    if (!name) return null;
+    const industry =
+      typeof rec.industry === "string" && rec.industry.trim()
+        ? rec.industry.trim().slice(0, 80)
+        : undefined;
+    const rawStatus = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "active";
+    const status = (VALID_ACCOUNT_STATUSES.has(rawStatus) ? rawStatus : "active") as
+      | "active"
+      | "onboarding"
+      | "paused"
+      | "archived";
+    const rawPrio = typeof rec.priority === "string" ? rec.priority.trim().toLowerCase() : "normal";
+    const priority = (VALID_ACCOUNT_PRIORITIES.has(rawPrio) ? rawPrio : "normal") as
+      | "high"
+      | "normal"
+      | "low";
+    const notes =
+      typeof (rec.notes ?? rec.description) === "string" && String(rec.notes ?? rec.description).trim()
+        ? String(rec.notes ?? rec.description).trim().slice(0, 600)
+        : undefined;
+    const services = Array.isArray(rec.services)
+      ? rec.services
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim().slice(0, 40))
+          .slice(0, 8)
+      : undefined;
+
+    // ops_admin strictly locked to own ownerEmail (never creates an account under another AM!)
+    const resolvedOwners = resolveAmEmailsFromRaw(rec.ownerEmail ?? rec.ownerName ?? rec.accountManager);
+    const ownerEmail =
+      role === "ops_admin"
+        ? ctx?.actorEmail || undefined
+        : resolvedOwners[0] ?? (typeof rec.ownerEmail === "string" ? rec.ownerEmail.trim().toLowerCase() || undefined : undefined);
+
+    return {
+      type: "create_workspace_account",
+      name,
+      ...(industry ? { industry } : {}),
+      status,
+      priority,
+      ...(ownerEmail ? { ownerEmail } : {}),
+      ...(notes ? { notes } : {}),
+      ...(services && services.length > 0 ? { services } : {}),
+    };
+  }
+
+  if (type === "assign_project_am") {
+    // Super Admin ONLY (already checked via DRAFT_ROLE_ALLOWLIST)
+    const rawProjectId = typeof (rec.projectId ?? rec.id) === "string" ? String(rec.projectId ?? rec.id).trim() : undefined;
+    const rawProjectName = typeof (rec.projectName ?? rec.project ?? rec.name) === "string"
+      ? String(rec.projectName ?? rec.project ?? rec.name).trim()
+      : undefined;
+    const matchedProject = matchProjectInContext(rawProjectId, rawProjectName, "", ctx);
+    const projectId = matchedProject?.id ?? (ctx?.ops ? undefined : rawProjectId);
+    if (!projectId) return null;
+
+    const accountManagerEmails = resolveAmEmailsFromRaw(
+      rec.accountManagerEmails ?? rec.accountManagerEmail ?? rec.accountManagers ?? rec.ams,
+    );
+    if (accountManagerEmails.length === 0) return null;
+
+    return {
+      type: "assign_project_am",
+      projectId,
+      projectName: matchedProject?.name ?? rawProjectName,
+      accountManagerEmails,
+    };
+  }
+
+  if (type === "review_exception") {
+    const rawTypeAlias = typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
+    const rawDecision = typeof rec.decision === "string" ? rec.decision.trim().toLowerCase() : "";
+    const decision: "approved" | "rejected" | null =
+      rawDecision === "approved" || rawDecision === "approve" || rawTypeAlias === "approve_exception"
+        ? "approved"
+        : rawDecision === "rejected" || rawDecision === "reject" || rawTypeAlias === "reject_exception"
+          ? "rejected"
+          : null;
+    if (!decision) return null;
+
+    const pendingEx = ctx?.hr?.pendingExceptions ?? [];
+    const rawExId = typeof (rec.exceptionId ?? rec.id) === "string" ? String(rec.exceptionId ?? rec.id).trim() : "";
+    const rawWorkerName = typeof rec.workerName === "string" ? rec.workerName.trim() : "";
+    const rawWorkerId = typeof rec.workerId === "string" ? rec.workerId.trim() : "";
+
+    let matched = rawExId ? pendingEx.find((e) => e.id === rawExId) ?? null : null;
+    if (!matched && rawWorkerName) {
+      const lw = rawWorkerName.toLowerCase();
+      matched = pendingEx.find((e) => e.workerName.toLowerCase().includes(lw)) ?? null;
+    }
+
+    const exceptionId = matched?.id ?? (ctx?.hr ? "" : rawExId);
+    if (!exceptionId) return null;
+
+    const targetWorkerId = matched?.workerId || rawWorkerId || undefined;
+    // CRITICAL RBAC: hr_admin MUST NEVER self-approve or self-reject their own exception request!
+    if (role === "hr_admin" && ctx?.actorUid && targetWorkerId && targetWorkerId === ctx.actorUid) {
+      return null;
+    }
+
+    const reviewNote =
+      typeof (rec.reviewNote ?? rec.note ?? rec.reason) === "string" &&
+      String(rec.reviewNote ?? rec.note ?? rec.reason).trim()
+        ? String(rec.reviewNote ?? rec.note ?? rec.reason).trim().slice(0, 400)
+        : undefined;
+
+    return {
+      type: "review_exception",
+      exceptionId,
+      decision,
+      ...(targetWorkerId ? { workerId: targetWorkerId } : {}),
+      workerName: matched?.workerName ?? (rawWorkerName || undefined),
+      exceptionType: matched?.type ?? (typeof rec.exceptionType === "string" ? rec.exceptionType.trim() : undefined),
+      exceptionDate: matched?.date ?? (typeof rec.exceptionDate === "string" ? rec.exceptionDate.trim() : undefined),
+      ...(reviewNote ? { reviewNote } : {}),
+    };
+  }
+
+  if (type === "review_worker") {
+    const rawTypeAlias = typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
+    const rawDecision = typeof rec.decision === "string" ? rec.decision.trim().toLowerCase() : "";
+    const decision: "approved" | "rejected" | null =
+      rawDecision === "approved" || rawDecision === "approve" || rawTypeAlias === "approve_worker"
+        ? "approved"
+        : rawDecision === "rejected" || rawDecision === "reject" || rawTypeAlias === "reject_worker"
+          ? "rejected"
+          : null;
+    if (!decision) return null;
+
+    const pendingWorkers = ctx?.hr?.pendingWorkers ?? [];
+    const rawWorkerId = typeof (rec.workerId ?? rec.id) === "string" ? String(rec.workerId ?? rec.id).trim() : "";
+    const rawWorkerName = typeof (rec.workerName ?? rec.name) === "string" ? String(rec.workerName ?? rec.name).trim() : "";
+
+    let matched = rawWorkerId ? pendingWorkers.find((w) => w.id === rawWorkerId) ?? null : null;
+    if (!matched && rawWorkerName) {
+      const lw = rawWorkerName.toLowerCase();
+      matched = pendingWorkers.find((w) => w.name.toLowerCase().includes(lw)) ?? null;
+    }
+
+    const workerId = matched?.id ?? (ctx?.hr ? "" : rawWorkerId);
+    if (!workerId) return null;
+
+    return {
+      type: "review_worker",
+      workerId,
+      decision,
+      workerName: matched?.name ?? (rawWorkerName || undefined),
+      department: matched?.department ?? (typeof rec.department === "string" ? rec.department.trim() : undefined),
+    };
+  }
+
+  if (type === "generate_report") {
+    const reportType = normalizeReportType(rec.reportType ?? rec.kind ?? rec.category, String(rec.title ?? ""));
+    if (!reportType) return null;
+    // Strict report RBAC: ops_admin NEVER runs HR reports; hr_admin NEVER runs Ops reports!
+    if (role === "ops_admin" && HR_REPORT_TYPES.has(reportType)) return null;
+    if (role === "hr_admin" && OPS_REPORT_TYPES.has(reportType)) return null;
+
+    const period = normalizeReportPeriod(rec.period ?? rec.range, String(rec.title ?? ""));
+    const title =
+      typeof rec.title === "string" && rec.title.trim()
+        ? rec.title.trim().slice(0, 120)
+        : undefined;
+    const startDate =
+      typeof rec.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.startDate.trim())
+        ? rec.startDate.trim()
+        : undefined;
+    const endDate =
+      typeof rec.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.endDate.trim())
+        ? rec.endDate.trim()
+        : undefined;
+
+    const rawAm = resolveAmEmailsFromRaw(rec.filterAmEmail ?? rec.amEmail ?? rec.accountManager)[0];
+    const filterAmEmail =
+      role === "ops_admin"
+        ? ctx?.actorEmail || undefined
+        : rawAm;
+
+    const matchedProj =
+      typeof rec.filterProjectId === "string" && rec.filterProjectId.trim()
+        ? matchProjectInContext(rec.filterProjectId.trim(), undefined, "", ctx)
+        : null;
+    const filterProjectId =
+      role === "ops_admin"
+        ? matchedProj?.id
+        : matchedProj?.id ?? (typeof rec.filterProjectId === "string" ? rec.filterProjectId.trim() || undefined : undefined);
+
+    const matchedWorker = resolveWorkerMatchesFromRaw(rec.filterWorkerId ?? rec.workerId, roster).ids[0];
+    const filterWorkerId =
+      matchedWorker ?? (typeof rec.filterWorkerId === "string" ? rec.filterWorkerId.trim() || undefined : undefined);
+
+    return {
+      type: "generate_report",
+      reportType,
+      ...(title ? { title } : {}),
+      period,
+      ...(startDate ? { startDate } : {}),
+      ...(endDate ? { endDate } : {}),
+      ...(filterAmEmail ? { filterAmEmail } : {}),
+      ...(filterProjectId ? { filterProjectId } : {}),
+      ...(filterWorkerId ? { filterWorkerId } : {}),
     };
   }
 
@@ -586,7 +1160,7 @@ export function sanitizeAdminAiDraft(
     const title = typeof rec.title === "string" ? rec.title.trim().slice(0, 120) : "";
     const message = typeof rec.message === "string" ? rec.message.trim().slice(0, 1000) : "";
     if (!title || !message) return null;
-    const alertType =
+    const rawAlertType =
       typeof rec.alertType === "string" && rec.alertType.trim()
         ? rec.alertType.trim().slice(0, 40)
         : "system_announcement";
@@ -600,11 +1174,30 @@ export function sanitizeAdminAiDraft(
     const department = VALID_DEPARTMENTS.has(deptRaw) ? deptRaw : undefined;
     const resolved = resolveWorkerMatchesFromRaw(rec.workerIds ?? rec.assignedTo, roster);
     const workerIds = resolved.ids.length > 0 ? resolved.ids : undefined;
+
+    // STRICT RBAC for ops_admin: NEVER allow org-wide/department HR broadcasts or penalty/urgent HR alerts!
+    // ops_admin may ONLY send individual non-penalty team reminders to specific approved workers.
+    if (role === "ops_admin") {
+      if (recipient !== "individual" || !workerIds || workerIds.length === 0) return null;
+      if (/(penalty|hr|urgent|warning|payroll|disciplinary|system_announcement)/i.test(rawAlertType)) {
+        return null;
+      }
+      return {
+        type: "send_hr_alert",
+        title,
+        message,
+        alertType: "schedule",
+        priority: priority === "high" ? "medium" : priority,
+        recipient: "individual",
+        workerIds,
+      };
+    }
+
     return {
       type: "send_hr_alert",
       title,
       message,
-      alertType,
+      alertType: rawAlertType,
       priority,
       recipient: recipient === "individual" && !workerIds ? "all" : recipient,
       ...(department ? { department } : {}),
@@ -911,9 +1504,322 @@ export function parseTaskDraftsFromPrompt(
 }
 
 /**
+ * Extracts structured role-gated agent draft(s) from English, Egyptian Arabic (مصري),
+ * Standard Arabic, and Franco-Arabic prompts — supporting single and compound multi-step requests
+ * (e.g. create project + tasks, or create task + generate report).
+ */
+export function parseAgentDraftsFromPrompt(
+  message: string,
+  ctx: AdminAiWorkspaceContext,
+): AdminAiDraft[] {
+  const trimmed = message.trim();
+  if (!trimmed) return [];
+  const q = trimmed.toLowerCase();
+  const role = ctx.role;
+  const canOps = role === "super_admin" || role === "ops_admin";
+  const canHr = role === "super_admin" || role === "hr_admin";
+  const out: AdminAiDraft[] = [];
+
+  // 1. Report generation intent
+  const asksReport =
+    /\b(generate|build|create|make|export|prepare|download|give\s+me|show\s+me|pull)\b[^.!?\n]{0,50}\b(report|csv|pdf|sheet|breakdown|ledger)\b/i.test(
+      q,
+    ) ||
+    /\b(attendance|payroll|projects?|tasks?|workload|exceptions?|reimbursements?)\s+report\b/i.test(q) ||
+    /(طلعلي|طلع|اعمللي|اعملي|جهزلي|جهز|صدر|تصدير|عايز|عاوز|هات|اعرض)\s*.{0,35}?(تقرير|شيت|كشف\s*مرتبات|ملف\s*اكسيل|excel|csv|pdf)/i.test(
+      trimmed,
+    ) ||
+    /(تقرير)\s+(الحضور|المرتبات|الرواتب|المشاريع|المهام|التاسكات|الشغل|الاستثناءات|المصاريف|الاكونت|الأكونت|الاداء|الأداء)/.test(
+      trimmed,
+    );
+
+  if (asksReport) {
+    let reportType = normalizeReportType("", trimmed);
+    if (!reportType) {
+      reportType = role === "hr_admin" ? "attendance" : "projects_tasks";
+    }
+    // Check role compatibility — never emit forbidden report draft
+    const allowedReport =
+      role === "super_admin" ||
+      (role === "hr_admin" && HR_REPORT_TYPES.has(reportType)) ||
+      (role === "ops_admin" && OPS_REPORT_TYPES.has(reportType));
+    if (allowedReport) {
+      const period = normalizeReportPeriod("", trimmed);
+      const amFilter = resolveAmEmailsFromRaw(trimmed)[0];
+      const matchedProj = canOps ? matchProjectInContext(undefined, undefined, trimmed, ctx) : null;
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "generate_report",
+          reportType,
+          period,
+          ...(amFilter ? { filterAmEmail: amFilter } : {}),
+          ...(matchedProj ? { filterProjectId: matchedProj.id } : {}),
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 2. Assign AM to Project (Super Admin ONLY!)
+  if (
+    role === "super_admin" &&
+    (/\b(assign|link|set|give|add)\b[^.!?\n]{0,40}\bproject\b[^.!?\n]{0,60}\b(to|am|account\s*manager|doaa|gloria|both)\b/i.test(
+      q,
+    ) ||
+      /(اسند|إسند|حوّل|حول|عيّن|عين|ضيف|اربط)\s*(مشروع|المشروع)\s*.{0,60}?(دعاء|جلوريا|غلوريا|الاتنين|الاثنين|doaa|gloria)/i.test(
+        trimmed,
+      ))
+  ) {
+    const matchedProj = matchProjectInContext(undefined, undefined, trimmed, ctx);
+    const amEmails = resolveAmEmailsFromRaw(trimmed);
+    if (matchedProj && amEmails.length > 0) {
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "assign_project_am",
+          projectId: matchedProj.id,
+          projectName: matchedProj.name,
+          accountManagerEmails: amEmails,
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 3. Create Project intent
+  if (
+    canOps &&
+    (/\b(create|make|add|start|open|new|launch)\s+(?:a\s+|an\s+|new\s+)?project\b/i.test(q) ||
+      /(اعملي|اعمللي|اعمل|انشئ|أنشئ|افتح|ضيف|أضف|عايز|عاوز)\s*(?:لي\s+)?مشروع\s*(?:جديد)?/i.test(
+        trimmed,
+      ))
+  ) {
+    const enMatch = trimmed.match(
+      /(?:create|make|add|start|open|new|launch)\s+(?:a\s+|an\s+|new\s+)?project\s+(?:called\s+|named\s+)?["“']?([^"”'\n,;:]+?)(?:["”']|\s+(?:for|client|with|and\s+(?:create|add|make)\s+\d*\s*tasks?|و\s*اعمل|و\s*ضيف)|$)/i,
+    );
+    const arMatch = trimmed.match(
+      /(?:اعملي|اعمللي|اعمل|انشئ|أنشئ|افتح|ضيف|أضف)\s*(?:لي\s+)?مشروع\s*(?:جديد\s+)?(?:باسم\s+|اسمه\s+|لـ?\s*)?["“']?([^"”'\n,;:]+?)(?:["”']|\s+(?:للعميل|لعميل|لشركة|و\s*(?:اعمل|ضيف|تاسك)|for\s+|$))/i,
+    );
+    const projName = (enMatch?.[1] ?? arMatch?.[1] ?? "")
+      .replace(/^(?:called|named|باسم|اسمه|عن)\s+/i, "")
+      .trim()
+      .slice(0, 100);
+    const clientMatch =
+      trimmed.match(/\b(?:for\s+(?:client\s+)?|client\s*[:\-]\s*)([A-Za-z0-9\u0600-\u06FF\s&.-]{2,50}?)(?:\s+(?:and|with|assigned|due|و)|[.,;:\n]|$)/i) ??
+      trimmed.match(/(?:للعميل|لعميل|لشركة)\s+([A-Za-z0-9\u0600-\u06FF\s&.-]{2,50}?)(?:\s+(?:و|مع)|[.,;:\n]|$)/i);
+    const clientName = clientMatch?.[1]?.trim();
+    const matchedAcc = matchAccountInContext(undefined, clientName, trimmed, undefined, ctx);
+    const amEmails = role === "super_admin" ? resolveAmEmailsFromRaw(trimmed) : undefined;
+    if (projName.length >= 2) {
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "create_project",
+          name: projName,
+          ...(clientName ? { clientName } : {}),
+          ...(matchedAcc ? { accountId: matchedAcc.id, accountName: matchedAcc.name } : {}),
+          ...(amEmails && amEmails.length > 0 ? { accountManagerEmails: amEmails } : {}),
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 4. Create Workspace Account intent
+  if (
+    canOps &&
+    (/\b(create|add|new|open|make)\s+(?:a\s+|an\s+|new\s+)?(?:workspace\s+)?account\b/i.test(q) ||
+      /(ضيف|أضف|اعملي|اعمللي|اعمل|انشئ|أنشئ)\s*(?:لي\s+)?(?:حساب|اكونت|أكونت)\s*(?:عميل\s+)?(?:جديد\s+)?/i.test(
+        trimmed,
+      ))
+  ) {
+    const enMatch = trimmed.match(
+      /(?:create|add|new|open|make)\s+(?:a\s+|an\s+|new\s+)?(?:workspace\s+)?account\s+(?:for\s+|named\s+|called\s+)?["“']?([^"”'\n,;:]+?)(?:["”']|\s+(?:under|for\s+(?:doaa|gloria)|in\s+|with\s+|priority)|$)/i,
+    );
+    const arMatch = trimmed.match(
+      /(?:ضيف|أضف|اعملي|اعمللي|اعمل|انشئ|أنشئ)\s*(?:لي\s+)?(?:حساب|اكونت|أكونت)\s*(?:عميل\s+)?(?:جديد\s+)?(?:لـ\s*|ل\s+|باسم\s+|اسمه\s+)?["“']?([^"”'\n,;:]+?)(?:["”']|\s+(?:لدعاء|لجلوريا|بأولوية|أولوية|في\s+مجال)|$)/i,
+    );
+    const accName = (enMatch?.[1] ?? arMatch?.[1] ?? "").trim().slice(0, 100);
+    const prio =
+      /\b(high|vip|urgent)\b/i.test(q) || /(عالي|عالية|مهم|VIP)/i.test(trimmed)
+        ? "high"
+        : /\b(low)\b/i.test(q) || /(منخفض|منخفضة)/.test(trimmed)
+          ? "low"
+          : "normal";
+    const ownerEmail = role === "super_admin" ? resolveAmEmailsFromRaw(trimmed)[0] : ctx.actorEmail;
+    if (accName.length >= 2) {
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "create_workspace_account",
+          name: accName,
+          priority: prio,
+          ...(ownerEmail ? { ownerEmail } : {}),
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 5. Approve / Reject Pending Exception (HR / Super Admin)
+  if (
+    canHr &&
+    ctx.hr &&
+    ctx.hr.pendingExceptions.length > 0 &&
+    (/\b(approve|accept|reject|deny|decline)\b[^.!?\n]{0,45}\b(exception|overtime|leave|permission|request)\b/i.test(
+      q,
+    ) ||
+      /(وافق|اعتمد|اقبل|ارفض|رفض)\s*(على\s*)?(طلب|استثناء|أوفرتايم|اوفرتايم|إجازة|اجازة|إذن|اذن)/.test(
+        trimmed,
+      ))
+  ) {
+    const isReject = /\b(reject|deny|decline)\b/i.test(q) || /(ارفض|رفض)/.test(trimmed);
+    const decision: "approved" | "rejected" = isReject ? "rejected" : "approved";
+    const matchedEx =
+      ctx.hr.pendingExceptions.find((e) => containsToken(q, e.workerName.toLowerCase())) ??
+      ctx.hr.pendingExceptions.find((e) => {
+        const first = e.workerName.toLowerCase().split(/\s+/)[0] ?? "";
+        return first.length >= 3 && containsToken(q, first);
+      }) ??
+      ctx.hr.pendingExceptions.find((e) => q.includes(e.type.toLowerCase())) ??
+      ctx.hr.pendingExceptions[0];
+
+    if (matchedEx) {
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "review_exception",
+          exceptionId: matchedEx.id,
+          workerId: matchedEx.workerId,
+          workerName: matchedEx.workerName,
+          exceptionType: matchedEx.type,
+          exceptionDate: matchedEx.date,
+          decision,
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 6. Approve / Reject Pending Worker (HR / Super Admin)
+  if (
+    canHr &&
+    ctx.hr &&
+    ctx.hr.pendingWorkers.length > 0 &&
+    (/\b(approve|accept|activate|reject|deny)\b[^.!?\n]{0,40}\b(worker|applicant|employee|staff|member)\b/i.test(
+      q,
+    ) ||
+      /(وافق|اعتمد|اقبل|فعّل|فعل|ارفض)\s*(على\s*)?(الموظف|موظف|المتقدم|عضو)/.test(trimmed))
+  ) {
+    const isReject = /\b(reject|deny)\b/i.test(q) || /(ارفض|رفض)/.test(trimmed);
+    const decision: "approved" | "rejected" = isReject ? "rejected" : "approved";
+    const matchedWorker =
+      ctx.hr.pendingWorkers.find((w) => containsToken(q, w.name.toLowerCase())) ??
+      ctx.hr.pendingWorkers.find((w) => {
+        const first = w.name.toLowerCase().split(/\s+/)[0] ?? "";
+        return first.length >= 3 && containsToken(q, first);
+      }) ??
+      ctx.hr.pendingWorkers[0];
+
+    if (matchedWorker) {
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "review_worker",
+          workerId: matchedWorker.id,
+          workerName: matchedWorker.name,
+          department: matchedWorker.department,
+          decision,
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 7. Approve / Reject / Send to Review by Sherif / Move to AM Edit (Ops / Super Admin)
+  if (
+    canOps &&
+    ctx.ops &&
+    (/\b(approve|accept|reject|send\s*back|complete|mark)\b[^.!?\n]{0,45}\b(task|directive)\b/i.test(q) ||
+      /\b(request|ask\s+for|needs?)\s+edits?\b/i.test(q) ||
+      /\b(send|forward|move)\b[^.!?\n]{0,45}\b(sherif|review|edit)\b/i.test(q) ||
+      /(وافق|اعتمد|اقبل|ارفض|رجّع|رجع|ابعت|انقل|اطلب\s*تعديلات)\s*(على\s*)?(تاسك|التاسك|مهمة|المهمة)?/.test(trimmed))
+  ) {
+    const isSendToSherif =
+      /\b(send|forward|move)\b[^.!?\n]{0,45}\b(sherif|review)\b/i.test(q) ||
+      /(ابعت|ارسل|حول).{0,25}(شريف|مراجعة)/.test(trimmed);
+    const isMoveToEdit =
+      !isSendToSherif &&
+      (/\bmove\b[^.!?\n]{0,35}\bedit\b/i.test(q) || /(انقل|حول).{0,20}(تعديل|edit)/i.test(trimmed));
+    const isReject =
+      /\b(reject|send\s*back|request\s+edits?|needs?\s+edits?)\b/i.test(q) ||
+      /(ارفض|رجّع|رجع|اطلب\s*تعديلات|تعديلات)/.test(trimmed);
+
+    const pool = [
+      ...ctx.ops.pendingApprovalTasks,
+      ...(ctx.ops.openTasksList ?? []),
+      ...ctx.ops.overdueTasks,
+    ];
+    const matchedTask =
+      pool.find((t) => t.title.length >= 3 && q.includes(t.title.toLowerCase())) ??
+      pool.find((t) => containsToken(q, t.assignee.toLowerCase())) ??
+      ctx.ops.pendingApprovalTasks[0] ??
+      pool[0];
+
+    if (matchedTask) {
+      const candidateRaw = isSendToSherif
+        ? {
+            type: "update_task",
+            action: "status",
+            status: "pending-approval",
+            taskId: matchedTask.id,
+            taskTitle: matchedTask.title,
+          }
+        : isMoveToEdit
+          ? {
+              type: "update_task",
+              action: "status",
+              status: "edit",
+              taskId: matchedTask.id,
+              taskTitle: matchedTask.title,
+            }
+          : {
+              type: "update_task",
+              action: isReject ? "reject" : "approve",
+              taskId: matchedTask.id,
+              taskTitle: matchedTask.title,
+            };
+      const draft = sanitizeAdminAiDraft(candidateRaw, role, ctx);
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 8. Create Task(s) intent (also works in compound prompts alongside create_project / generate_report!)
+  if (canOps && hasTaskCreationIntent(trimmed)) {
+    const taskDrafts = parseTaskDraftsFromPrompt(trimmed, ctx);
+    for (const td of taskDrafts) {
+      out.push(td);
+    }
+  }
+
+  return sanitizeAdminAiDrafts(out, null, role, ctx);
+}
+
+/**
  * Builds the concise role-scoped system prompt for external LLMs (keeps total prompt well inside Groq 8K TPM).
  */
-export function buildAdminSystemPrompt(role: AdminRole, serializedContext: string): string {
+export function buildAdminSystemPrompt(
+  role: AdminRole,
+  serializedContext: string,
+  opts?: { dialect?: AdminAiDialect; voiceMode?: boolean },
+): string {
   const allowedDraftTypes = Object.entries(DRAFT_ROLE_ALLOWLIST)
     .filter(([, roles]) => roles.includes(role))
     .map(([t]) => t)
@@ -921,39 +1827,77 @@ export function buildAdminSystemPrompt(role: AdminRole, serializedContext: strin
 
   const roleBoundary =
     role === "ops_admin"
-      ? "ROLE BOUNDARY (ops_admin): You ONLY handle this Account Manager's own My Workspace (/admin/workspace) and scoped Projects (/admin/projects): their own client Accounts, their own Projects, and their own Tasks. Politely decline HR payroll/attendance/exceptions/reimbursements, Client Submissions/Leads, Client Portals, or any other Account Manager's accounts/projects/tasks."
+      ? "ROLE BOUNDARY (ops_admin): You ONLY handle this Account Manager's own My Workspace (/admin/workspace) and scoped Projects (/admin/projects): their own client Accounts, Projects, Tasks, Ops Reports (projects_tasks, am_workload), and individual non-penalty team reminders. Politely decline HR payroll/attendance/exceptions/reimbursements, Client Submissions/Leads, Client Portals, or any other Account Manager's private accounts/tasks."
       : role === "hr_admin"
-        ? "ROLE BOUNDARY (hr_admin): You ONLY handle Workers, Attendance/Work Sessions, HR Dashboard, Exceptions, Reimbursements, Reports, and HR-POL-2026 Policy. Politely decline Client Portal, Submissions/Leads, or Ops-only Project/Task management."
-        : "ROLE (super_admin): Full visibility across Operations, Clients, People, Attendance, HR-POL-2026, and Activity.";
+        ? "ROLE BOUNDARY (hr_admin): You ONLY handle Workers, Attendance/Work Sessions, HR Dashboard, Exceptions (NEVER self-approve own exception!), Reimbursements, HR Reports (attendance, payroll, exceptions_reimbursements), HR Alerts, and HR-POL-2026 Policy. Politely decline Client Portal, Submissions/Leads, or Ops Project/Task/Account management."
+        : "ROLE (super_admin): Full executive authority across Operations, Clients, Account Managers, People, Attendance, Payroll, Exceptions, Reimbursements, Reports, and HR-POL-2026.";
 
   const tasksHref = role === "ops_admin" ? "/admin/workspace?tab=tasks" : "/admin/tasks";
-  const taskSchemaGuidance =
-    role === "hr_admin"
-      ? [
-          "5. Optionally append at the very end a fenced JSON block:",
-          "```mft-actions",
-          '{"actions":[{"label":"HR Dashboard","href":"/admin/hr","kind":"navigate"}],"draft":null}',
-          "```",
-        ]
-      : [
-          "5. Whenever the user asks to create, add, or assign task(s) (in English, Arabic, or Franco-Arabic), ALWAYS append at the very end a valid `mft-actions` JSON block using exact IDs from the LIVE WORKSPACE SNAPSHOT:",
-          "Single task example:",
-          "```mft-actions",
-          `{"actions":[{"label":"Open Tasks","href":"${tasksHref}","kind":"navigate"}],"draft":{"type":"create_task","title":"Design May Reels Cover","description":"Create 5 reel covers for launch","department":"design","priority":"high","dueDate":"YYYY-MM-DD","workerIds":["<workerId>"],"projectId":"<projectId>","accountId":"<accountId>","subtasks":["Export 9:16","Send for review"]}}`,
-          "```",
-          'For 2+ tasks in one prompt, return `"drafts":[{...},{...}]` (each with `"type":"create_task"`).',
-          "Allowed departments: development, design, marketing, management, operations, general. Allowed priorities: low, medium, high, urgent.",
-        ];
+  const schemaExamples: string[] = [
+    "5. Whenever the user requests an action or report, ALWAYS append at the very end a valid ```mft-actions JSON block using exact IDs from the LIVE WORKSPACE SNAPSHOT. For compound/multi-step requests (e.g. project + tasks + report), return `\"drafts\":[...]` (up to 8 cards).",
+    "Draft schemas available to THIS role:",
+  ];
+
+  if (role === "super_admin" || role === "ops_admin") {
+    schemaExamples.push(
+      `- create_task: {"type":"create_task","title":"...","description":"...","department":"design|development|marketing|management|operations|general","priority":"low|medium|high|urgent","dueDate":"YYYY-MM-DD","workerIds":["<id>"],"projectId":"<id>","accountId":"<id>","briefItems":[{"title":"...","link":"https://...","description":"..."}]}`,
+      `- update_task: {"type":"update_task","action":"${role === "super_admin" ? "status|approve|reject|reassign" : "status|reject|reassign"}","taskId":"<id>","status":"${role === "super_admin" ? "assigned|in-progress|edit|pending-approval|completed" : "assigned|in-progress|edit|pending-approval"}","assignedTo":["<workerId>"],"rejectionReason":"..."} (NOTE: ONLY Sherif/super_admin can mark completed; AMs move tasks to edit or pending-approval "Review by Sherif")`,
+      `- create_project: {"type":"create_project","name":"...","clientName":"...","description":"...","status":"active","accountId":"<id>"${role === "super_admin" ? ',"accountManagerEmails":["doaa@mft.com"]' : ""}}`,
+      `- create_workspace_account: {"type":"create_workspace_account","name":"...","industry":"...","priority":"high|normal|low"${role === "super_admin" ? ',"ownerEmail":"doaa@mft.com"' : ""}}`,
+    );
+  }
+  if (role === "super_admin") {
+    schemaExamples.push(
+      `- assign_project_am: {"type":"assign_project_am","projectId":"<id>","accountManagerEmails":["doaa@mft.com","gloria@mft.com"]}`,
+    );
+  }
+  if (role === "super_admin" || role === "hr_admin") {
+    schemaExamples.push(
+      `- review_exception: {"type":"review_exception","exceptionId":"<id>","decision":"approved|rejected","reviewNote":"..."}`,
+      `- review_worker: {"type":"review_worker","workerId":"<id>","decision":"approved|rejected"}`,
+      `- send_hr_alert: {"type":"send_hr_alert","title":"...","message":"...","alertType":"system_announcement","priority":"high|medium|low","recipient":"all|department|individual","department":"...","workerIds":["<id>"]}`,
+    );
+  } else if (role === "ops_admin") {
+    schemaExamples.push(
+      `- send_hr_alert (individual team reminder ONLY): {"type":"send_hr_alert","title":"...","message":"...","alertType":"schedule","priority":"medium","recipient":"individual","workerIds":["<id>"]}`,
+    );
+  }
+
+  const allowedReports =
+    role === "super_admin"
+      ? "attendance|payroll|exceptions_reimbursements|projects_tasks|am_workload"
+      : role === "hr_admin"
+        ? "attendance|payroll|exceptions_reimbursements"
+        : "projects_tasks|am_workload";
+  schemaExamples.push(
+    `- generate_report: {"type":"generate_report","reportType":"${allowedReports}","period":"today|week|cycle|month|all","title":"..."}`,
+    "Example fence:",
+    "```mft-actions",
+    `{"actions":[{"label":"Open","href":"${role === "hr_admin" ? "/admin/hr" : tasksHref}","kind":"navigate"}],"drafts":[...]}`,
+    "```",
+  );
+
+  const dialectRule =
+    opts?.dialect === "ar-EG"
+      ? "1. Language & Tone: Reply in natural, friendly, crisp Egyptian Arabic (مصري) unless the user clearly writes in English — keep numbers, dates, policy figures, and system terms exact."
+      : opts?.dialect === "ar-SA"
+        ? "1. Language & Tone: Reply in clear, professional Modern Standard Arabic (العربية الفصحى) unless the user clearly writes in English."
+        : "1. Language & Tone: Reply concisely in the SAME language/dialect as the user — if they write or speak Egyptian Arabic (عايز، اعمللي، طلعلي، شوفلي، مين، كام، بكرة، النهارده), reply naturally in crisp Egyptian Arabic (مصري); otherwise match Standard Arabic or English cleanly.";
+
+  const voiceRule = opts?.voiceMode
+    ? "VOICE MODE ACTIVE: Keep the spoken reply text extra concise (2-4 short natural sentences with zero raw tables/IDs) and put full details, tables, and actions into the interactive `mft-actions` cards."
+    : "";
 
   return [
-    "You are MFT Super AI, the executive operations & HR copilot inside MFT Studio OS.",
+    "You are MFT Super AI, the complete executive operations & HR copilot inside MFT Studio OS.",
     roleBoundary,
     "RULES:",
-    "1. Reply concisely in the SAME language as the user (Arabic RTL or English LTR) using clean markdown bullets.",
-    "2. Base every number and name STRICTLY on the LIVE WORKSPACE SNAPSHOT below. Never invent workers, tasks, or metrics.",
-    "3. Never claim you modified Firestore directly — when asked to create task(s), send an HR alert, or draft a client/HR message, ALWAYS emit the structured card inside the `mft-actions` block so the admin can create it in 1 click.",
+    dialectRule,
+    ...(voiceRule ? [voiceRule] : []),
+    "2. Base every number, name, and ID STRICTLY on the LIVE WORKSPACE SNAPSHOT below. Never invent workers, tasks, projects, exceptions, or metrics.",
+    "3. Never claim you modified Firestore directly — ALWAYS emit the confirmed action/report card(s) inside `mft-actions` so the admin executes in 1 click.",
     `4. Allowed draft types for this role: [${allowedDraftTypes}].`,
-    ...taskSchemaGuidance,
+    ...schemaExamples,
     "LIVE WORKSPACE SNAPSHOT:",
     serializedContext,
   ].join("\n");
@@ -974,10 +1918,10 @@ function detectRoleBoundaryViolation(message: string, role: AdminRole): "hr_deni
   if (role === "hr_admin") {
     const asksOps =
       hasTaskCreationIntent(message) ||
-      /\b(client\s*portal|rollout|submission|inbound\s*lead|leads|strapi|create\s+task|new\s+task|project\s*board|overdue\s*tasks?|pending[\s-]*approval\s*tasks?|client\s*reply)\b/i.test(
+      /\b(client\s*portal|rollout|submission|inbound\s*lead|leads|strapi|create\s+task|new\s+task|create\s+project|new\s+project|workspace\s+account|assign\s+project|project\s*board|projects?\s+report|workload\s+report|overdue\s*tasks?|pending[\s-]*approval\s*tasks?|client\s*reply)\b/i.test(
         q,
       ) ||
-      /(بورتال العميل|عملاء جدد|ليدز|طلبات العملاء|إنشاء مهمة|اعمل مهمة|اعمل تاسك|ضيف تاسك|تاسك جديد|المشاريع|مهام متأخرة|رد على عميل)/.test(
+      /(بورتال العميل|عملاء جدد|ليدز|طلبات العملاء|إنشاء مهمة|اعمل مهمة|اعمل تاسك|ضيف تاسك|تاسك جديد|اعمل مشروع|اعملي مشروع|ضيف حساب|اكونت جديد|تقرير المشاريع|تقرير التاسكات|تقرير الاكونت|المشاريع|مهام متأخرة|رد على عميل)/.test(
         message,
       );
     if (asksOps) return "ops_denied";
@@ -986,18 +1930,20 @@ function detectRoleBoundaryViolation(message: string, role: AdminRole): "hr_deni
 }
 
 /**
- * Deterministic local analyzer + bilingual HR-POL-2026 & Studio Ops assistant.
+ * Deterministic local analyzer + bilingual/Egyptian HR-POL-2026 & Studio Ops assistant.
  */
 export function runAdminAiLocal(
   message: string,
   ctx: AdminAiWorkspaceContext,
+  opts?: { dialect?: AdminAiDialect; voiceMode?: boolean },
 ): {
   reply: string;
   actions: AdminAiAction[];
   draft: AdminAiDraft | null;
   drafts: AdminAiDraft[];
 } {
-  const ar = isArabicText(message);
+  const ar = isArabicText(message) || opts?.dialect === "ar-EG" || opts?.dialect === "ar-SA";
+  const eg = opts?.dialect === "ar-EG" || isEgyptianArabicText(message);
   const q = message.toLowerCase();
   const role = ctx.role;
   const canOps = role === "super_admin" || role === "ops_admin";
@@ -1040,31 +1986,134 @@ export function runAdminAiLocal(
     };
   }
 
-  // 2. Confirmed Draft Intents (never mutates DB directly — produces 1-click cards)
-  if (canOps && hasTaskCreationIntent(message)) {
-    const taskDrafts = parseTaskDraftsFromPrompt(message, ctx);
-    if (taskDrafts.length > 0) {
-      const first = taskDrafts[0];
-      const reply =
-        taskDrafts.length === 1
-          ? ar
-            ? `جهزت لك المهمة أدناه (**${first.title}**). راجع التفاصيل أو عدّلها واضغط **إنشاء المهمة** لحفظها فوراً.`
-            : `I prepared your task card below (**${first.title}**). Review or edit any field and click **Create Task** to save it immediately.`
-          : ar
-            ? `جهزت لك **${taskDrafts.length} مهام** أدناه:\n${taskDrafts.map((t, i) => `${i + 1}. **${t.title}**`).join("\n")}\n\nراجعها واضغط **إنشاء الكل (${taskDrafts.length})** أو أنشئ كل مهمة على حدة.`
-            : `I prepared **${taskDrafts.length} task cards** below:\n${taskDrafts.map((t, i) => `${i + 1}. **${t.title}**`).join("\n")}\n\nReview or tweak any field and click **Create All (${taskDrafts.length}) Tasks** or create individually.`;
+  // 2. Confirmed Action & Report Draft Intents (never mutates DB directly — produces 1-click cards)
+  const parsedAgentDrafts = parseAgentDraftsFromPrompt(message, ctx);
+  if (parsedAgentDrafts.length > 0) {
+    const first = parsedAgentDrafts[0];
+    const allTasks = parsedAgentDrafts.every((d) => d.type === "create_task");
+    let reply: string;
 
-      return {
-        reply,
-        actions: sanitizeAdminAiActions(
-          role === "ops_admin"
-            ? [{ label: ar ? "مهامي" : "My Tasks", href: "/admin/workspace?tab=tasks" }]
-            : [{ label: ar ? "كل المهام" : "All Tasks", href: "/admin/tasks" }],
-          role,
-        ),
-        draft: first,
-        drafts: taskDrafts,
+    if (allTasks) {
+      const taskFirst = first as AdminAiCreateTaskDraft;
+      reply =
+        parsedAgentDrafts.length === 1
+          ? eg
+            ? `تمام! جهزتلك التاسك تحت (**${taskFirst.title}**). راجع التفاصيل وعدّل أي حاجة واضغط **Create Task** عشان تتحفظ فوراً.`
+            : ar
+              ? `جهزت لك المهمة أدناه (**${taskFirst.title}**). راجع التفاصيل أو عدّلها واضغط **إنشاء المهمة** لحفظها فوراً.`
+              : `I prepared your task card below (**${taskFirst.title}**). Review or edit any field and click **Create Task** to save it immediately.`
+          : eg
+            ? `تمام! جهزتلك **${parsedAgentDrafts.length} تاسكات** تحت:\n${parsedAgentDrafts.map((t, i) => `${i + 1}. **${t.type === "create_task" ? t.title : t.type}**`).join("\n")}\n\nراجعهم واضغط **Create All (${parsedAgentDrafts.length})** أو نفذ كل واحد لوحده.`
+            : ar
+              ? `جهزت لك **${parsedAgentDrafts.length} مهام** أدناه:\n${parsedAgentDrafts.map((t, i) => `${i + 1}. **${t.type === "create_task" ? t.title : t.type}**`).join("\n")}\n\nراجعها واضغط **إنشاء الكل (${parsedAgentDrafts.length})** أو أنشئ كل مهمة على حدة.`
+              : `I prepared **${parsedAgentDrafts.length} task cards** below:\n${parsedAgentDrafts.map((t, i) => `${i + 1}. **${t.type === "create_task" ? t.title : t.type}**`).join("\n")}\n\nReview or tweak any field and click **Create All (${parsedAgentDrafts.length}) Tasks** or create individually.`;
+    } else if (parsedAgentDrafts.length === 1 && first.type === "generate_report") {
+      const repLabelsAr: Record<AdminAiReportType, string> = {
+        attendance: "تقرير الحضور والشيفتات",
+        payroll: "تقرير المرتبات (HR-POL-2026)",
+        exceptions_reimbursements: "تقرير الاستثناءات والمصاريف",
+        projects_tasks: "تقرير المشاريع والتاسكات",
+        am_workload: "تقرير حجم شغل الأكونت مانجرز",
       };
+      reply = eg
+        ? `تمام! جهزتلك **${repLabelsAr[first.reportType]}** تحت — تقدر تشوف الأرقام والجدول وتحمّله **CSV** أو تطبعه **PDF** بضغطة واحدة.`
+        : ar
+          ? `تم تجهيز **${repLabelsAr[first.reportType]}** أدناه — يمكنك معاينة المؤشرات والجدول وتصديره **CSV** أو طباعته **PDF** مباشرة.`
+          : `I prepared your live **${first.reportType.replace(/_/g, " ")}** report card below — inspect the KPIs and table, or export **CSV / Print PDF** in 1 click.`;
+    } else if (parsedAgentDrafts.length === 1) {
+      reply = eg
+        ? "تمام! جهزتلك كارت التنفيذ تحت — راجع التفاصيل واضغط تأكيد عشان يتنفذ في السيستم فوراً."
+        : ar
+          ? "جهزت لك بطاقة الإجراء أدناه — راجع التفاصيل واضغط تأكيد لتنفيذها مباشرة في النظام."
+          : "I prepared the confirmed action card below — review any field and click confirm to execute it immediately.";
+    } else {
+      reply = eg
+        ? `تمام! جهزتلك خطة من **${parsedAgentDrafts.length} خطوات** تحت — راجع الكروت ونفذهم بضغطة واحدة.`
+        : ar
+          ? `جهزت لك خطة متعددة الخطوات (**${parsedAgentDrafts.length} بطاقات**) أدناه — راجعها ونفذها بنقرة واحدة.`
+          : `I prepared a **${parsedAgentDrafts.length}-step action plan** below — review the cards and execute them in 1 click.`;
+    }
+
+    const navActions: AdminAiAction[] =
+      first.type === "generate_report"
+        ? role === "ops_admin"
+          ? [{ label: ar ? "مساحة عملي" : "My Workspace", href: "/admin/workspace" }]
+          : [{ label: ar ? "التقارير" : "Reports", href: "/admin/reports" }]
+        : first.type === "review_exception"
+          ? [{ label: ar ? "الاستثناءات" : "Exceptions", href: "/admin/exceptions?status=pending", kind: "filter" }]
+          : first.type === "review_worker"
+            ? [{ label: ar ? "الموظفين المعلقين" : "Pending Workers", href: "/admin/workers?status=pending", kind: "filter" }]
+            : first.type === "create_project" || first.type === "assign_project_am"
+              ? [{ label: ar ? "المشاريع" : "Projects", href: role === "ops_admin" ? "/admin/workspace?tab=projects" : "/admin/projects" }]
+              : first.type === "create_workspace_account"
+                ? [{ label: ar ? "الحسابات" : "Workspace", href: "/admin/workspace?tab=accounts" }]
+                : role === "ops_admin"
+                  ? [{ label: ar ? "مهامي" : "My Tasks", href: "/admin/workspace?tab=tasks" }]
+                  : [{ label: ar ? "كل المهام" : "All Tasks", href: "/admin/tasks" }];
+
+    return {
+      reply,
+      actions: sanitizeAdminAiActions(navActions, role),
+      draft: first,
+      drafts: parsedAgentDrafts,
+    };
+  }
+
+  // Sherif-Only Completion Lock explanation when an Account Manager asks to approve/complete a task
+  if (
+    role === "ops_admin" &&
+    (/\b(approve|accept|complete|finish)\b[^.!?\n]{0,45}\b(task|directive)\b/i.test(q) ||
+      /\bmark\b[^.!?\n]{0,45}\b(completed|done)\b/i.test(q) ||
+      /(وافق|اعتمد|اقبل|خلّص|خلص|اقفل)\s*(على\s*)?(تاسك|التاسك|مهمة|المهمة)/.test(message))
+  ) {
+    return {
+      reply: eg
+        ? "الموافقة النهائية وإنهاء التاسك (Completed) مقتصرة على **شريف (Sherif · Super Admin)** فقط. كـ Account Manager تقدر تراجع التاسك في **AM Edit** وتبعته لـ **Review by Sherif** (مثلاً: «ابعت التاسك لمراجعة شريف»)."
+        : ar
+          ? "اعتماد المهام وتحويلها إلى **مكتملة (Completed)** مقتصر على **شريف (Sherif · Super Admin)** فقط. يمكنك مراجعة المهمة في مرحلة **AM Edit** وإرسالها إلى **مراجعة شريف (Review by Sherif)**."
+          : 'Only **Sherif (Super Admin)** can approve or mark tasks as **Completed**. As an Account Manager, you can review the task in **AM Edit** and send it to **Review by Sherif** instead (for example: "Send <task> to Sherif for review").',
+      actions: sanitizeAdminAiActions(
+        [{ label: ar ? "مهام AM Edit" : "Tasks in AM Edit", href: "/admin/workspace?tab=tasks&status=edit", kind: "filter" }],
+        role,
+      ),
+      draft: null,
+      drafts: [],
+    };
+  }
+
+  // Team reminder for ops_admin (individual worker only)
+  if (
+    role === "ops_admin" &&
+    (/\b(send|draft|write)\s+(a\s+)?(team\s+)?(reminder|message|ping)\b/i.test(q) ||
+      /(ابعت|ارسل|أرسل)\s*(تذكير|رسالة|تنبيه\s*شغل)/.test(message))
+  ) {
+    const matchedWorkers = matchWorkersInText(message, getAllRoster(ctx));
+    if (matchedWorkers.ids.length > 0) {
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "send_hr_alert",
+          title: ar ? "تذكير بمتابعة المهمة" : "Task Follow-Up Reminder",
+          message: message.trim(),
+          alertType: "schedule",
+          priority: "medium",
+          recipient: "individual",
+          workerIds: matchedWorkers.ids,
+        },
+        role,
+        ctx,
+      );
+      if (draft) {
+        return {
+          reply: eg
+            ? `جهزتلك تذكير لفريقك (${matchedWorkers.names.join("، ")}) تحت — راجعه واضغط إرسال.`
+            : ar
+              ? `جهزت تذكيراً لـ (${matchedWorkers.names.join("، ")}) أدناه — راجعه واضغط تأكيد الإرسال.`
+              : `I prepared a team reminder for ${matchedWorkers.names.join(", ")} below — review and confirm to send.`,
+          actions: sanitizeAdminAiActions([{ label: ar ? "مهامي" : "My Tasks", href: "/admin/workspace?tab=tasks" }], role),
+          draft,
+          drafts: [draft],
+        };
+      }
     }
   }
 

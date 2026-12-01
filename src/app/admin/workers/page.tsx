@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import Link from "next/link";
 import {
   collection,
@@ -13,6 +13,7 @@ import {
   serverTimestamp,
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
+import { resolveAdminRole } from "@/lib/admin/nav";
 import { DEPARTMENTS } from "@/lib/admin/constants";
 import { deleteWorkerCascade } from "@/lib/admin/deleteWorkerCascade";
 import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
@@ -903,7 +904,24 @@ export default function AdminWorkersPage() {
     whatsapp: "M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z",
   };
 
-  const [showAnalytics, setShowAnalytics] = useState(true);
+  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (filtersRef.current && !filtersRef.current.contains(e.target as Node)) {
+        setFiltersOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [filtersOpen]);
+
+  const secondaryFilterCount =
+    (departmentFilter ? 1 : 0) + (roleFilter ? 1 : 0) + (onlineOnly ? 1 : 0);
 
   const deptAnalyticsData = useMemo(() => {
     const map = new Map<string, { dept: string; Staff: number; OpenTasks: number; Completed: number }>();
@@ -941,7 +959,7 @@ export default function AdminWorkersPage() {
   }, [workers, liveActiveSessionsByWorker, t]);
 
   return (
-    <div dir={dir} className="space-y-5 pb-24">
+    <div dir={dir} className="space-y-4 pb-24">
       <PageHeader
         title={t("سجل الموظفين (Workers)", "Workers & Team Roster")}
         description={t(
@@ -996,44 +1014,59 @@ export default function AdminWorkersPage() {
         }
       />
 
-      {/* Existing Staff Onboarding Banner (HR-POL-2026) */}
+      {/* Collapsible Staff Onboarding Bar (HR-POL-2026) */}
       {!loading && stats.approved > 0 && (
-        <div className="ui-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
+        <div className="space-y-2">
+          <button
+            type="button"
+            aria-expanded={onboardingOpen}
+            onClick={() => setOnboardingOpen((v) => !v)}
+            className="mft-archive-bar"
+          >
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span className="rounded-md bg-red-600 px-2 py-0.5 text-[10px] font-semibold uppercase text-white">
                 HR-POL-2026
               </span>
-              <h3 className="text-sm font-bold text-zinc-900">
-                {t(
-                  "إعداد الموظفين الحاليين والجدد (تاريخ التعيين · بدء النظام · الراتب · رصيد الإجازات)",
-                  "Worker Onboarding & Tenure Control (Joining Date · System Start · Rate · Leave)",
-                )}
-              </h3>
-            </div>
-            <p className="text-xs text-zinc-500">
-              {t(
-                `اضغط على زر «🗓️ التعيين والراتب» أمام أي موظف لتحديد تاريخ التحاقه بالشركة وأجر الساعة وتاريخ بدء الحساب بالنظام الجديد.${stats.missingHire > 0 ? ` (${stats.missingHire} موظف بحاجة لتحديد تاريخ التعيين)` : ""}`,
-                `Click "🗓️ Set Joining Date & Rate" on any worker to set their Company Joining Date, Hourly Rate, and MFT Attendance Start Date.${stats.missingHire > 0 ? ` (${stats.missingHire} worker(s) still need a joining date)` : ""}`,
+              <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200 truncate">
+                {t("إعداد الموظفين وتاريخ التعيين والراتب", "Onboarding & Tenure Controls")}
+              </span>
+              {stats.missingHire > 0 && (
+                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                  {t(`${stats.missingHire} بدون تاريخ تعيين`, `${stats.missingHire} missing joining date`)}
+                </span>
               )}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => void handleBulkStartToday()}
-              className="rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50 transition-colors"
-            >
-              {t("⚡ ضبط بدء النظام للكل = اليوم", "⚡ Set All System Start = Today")}
-            </button>
-            <Link
-              href="/admin/hr?tab=people&sub=compliance"
-              className="brutal-btn"
-            >
-              {t("فتح جدول التعديل الجماعي ←", "Bulk Edit All Dates →")}
-            </Link>
-          </div>
+            </div>
+            <span className="text-[11px] font-semibold text-zinc-500 shrink-0">
+              {onboardingOpen ? t("إخفاء ▴", "Hide ▴") : t("أدوات الإعداد ▾", "Bulk tools ▾")}
+            </span>
+          </button>
+
+          {onboardingOpen && (
+            <div className="ui-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 animate-fade-in">
+              <p className="text-xs text-zinc-500">
+                {t(
+                  `اضغط على زر «🗓️ التعيين والراتب» أمام أي موظف لتحديد تاريخ التحاقه بالشركة وأجر الساعة وتاريخ بدء الحساب بالنظام الجديد.${stats.missingHire > 0 ? ` (${stats.missingHire} موظف بحاجة لتحديد تاريخ التعيين)` : ""}`,
+                  `Click "🗓️ Set Joining Date & Rate" on any worker to set their Company Joining Date, Hourly Rate, and MFT Attendance Start Date.${stats.missingHire > 0 ? ` (${stats.missingHire} worker(s) still need a joining date)` : ""}`,
+                )}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => void handleBulkStartToday()}
+                  className="rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50 transition-colors"
+                >
+                  {t("⚡ ضبط بدء النظام للكل = اليوم", "⚡ Set All System Start = Today")}
+                </button>
+                <Link
+                  href="/admin/hr?tab=people&sub=compliance"
+                  className="brutal-btn"
+                >
+                  {t("فتح جدول التعديل الجماعي ←", "Bulk Edit All Dates →")}
+                </Link>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1112,7 +1145,7 @@ export default function AdminWorkersPage() {
       )}
 
       {/* Tabs + filters */}
-      <div className="ui-card overflow-hidden">
+      <div className="ui-card">
         <div
           role="tablist"
           aria-label="Worker account status filter"
@@ -1151,33 +1184,76 @@ export default function AdminWorkersPage() {
             {filteredWorkers.length} / {workers.length}
           </span>
         </div>
-        <div className="flex flex-col gap-2 p-3 md:flex-row md:items-center">
-          <div className="relative flex-1">
+        <div className="flex flex-wrap items-center gap-2 p-3">
+          <div className="relative flex-1 min-w-[200px]">
             <svg className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <path strokeLinecap="round" strokeLinejoin="round" d={STATE_ICONS.search} />
             </svg>
             <input id="workers-search" value={searchFilter} onChange={(e) => setSearchFilter(e.target.value)} placeholder={t("ابحث بالاسم أو البريد أو المدينة أو المهارات…", "Search name, email, city, skills…")} className="brutal-input ps-9" />
           </div>
-          <select value={departmentFilter} onChange={(e) => setDepartmentFilter(e.target.value)} className="brutal-input md:w-44" aria-label="Department">
-            <option value="">{t("كل الأقسام", "All departments")}</option>
-            {DEPARTMENTS.map((d) => (
-              <option key={d.value} value={d.value}>
-                {d.label}
-              </option>
-            ))}
-          </select>
-          <select value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)} className="brutal-input md:w-44" aria-label="Role">
-            <option value="">{t("كل الوظائف", "All roles")}</option>
-            {uniqueRoles.map((r) => (
-              <option key={r} value={r}>
-                {formatRole(r)}
-              </option>
-            ))}
-          </select>
-          <label className="flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border border-zinc-200 px-3 py-2 text-xs font-medium text-zinc-600">
-            <input type="checkbox" className="mft-check" checked={!!onlineOnly} onChange={(e) => setOnlineOnly(e.target.checked ? "1" : "")} />
-            {t("المتصلون فقط", "Online only")}
-          </label>
+          <div className="relative" ref={filtersRef}>
+            <button
+              type="button"
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen((v) => !v)}
+              className={`brutal-btn-outline ${secondaryFilterCount > 0 ? "!border-zinc-900 !text-zinc-900" : ""}`}
+            >
+              <span>{t("تصفية", "Filters")}</span>
+              {secondaryFilterCount > 0 && (
+                <span className="rounded-full bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  {secondaryFilterCount}
+                </span>
+              )}
+              <span className="text-[10px] opacity-60">▾</span>
+            </button>
+            {filtersOpen && (
+              <div className="absolute end-0 top-full z-40 mt-1.5 w-72 space-y-3 rounded-xl border border-zinc-200 bg-white p-3.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-zinc-500">
+                    {t("القسم", "Department")}
+                  </label>
+                  <select value={departmentFilter} onChange={(e) => setDepartmentFilter(e.target.value)} className="brutal-input w-full text-xs" aria-label="Department">
+                    <option value="">{t("كل الأقسام", "All departments")}</option>
+                    {DEPARTMENTS.map((d) => (
+                      <option key={d.value} value={d.value}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-zinc-500">
+                    {t("الوظيفة", "Role")}
+                  </label>
+                  <select value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)} className="brutal-input w-full text-xs" aria-label="Role">
+                    <option value="">{t("كل الوظائف", "All roles")}</option>
+                    {uniqueRoles.map((r) => (
+                      <option key={r} value={r}>
+                        {formatRole(r)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 px-3 py-2 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:text-zinc-300">
+                  <input type="checkbox" className="mft-check" checked={!!onlineOnly} onChange={(e) => setOnlineOnly(e.target.checked ? "1" : "")} />
+                  {t("المتصلون الآن فقط", "Online now only")}
+                </label>
+                {secondaryFilterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDepartmentFilter("");
+                      setRoleFilter("");
+                      setOnlineOnly("");
+                    }}
+                    className="w-full rounded-lg border border-zinc-200 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                  >
+                    {t("مسح التصفية", "Clear filters")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           {hasFilters && (
             <button type="button" onClick={clearWorkerFilters} className="px-2 text-xs font-semibold text-red-600 hover:underline cursor-pointer">
               {t("إعادة ضبط", "Reset")}
@@ -1796,12 +1872,18 @@ export default function AdminWorkersPage() {
                                     ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                                     : t.status === "pending-approval"
                                     ? "bg-amber-50 text-amber-800 border-amber-200"
+                                    : t.status === "edit"
+                                    ? "bg-violet-50 text-violet-800 border-violet-200"
                                     : t.status === "in-progress"
                                     ? "bg-blue-50 text-blue-700 border-blue-200"
                                     : "bg-zinc-100 text-zinc-700 border-zinc-200"
                                 }`}
                               >
-                                {t.status.replace(/-/g, " ")}
+                                {t.status === "pending-approval"
+                                  ? "Review by Sherif"
+                                  : t.status === "edit"
+                                    ? "AM Edit"
+                                    : t.status.replace(/-/g, " ")}
                               </span>
                             </div>
                             <p className="text-[11px] text-zinc-500">
@@ -2199,8 +2281,11 @@ export default function AdminWorkersPage() {
                     >
                       <option value="assigned">Assigned</option>
                       <option value="in-progress">In Progress</option>
-                      <option value="pending-approval">Pending Approval</option>
-                      <option value="completed">Completed</option>
+                      <option value="edit">AM Edit</option>
+                      <option value="pending-approval">Review by Sherif</option>
+                      {resolveAdminRole(auth.currentUser?.email) === "super_admin" && (
+                        <option value="completed">Completed (Sherif)</option>
+                      )}
                     </select>
                   </div>
 

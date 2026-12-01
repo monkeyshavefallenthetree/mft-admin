@@ -6,6 +6,7 @@
 
 import type {
   AdminAiChatResponse,
+  AdminAiDialect,
   AdminAiHistoryTurn,
   AdminAiStatusResponse,
 } from "@/lib/admin/adminAiTypes";
@@ -23,8 +24,7 @@ import {
 } from "@/lib/server/adminAiContext";
 import {
   buildAdminSystemPrompt,
-  hasTaskCreationIntent,
-  parseTaskDraftsFromPrompt,
+  parseAgentDraftsFromPrompt,
   runAdminAiLocal,
   sanitizeAdminAiActions,
   sanitizeAdminAiDrafts,
@@ -185,9 +185,16 @@ export async function handleAdminAiPost(
 
   const history = sanitizeHistory(bodyObj.history);
   const pathname = typeof bodyObj.pathname === "string" ? bodyObj.pathname.trim().slice(0, 120) : "/admin";
+  const rawDialect = typeof bodyObj.dialect === "string" ? bodyObj.dialect.trim() : "";
+  const dialect: AdminAiDialect | undefined =
+    rawDialect === "ar-EG" || rawDialect === "ar-SA" || rawDialect === "en-US"
+      ? rawDialect
+      : undefined;
+  const voiceMode = bodyObj.voiceMode === true;
 
   const ctx: AdminAiWorkspaceContext = await loadAdminAiContext({
     role: authRes.role,
+    actorUid: authRes.uid,
     actorEmail: authRes.email,
     pathname,
     idToken: authRes.idToken,
@@ -197,7 +204,7 @@ export async function handleAdminAiPost(
   });
 
   const serializedContext = serializeAdminContext(ctx, 6_200);
-  const systemPrompt = buildAdminSystemPrompt(authRes.role, serializedContext);
+  const systemPrompt = buildAdminSystemPrompt(authRes.role, serializedContext, { dialect, voiceMode });
 
   const providers = getConfiguredAiProviders(deps.env);
   const anyExternalConfigured = providers.some((p) => p.configured);
@@ -206,7 +213,7 @@ export async function handleAdminAiPost(
     {
       systemPrompt,
       messages: [...history, { role: "user", content: message }],
-      maxTokens: 1_050,
+      maxTokens: 1_500,
       temperature: 0.3,
     },
     {
@@ -220,19 +227,26 @@ export async function handleAdminAiPost(
     let sanitizedActions = sanitizeAdminAiActions(parsed?.actions, authRes.role);
     let sanitizedDrafts = sanitizeAdminAiDrafts(parsed?.drafts, parsed?.draft, authRes.role, ctx);
 
-    // CRITICAL FALLBACK: If the user asked to create task(s) and the external LLM replied
-    // in plain text (or with malformed JSON) without emitting valid create_task draft(s),
-    // synthesize structured editable task card(s) automatically from the prompt + live context!
-    const canCreateTasks = authRes.role === "super_admin" || authRes.role === "ops_admin";
-    if (canCreateTasks && sanitizedDrafts.length === 0 && hasTaskCreationIntent(message)) {
-      sanitizedDrafts = parseTaskDraftsFromPrompt(message, ctx);
+    // CRITICAL FALLBACK: If the user asked for task(s), reports, projects, accounts, or approvals
+    // and the external LLM replied in plain text (or with malformed JSON) without emitting valid
+    // structured draft(s), synthesize the confirmed interactive card(s) automatically!
+    if (sanitizedDrafts.length === 0) {
+      sanitizedDrafts = parseAgentDraftsFromPrompt(message, ctx);
       if (sanitizedDrafts.length > 0 && sanitizedActions.length === 0) {
-        sanitizedActions = sanitizeAdminAiActions(
-          authRes.role === "ops_admin"
-            ? [{ label: "My Tasks", href: "/admin/workspace?tab=tasks", kind: "navigate" }]
-            : [{ label: "All Tasks", href: "/admin/tasks", kind: "navigate" }],
-          authRes.role,
-        );
+        const firstDraft = sanitizedDrafts[0];
+        const fallbackHref =
+          firstDraft.type === "generate_report"
+            ? authRes.role === "ops_admin"
+              ? { label: "My Workspace", href: "/admin/workspace", kind: "navigate" as const }
+              : { label: "Reports", href: "/admin/reports", kind: "navigate" as const }
+            : firstDraft.type === "review_exception"
+              ? { label: "Exceptions", href: "/admin/exceptions?status=pending", kind: "filter" as const }
+              : firstDraft.type === "review_worker"
+                ? { label: "Workers", href: "/admin/workers?status=pending", kind: "filter" as const }
+                : authRes.role === "ops_admin"
+                  ? { label: "My Tasks", href: "/admin/workspace?tab=tasks", kind: "navigate" as const }
+                  : { label: "All Tasks", href: "/admin/tasks", kind: "navigate" as const };
+        sanitizedActions = sanitizeAdminAiActions([fallbackHref], authRes.role);
       }
     }
 
@@ -259,7 +273,7 @@ export async function handleAdminAiPost(
     );
   }
 
-  const localRes = runAdminAiLocal(message, ctx);
+  const localRes = runAdminAiLocal(message, ctx, { dialect, voiceMode });
   const localDrafts = sanitizeAdminAiDrafts(localRes.drafts, localRes.draft, authRes.role, ctx);
   const payload: AdminAiChatResponse = {
     ok: true,

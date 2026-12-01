@@ -17,6 +17,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import type { AdminRole } from "@/lib/admin/nav";
+import type { StatusCategory } from "@/components/admin/projects/types";
 import type { StoredPushSubscription } from "@/lib/chatNotifications";
 
 export type AdminNotificationCategory = "chat" | "project" | "task" | "client" | "hr";
@@ -34,6 +35,12 @@ export interface AdminNotificationDoc {
   actorName?: string | null;
   assignedByName?: string | null;
   assignedByEmail?: string | null;
+  taskStage?: StatusCategory | null;
+  workerNames?: string[] | null;
+  finishedAtIso?: string | null;
+  editsCount?: number | null;
+  editsPreview?: string | null;
+  returnedBySherif?: boolean | null;
   entityId?: string | null;
   projectId?: string | null;
   taskId?: string | null;
@@ -93,6 +100,12 @@ export interface NotifyAdminsInput {
   actorName?: string;
   assignedByName?: string | null;
   assignedByEmail?: string | null;
+  taskStage?: StatusCategory | null;
+  workerNames?: string[] | null;
+  finishedAtIso?: string | null;
+  editsCount?: number | null;
+  editsPreview?: string | null;
+  returnedBySherif?: boolean | null;
   entityId?: string;
   projectId?: string;
   taskId?: string;
@@ -300,6 +313,14 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
     actorName: input.actorName ?? null,
     assignedByName: input.assignedByName ?? null,
     assignedByEmail: input.assignedByEmail ?? null,
+    taskStage: input.taskStage ?? null,
+    workerNames: Array.isArray(input.workerNames)
+      ? input.workerNames.map((w) => (typeof w === "string" ? w.trim() : "")).filter(Boolean)
+      : null,
+    finishedAtIso: input.finishedAtIso ?? null,
+    editsCount: typeof input.editsCount === "number" && Number.isFinite(input.editsCount) ? input.editsCount : null,
+    editsPreview: input.editsPreview ?? null,
+    returnedBySherif: typeof input.returnedBySherif === "boolean" ? input.returnedBySherif : null,
     entityId: input.entityId ?? null,
     projectId: input.projectId ?? null,
     taskId: input.taskId ?? null,

@@ -527,9 +527,10 @@ export default function TaskAttributionLedger({
             className="cursor-pointer rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-1.5 text-xs font-medium text-zinc-700"
           >
             <option value="all">All Statuses</option>
-            <option value="assigned">To Do</option>
+            <option value="assigned">Assigned</option>
             <option value="in-progress">In Progress</option>
-            <option value="pending-approval">Pending Review</option>
+            <option value="edit">AM Edit</option>
+            <option value="pending-approval">Review by Sherif</option>
             <option value="completed">Completed</option>
           </select>
 

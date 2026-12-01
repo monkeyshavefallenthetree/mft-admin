@@ -2,9 +2,19 @@ import type { AdminRole } from "@/lib/admin/nav";
 
 export type AdminAiMessageRole = "user" | "assistant";
 
+export type AdminAiDialect = "ar-EG" | "ar-SA" | "en-US";
+
 export interface AdminAiHistoryTurn {
   role: AdminAiMessageRole;
   content: string;
+}
+
+export interface AdminAiChatRequest {
+  message: string;
+  history?: AdminAiHistoryTurn[];
+  pathname?: string;
+  dialect?: AdminAiDialect;
+  voiceMode?: boolean;
 }
 
 export interface AdminAiAction {
@@ -27,7 +37,67 @@ export interface AdminAiCreateTaskDraft {
   projectName?: string;
   accountId?: string;
   accountName?: string;
+  briefItems?: Array<{ title: string; link?: string; description?: string }>;
   subtasks?: string[];
+}
+
+export interface AdminAiUpdateTaskDraft {
+  type: "update_task";
+  action: "status" | "approve" | "reject" | "reassign";
+  taskId: string;
+  taskTitle?: string;
+  status?: "assigned" | "in-progress" | "edit" | "pending-approval" | "completed";
+  assignedTo?: string[];
+  assignedWorkerNames?: string[];
+  rejectionReason?: string;
+}
+
+export interface AdminAiCreateProjectDraft {
+  type: "create_project";
+  name: string;
+  clientName?: string;
+  description?: string;
+  status?: "active" | "on-hold" | "completed";
+  accountId?: string;
+  accountName?: string;
+  accountManagerEmails?: string[];
+}
+
+export interface AdminAiCreateWorkspaceAccountDraft {
+  type: "create_workspace_account";
+  name: string;
+  industry?: string;
+  status?: "active" | "onboarding" | "paused" | "archived";
+  priority?: "high" | "normal" | "low";
+  ownerEmail?: string;
+  notes?: string;
+  services?: string[];
+}
+
+export interface AdminAiAssignProjectAmDraft {
+  type: "assign_project_am";
+  projectId: string;
+  projectName?: string;
+  accountManagerEmails: string[];
+}
+
+export interface AdminAiReviewExceptionDraft {
+  type: "review_exception";
+  exceptionId: string;
+  decision: "approved" | "rejected";
+  workerId?: string;
+  workerName?: string;
+  exceptionType?: string;
+  exceptionDate?: string;
+  reviewNote?: string;
+}
+
+export interface AdminAiReviewWorkerDraft {
+  type: "review_worker";
+  workerId: string;
+  decision: "approved" | "rejected";
+  workerName?: string;
+  department?: string;
 }
 
 export interface AdminAiSendHrAlertDraft {
@@ -39,6 +109,27 @@ export interface AdminAiSendHrAlertDraft {
   recipient: "all" | "department" | "individual";
   department?: string;
   workerIds?: string[];
+}
+
+export type AdminAiReportType =
+  | "attendance"
+  | "payroll"
+  | "exceptions_reimbursements"
+  | "projects_tasks"
+  | "am_workload";
+
+export type AdminAiReportPeriod = "today" | "week" | "cycle" | "month" | "all";
+
+export interface AdminAiGenerateReportDraft {
+  type: "generate_report";
+  reportType: AdminAiReportType;
+  title?: string;
+  period?: AdminAiReportPeriod;
+  startDate?: string;
+  endDate?: string;
+  filterAmEmail?: string;
+  filterProjectId?: string;
+  filterWorkerId?: string;
 }
 
 export interface AdminAiClientReplyDraft {
@@ -58,7 +149,14 @@ export interface AdminAiHrNoticeDraft {
 
 export type AdminAiDraft =
   | AdminAiCreateTaskDraft
+  | AdminAiUpdateTaskDraft
+  | AdminAiCreateProjectDraft
+  | AdminAiCreateWorkspaceAccountDraft
+  | AdminAiAssignProjectAmDraft
+  | AdminAiReviewExceptionDraft
+  | AdminAiReviewWorkerDraft
   | AdminAiSendHrAlertDraft
+  | AdminAiGenerateReportDraft
   | AdminAiClientReplyDraft
   | AdminAiHrNoticeDraft;
 

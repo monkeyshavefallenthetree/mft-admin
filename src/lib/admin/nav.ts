@@ -23,7 +23,7 @@ export interface AccountManagerProfile {
 }
 
 const KNOWN_ADMIN_DISPLAY_NAMES: Record<string, string> = {
-  "admin@mft.com": "Super Admin",
+  "admin@mft.com": "Sherif",
   "doaa@mft.com": "Doaa",
   "gloria@mft.com": "Gloria",
   "hr@mft.com": "HR Admin",
@@ -140,7 +140,7 @@ export function getAdminRoleMeta(role: AdminRole): {
     default:
       return {
         role: "super_admin",
-        label: "Super Admin",
+        label: "Sherif · Super Admin",
         badgeClass: "border-red-200 bg-red-50 text-red-700",
         defaultHref: "/admin",
       };

@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { PROJECT_STATUSES, PROJECT_TYPES } from "@/lib/admin/constants";
+import type { AdminRole } from "@/lib/admin/nav";
 import { getProjectAmProfiles, type WorkspaceAccount } from "@/lib/admin/workspace";
 import {
   getAssigneeIds,
@@ -16,15 +17,17 @@ import {
 import ProjectListView from "@/components/admin/projects/ProjectListView";
 import ProjectBoardView from "@/components/admin/projects/ProjectBoardView";
 import ProjectGroupChatView from "@/components/admin/projects/ProjectGroupChatView";
+import ProjectClientVaultView from "@/components/admin/projects/ProjectClientVaultView";
 import LinkifiedText from "@/components/admin/ui/LinkifiedText";
 
-export type ProjectDetailViewMode = "list" | "board" | "chat";
+export type ProjectDetailViewMode = "list" | "board" | "chat" | "vault";
 
 interface Props {
   project: Project;
   tasks: TaskRow[];
   workers: Worker[];
   linkedAccount: WorkspaceAccount | null;
+  callerRole?: AdminRole;
   canDeleteProject?: boolean;
   unreadTaskIdSet: Set<string>;
   unreadChatCount: number;
@@ -43,6 +46,7 @@ interface Props {
   onRejectTask: (task: TaskRow) => Promise<void>;
   onQuickUpdateStatus: (taskId: string, newStatus: string) => Promise<void>;
   onQuickUpdatePriority: (taskId: string, newPriority: string) => Promise<void>;
+  onOpenGlobalVaultSearch?: () => void;
 }
 
 export default function WorkspaceProjectDetail({
@@ -50,6 +54,7 @@ export default function WorkspaceProjectDetail({
   tasks,
   workers,
   linkedAccount,
+  callerRole = "ops_admin",
   canDeleteProject = true,
   unreadTaskIdSet,
   unreadChatCount,
@@ -68,6 +73,7 @@ export default function WorkspaceProjectDetail({
   onRejectTask,
   onQuickUpdateStatus,
   onQuickUpdatePriority,
+  onOpenGlobalVaultSearch,
 }: Props) {
   const [taskSearch, setTaskSearch] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("all");
@@ -270,6 +276,7 @@ export default function WorkspaceProjectDetail({
               { id: "list", label: "List View" },
               { id: "board", label: "Board View" },
               { id: "chat", label: "Group Chat" },
+              { id: "vault", label: "Client Data" },
             ] as const
           ).map((v) => {
             const active = activeView === v.id;
@@ -295,7 +302,7 @@ export default function WorkspaceProjectDetail({
           })}
         </div>
 
-        {activeView !== "chat" && (
+        {activeView !== "chat" && activeView !== "vault" && (
           <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
             <input
               type="search"
@@ -352,6 +359,7 @@ export default function WorkspaceProjectDetail({
         <ProjectListView
           tasks={filteredTasks}
           workers={workers}
+          callerRole={callerRole}
           groupBy={groupBy}
           unreadTaskIdSet={unreadTaskIdSet}
           onSelectTask={onSelectTask}
@@ -369,6 +377,7 @@ export default function WorkspaceProjectDetail({
         <ProjectBoardView
           tasks={filteredTasks}
           workers={workers}
+          callerRole={callerRole}
           unreadTaskIdSet={unreadTaskIdSet}
           onSelectTask={onSelectTask}
           onOpenEditTask={onOpenEditTask}
@@ -386,6 +395,14 @@ export default function WorkspaceProjectDetail({
           tasks={tasks}
           workers={workers}
           onSelectTask={onSelectTask}
+        />
+      )}
+
+      {activeView === "vault" && (
+        <ProjectClientVaultView
+          project={project}
+          callerRole={callerRole}
+          onOpenGlobalSearch={onOpenGlobalVaultSearch}
         />
       )}
     </div>

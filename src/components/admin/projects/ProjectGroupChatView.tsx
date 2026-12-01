@@ -183,7 +183,7 @@ export default function ProjectGroupChatView({
             ? `${prettyLocal} · Account Manager`
             : "Account Manager"
           : role === "super_admin"
-          ? "Super Admin"
+          ? "Sherif"
           : u?.email || "Admin");
 
       await sendProjectMessage(db, {
@@ -286,15 +286,15 @@ export default function ProjectGroupChatView({
           <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-red-50/50 border border-red-100">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-7 h-7 rounded-full bg-red-600 text-white font-bold text-xs flex items-center justify-center shrink-0">
-                SA
+                SH
               </span>
               <div className="min-w-0">
-                <p className="text-xs font-semibold text-zinc-900 truncate">Super Admin</p>
+                <p className="text-xs font-semibold text-zinc-900 truncate">Sherif · Super Admin</p>
                 <p className="text-[11px] text-zinc-500 truncate">admin@mft.com</p>
               </div>
             </div>
             <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-red-100/80 text-red-700">
-              Admin
+              Sherif
             </span>
           </div>
 

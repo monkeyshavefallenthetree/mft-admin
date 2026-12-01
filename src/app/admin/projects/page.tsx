@@ -59,12 +59,22 @@ import {
   TaskRow,
   Worker,
   ProjectViewMode,
+  StatusCategory,
+  BriefStrategyItem,
   getAssigneeIds,
   getWorkerDisplayName,
   parseDate,
   SubtaskItem,
+  sanitizeBriefItems,
+  sanitizeSubmissions,
+  sanitizeTaskEdits,
   sanitizeSubtasks,
 } from "@/components/admin/projects/types";
+import {
+  approveTaskBySherif,
+  returnTaskWithFileEdits,
+  sendTaskToSherifReview,
+} from "@/lib/admin/taskWorkflow";
 import ProjectHeaderBar from "@/components/admin/projects/ProjectHeaderBar";
 import ProjectFilterToolbar from "@/components/admin/projects/ProjectFilterToolbar";
 import ProjectListView from "@/components/admin/projects/ProjectListView";
@@ -72,6 +82,8 @@ import ProjectBoardView from "@/components/admin/projects/ProjectBoardView";
 import ProjectCalendarView from "@/components/admin/projects/ProjectCalendarView";
 import ProjectOverviewView from "@/components/admin/projects/ProjectOverviewView";
 import ProjectGroupChatView from "@/components/admin/projects/ProjectGroupChatView";
+import ProjectClientVaultView from "@/components/admin/projects/ProjectClientVaultView";
+import GlobalVaultSearchModal from "@/components/admin/projects/GlobalVaultSearchModal";
 import TaskDetailDrawer from "@/components/admin/projects/TaskDetailDrawer";
 import TaskModalForm from "@/components/admin/projects/TaskModalForm";
 import ProjectModalForm from "@/components/admin/projects/ProjectModalForm";
@@ -131,14 +143,23 @@ export default function AdminProjectsPage() {
     dueDate?: string;
   }>({});
   const [editingTaskModal, setEditingTaskModal] = useState<TaskRow | null>(null);
+  const [showGlobalVaultSearch, setShowGlobalVaultSearch] = useState(false);
 
-  // Deep link: /admin/projects?new=1 or /admin/projects?project=<id>&view=chat
+  // Deep link: /admin/projects?new=1 or /admin/projects?project=<id>&view=chat|vault or /admin/projects?task=<id> or ?vaultSearch=1
   useEffect(() => {
-    const checkUrlParams = () => {
+    const checkUrlParams = (e?: Event) => {
       if (typeof window === "undefined") return;
-      const params = new URLSearchParams(window.location.search);
+      const detailSearch =
+        e && "detail" in e && typeof (e as CustomEvent<{ search?: unknown }>).detail?.search === "string"
+          ? (e as CustomEvent<{ search: string }>).detail.search
+          : window.location.search;
+      const params = new URLSearchParams(detailSearch);
       if (params.get("new") === "1") {
         setShowCreateProject(true);
+        window.history.replaceState(null, "", window.location.pathname);
+      }
+      if (params.get("vaultSearch") === "1") {
+        setShowGlobalVaultSearch(true);
         window.history.replaceState(null, "", window.location.pathname);
       }
       const projParam = params.get("project");
@@ -146,7 +167,7 @@ export default function AdminProjectsPage() {
         setDetailId(projParam);
       }
       const viewParam = params.get("view") as ProjectViewMode | null;
-      if (viewParam && ["list", "board", "calendar", "chat", "overview"].includes(viewParam)) {
+      if (viewParam && ["list", "board", "calendar", "chat", "vault", "overview"].includes(viewParam)) {
         setViewMode(viewParam);
       }
       const taskParam = params.get("task");
@@ -810,6 +831,7 @@ export default function AdminProjectsPage() {
     photo: string;
     workerIds: string[];
     notificationMessage: string;
+    briefItems?: BriefStrategyItem[];
     subtasks?: SubtaskItem[];
   }) => {
     if (!detailId) return;
@@ -827,12 +849,16 @@ export default function AdminProjectsPage() {
             (a.ownerEmail || "").trim().toLowerCase() === currentAdminInfo.email),
       ) ?? null;
 
-    const assignedWorkerNames = formData.workerIds
-      .map((id) => {
-        const w = workers.find((x) => x.id === id);
-        return w ? getWorkerDisplayName(w, id) : id;
-      })
-      .join(", ");
+    const assignedWorkerNamesList = formData.workerIds.map((id) => {
+      const w = workers.find((x) => x.id === id);
+      return w ? getWorkerDisplayName(w, id) : id;
+    });
+    const assignedWorkerNames = assignedWorkerNamesList.join(", ");
+
+    const safeStatus =
+      !currentAdminInfo.isSuperAdmin && formData.status === "completed"
+        ? "assigned"
+        : formData.status || "assigned";
 
     const assignedToVal = formData.workerIds.length === 1 ? formData.workerIds[0] : formData.workerIds;
     const attribution = buildTaskCreateAttribution({
@@ -853,12 +879,16 @@ export default function AdminProjectsPage() {
       assignedTo: assignedToVal,
       assignedWorkerName: assignedWorkerNames || "Unassigned",
       priority: formData.priority,
-      status: formData.status || "assigned",
+      status: safeStatus,
       startDate: formData.startDate ? new Date(`${formData.startDate}T12:00:00Z`) : null,
       dueDate: formData.dueDate ? new Date(`${formData.dueDate}T12:00:00Z`) : null,
       photo: formData.photo || null,
+      briefItems: sanitizeBriefItems(formData.briefItems),
       subtasks: sanitizeSubtasks(formData.subtasks),
       ...attribution,
+      ...(safeStatus === "pending-approval"
+        ? { sentToSherifReviewAt: serverTimestamp(), sentToSherifByName: actorName }
+        : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -888,9 +918,11 @@ export default function AdminProjectsPage() {
           taskId: taskRef.id,
           projectId: detailId,
           projectName: detailProject?.name || null,
+          taskStage: safeStatus,
           assignedByName: actorName,
           assignedByEmail: actor.email,
           assignedByRole: actor.role,
+          workerNames: assignedWorkerNamesList,
           priority: formData.priority || "medium",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -911,6 +943,7 @@ export default function AdminProjectsPage() {
       ...scopedAdminNotifyTarget(detailProject?.accountManagerEmail),
       category: "task",
       eventType: "task_created",
+      taskStage: safeStatus as StatusCategory,
       title: `📋 Task Assigned by ${actorName}${detailProject?.name ? ` (${detailProject.name})` : ""}: ${formData.title}`,
       body: `${actorName} assigned "${formData.title}" to ${assignedWorkerNames || "Unassigned"}.`,
       href: `/admin/projects?project=${encodeURIComponent(detailId)}&task=${encodeURIComponent(taskRef.id)}`,
@@ -918,6 +951,7 @@ export default function AdminProjectsPage() {
       actorName,
       assignedByName: actorName,
       assignedByEmail: actor.email,
+      workerNames: assignedWorkerNamesList,
       taskId: taskRef.id,
       projectId: detailId,
     });
@@ -936,6 +970,7 @@ export default function AdminProjectsPage() {
     photo: string;
     workerIds: string[];
     notificationMessage: string;
+    briefItems?: BriefStrategyItem[];
     subtasks?: SubtaskItem[];
   }) => {
     if (!editingTaskModal) return;
@@ -944,12 +979,20 @@ export default function AdminProjectsPage() {
     const actor = resolveTaskActor(currentAdmin);
     const actorName = actor.name;
 
-    const assignedWorkerNames = formData.workerIds
-      .map((id) => {
-        const w = workers.find((x) => x.id === id);
-        return w ? getWorkerDisplayName(w, id) : id;
-      })
-      .join(", ");
+    if (
+      !currentAdminInfo.isSuperAdmin &&
+      formData.status === "completed" &&
+      editingTaskModal.status !== "completed"
+    ) {
+      toast.warning("Only Sherif can mark a task completed");
+      return;
+    }
+
+    const assignedWorkerNamesList = formData.workerIds.map((id) => {
+      const w = workers.find((x) => x.id === id);
+      return w ? getWorkerDisplayName(w, id) : id;
+    });
+    const assignedWorkerNames = assignedWorkerNamesList.join(", ");
 
     const assignedToVal = formData.workerIds.length === 1 ? formData.workerIds[0] : formData.workerIds;
     const reassignAttribution = buildTaskReassignAttribution({
@@ -961,6 +1004,7 @@ export default function AdminProjectsPage() {
       assignedAtValue: serverTimestamp(),
     });
 
+    const cleanBrief = sanitizeBriefItems(formData.briefItems);
     await updateDoc(doc(db, "tasks", editingTaskModal.id), {
       title: formData.title,
       description: formData.description,
@@ -972,7 +1016,11 @@ export default function AdminProjectsPage() {
       startDate: formData.startDate ? new Date(`${formData.startDate}T12:00:00Z`) : null,
       dueDate: formData.dueDate ? new Date(`${formData.dueDate}T12:00:00Z`) : null,
       photo: formData.photo || null,
-      subtasks: sanitizeSubtasks(formData.subtasks),
+      briefItems: cleanBrief,
+      ...(cleanBrief.length === 0 ? { subtasks: [] } : {}),
+      ...(formData.status === "pending-approval" && editingTaskModal.status !== "pending-approval"
+        ? { sentToSherifReviewAt: serverTimestamp(), sentToSherifByName: actorName, returnedBySherif: false }
+        : {}),
       ...reassignAttribution,
       updatedAt: serverTimestamp(),
     });
@@ -1063,8 +1111,21 @@ export default function AdminProjectsPage() {
         ...updatedFields,
         updatedAt: serverTimestamp(),
       };
+      if (updatedFields.status === "completed" && !currentAdminInfo.isSuperAdmin) {
+        toast.warning("Only Sherif can mark a task completed");
+        return;
+      }
       if (updatedFields.subtasks !== undefined) {
         payload.subtasks = sanitizeSubtasks(updatedFields.subtasks);
+      }
+      if (updatedFields.briefItems !== undefined) {
+        payload.briefItems = sanitizeBriefItems(updatedFields.briefItems);
+      }
+      if (updatedFields.submissions !== undefined) {
+        payload.submissions = sanitizeSubmissions(updatedFields.submissions);
+      }
+      if (updatedFields.edits !== undefined) {
+        payload.edits = sanitizeTaskEdits(updatedFields.edits);
       }
       if (updatedFields.assignedTo !== undefined) {
         const reassignAttr = buildTaskReassignAttribution({
@@ -1157,12 +1218,41 @@ export default function AdminProjectsPage() {
   };
 
   const handleQuickUpdateStatus = async (taskId: string, newStatus: string) => {
+    const t = tasks.find((x) => x.id === taskId);
+    if (newStatus === "completed" && !currentAdminInfo.isSuperAdmin) {
+      toast.warning("Only Sherif can mark a task completed", {
+        description: "Send this task to Review by Sherif first.",
+      });
+      return;
+    }
+    const callerRole = currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin";
     try {
+      if (t && newStatus === "pending-approval" && t.status !== "pending-approval") {
+        await sendTaskToSherifReview(db, {
+          task: t,
+          workers,
+          projectName: detailProject?.name || t.projectName || null,
+          currentUser: getAuth().currentUser,
+          callerRole,
+        });
+        toast.success("Sent to Review by Sherif");
+        return;
+      }
+      if (t && newStatus === "completed" && currentAdminInfo.isSuperAdmin) {
+        await approveTaskBySherif(db, {
+          task: t,
+          workers,
+          projectName: detailProject?.name || t.projectName || null,
+          currentUser: getAuth().currentUser,
+          callerRole: "super_admin",
+        });
+        toast.success("Approved & marked completed by Sherif");
+        return;
+      }
       await updateDoc(doc(db, "tasks", taskId), {
         status: newStatus,
         updatedAt: serverTimestamp(),
       });
-      const t = tasks.find((x) => x.id === taskId);
       if (t) {
         const currentAdmin = getAuth().currentUser;
         const actor = resolveTaskActor(currentAdmin);
@@ -1190,6 +1280,7 @@ export default function AdminProjectsPage() {
           ...scopedAdminNotifyTarget(detailProject?.accountManagerEmail ?? t.assignedByEmail),
           category: "task",
           eventType: "task_status_changed",
+          taskStage: newStatus as StatusCategory,
           title: `🔄 Task Status · ${actorName}: ${t.title}`,
           body: `${actorName} moved "${t.title}" to ${statusLabel}.`,
           href: detailId
@@ -1240,16 +1331,21 @@ export default function AdminProjectsPage() {
   };
 
   const handleApproveTask = async (task: TaskRow) => {
+    if (!currentAdminInfo.isSuperAdmin) {
+      toast.warning("Only Sherif can approve and mark a task completed");
+      return;
+    }
     try {
-      const currentAdmin = getAuth().currentUser;
-      const actor = resolveTaskActor(currentAdmin);
-      const actorName = actor.name;
-      await updateDoc(doc(db, "tasks", task.id), {
-        status: "completed",
-        approvedAt: serverTimestamp(),
-        approvedBy: actorName,
-        approvedByEmail: actor.email,
-        updatedAt: serverTimestamp(),
+      const approveProjName =
+        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
+        task.projectName ??
+        null;
+      await approveTaskBySherif(db, {
+        task,
+        workers,
+        projectName: approveProjName,
+        currentUser: getAuth().currentUser,
+        callerRole: "super_admin",
       });
 
       // Auto-check if all tasks for this project are complete
@@ -1263,95 +1359,46 @@ export default function AdminProjectsPage() {
           }).catch(() => {});
         }
       }
-
-      const ids = getAssigneeIds(task.assignedTo);
-      const approveAssigner = resolveTaskAssigner(task);
-      const approveProjName =
-        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
-        task.projectName ??
-        null;
-      const approveCopy = formatTaskAssignAlertCopy({
-        actorName,
-        taskTitle: task.title,
-        projectName: approveProjName,
-        action: "approved",
-      });
-      for (const workerId of ids) {
-        await addDoc(collection(db, "alerts"), {
-          recipients: [workerId],
-          title: approveCopy.alertTitle,
-          message: approveCopy.alertMessage,
-          type: "task",
-          taskId: task.id,
-          projectId: task.projectId || null,
-          projectName: approveProjName,
-          assignedByName: approveAssigner.isLegacy ? actorName : approveAssigner.label,
-          assignedByEmail: approveAssigner.email || actor.email,
-          priority: "medium",
-          isRead: false,
-          createdAt: serverTimestamp(),
-          sentAt: serverTimestamp(),
-          sentBy: actorName,
-        }).catch(() => {});
-      }
-
-      if (ids.length > 0) {
-        void sendExpoPushToWorkers(db, {
-          recipientUids: ids,
-          title: approveCopy.pushTitle,
-          body: approveCopy.pushBody,
-          taskId: task.id,
-          taskTitle: task.title,
-        }).catch(() => {});
-      }
-      void notifyAdmins(db, {
-        ...scopedAdminNotifyTarget(
-          (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
-            task.assignedByEmail,
-        ),
-        category: "task",
-        eventType: "task_approved",
-        title: `✅ Task Approved by ${actorName}: ${task.title}`,
-        body: `${actorName} approved task "${task.title}".`,
-        href: task.projectId
-          ? `/admin/projects?project=${encodeURIComponent(task.projectId)}&task=${encodeURIComponent(task.id)}`
-          : `/admin/tasks?task=${encodeURIComponent(task.id)}`,
-        actorUid: currentAdmin?.uid,
-        actorName,
-        assignedByName: approveAssigner.isLegacy ? null : approveAssigner.label,
-        assignedByEmail: approveAssigner.email,
-        taskId: task.id,
-        projectId: task.projectId,
-      });
-      toast.success("Task approved", { description: task.title });
-      void logActivity({ action: "approved", entity: "task", entityId: task.id, label: task.title });
+      toast.success("Task approved & completed by Sherif", { description: task.title });
     } catch (err) {
       console.error("Failed to approve task:", err);
-      toast.error("Failed to approve task");
+      toast.error(err instanceof Error ? err.message : "Failed to approve task");
     }
   };
 
   const handleRejectTask = async (task: TaskRow) => {
     const reason = await promptDialog({
-      title: `Request changes on "${task.title}"`,
-      message: "The task goes back to In progress and assignees are notified with your feedback.",
-      placeholder: "What needs to be revised? (optional)",
+      title: currentAdminInfo.isSuperAdmin
+        ? `Edits by Sherif on "${task.title}"`
+        : `Request edits on "${task.title}"`,
+      message: currentAdminInfo.isSuperAdmin
+        ? "Task returns to AM Edit with Edits by Sherif and notifies both Worker & Account Manager."
+        : "Enter revision notes to log on this task.",
+      placeholder: "Which file and what edits are needed?",
       multiline: true,
-      confirmLabel: "Send back",
+      confirmLabel: currentAdminInfo.isSuperAdmin ? "Send Edits by Sherif" : "Send Edits",
     });
     if (reason === null) return;
 
     try {
-      const currentAdmin = getAuth().currentUser;
-      const actor = resolveTaskActor(currentAdmin);
-      const actorName = actor.name;
-      await updateDoc(doc(db, "tasks", task.id), {
-        status: "in-progress",
-        rejectedAt: serverTimestamp(),
-        rejectedBy: actorName,
-        rejectedByEmail: actor.email,
-        rejectionReason: reason.trim() || "Needs revision",
-        updatedAt: serverTimestamp(),
+      const rejectProjName =
+        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
+        task.projectName ??
+        null;
+      await returnTaskWithFileEdits(db, {
+        task,
+        workers,
+        projectName: rejectProjName,
+        currentUser: getAuth().currentUser,
+        callerRole: currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin",
+        newEdits: [
+          {
+            fileName: task.submissions?.[0]?.title || "General Deliverable",
+            fileLink: task.submissions?.[0]?.link,
+            notes: reason.trim() || "Needs revision",
+          },
+        ],
+        targetStatus: "edit",
       });
 
       if (task.projectId) {
@@ -1360,73 +1407,12 @@ export default function AdminProjectsPage() {
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }
-
-      const ids = getAssigneeIds(task.assignedTo);
-      const rejectAssigner = resolveTaskAssigner(task);
-      const rejectProjName =
-        (task.projectId ? projects.find((p) => p.id === task.projectId)?.name : null) ??
-        task.projectName ??
-        null;
-      const rejectCopy = formatTaskAssignAlertCopy({
-        actorName,
-        taskTitle: task.title,
-        projectName: rejectProjName,
-        customMessage: reason.trim() || "Needs revision",
-        action: "rejected",
+      toast.warning(currentAdminInfo.isSuperAdmin ? "Returned to AM Edit (Edits by Sherif)" : "Edits requested", {
+        description: task.title,
       });
-      for (const workerId of ids) {
-        await addDoc(collection(db, "alerts"), {
-          recipients: [workerId],
-          title: rejectCopy.alertTitle,
-          message: rejectCopy.alertMessage,
-          type: "task",
-          taskId: task.id,
-          projectId: task.projectId || null,
-          projectName: rejectProjName,
-          assignedByName: rejectAssigner.isLegacy ? actorName : rejectAssigner.label,
-          assignedByEmail: rejectAssigner.email || actor.email,
-          priority: "high",
-          isRead: false,
-          createdAt: serverTimestamp(),
-          sentAt: serverTimestamp(),
-          sentBy: actorName,
-        }).catch(() => {});
-      }
-
-      if (ids.length > 0) {
-        void sendExpoPushToWorkers(db, {
-          recipientUids: ids,
-          title: rejectCopy.pushTitle,
-          body: rejectCopy.pushBody,
-          taskId: task.id,
-          taskTitle: task.title,
-        }).catch(() => {});
-      }
-      void notifyAdmins(db, {
-        ...scopedAdminNotifyTarget(
-          (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
-            task.assignedByEmail,
-        ),
-        category: "task",
-        eventType: "task_rejected",
-        title: `⚠️ Changes Requested by ${actorName}: ${task.title}`,
-        body: rejectCopy.alertMessage,
-        href: task.projectId
-          ? `/admin/projects?project=${encodeURIComponent(task.projectId)}&task=${encodeURIComponent(task.id)}`
-          : `/admin/tasks?task=${encodeURIComponent(task.id)}`,
-        actorUid: currentAdmin?.uid,
-        actorName,
-        assignedByName: rejectAssigner.isLegacy ? null : rejectAssigner.label,
-        assignedByEmail: rejectAssigner.email,
-        taskId: task.id,
-        projectId: task.projectId,
-        urgent: true,
-      });
-      toast.warning("Changes requested", { description: task.title });
-      void logActivity({ action: "rejected", entity: "task", entityId: task.id, label: task.title, detail: reason.trim() || "Needs revision" });
     } catch (err) {
       console.error("Failed to reject task:", err);
-      toast.error("Failed to reject task");
+      toast.error("Failed to return task with edits");
     }
   };
 
@@ -1512,6 +1498,7 @@ export default function AdminProjectsPage() {
           <ProjectListView
             tasks={filteredProjectTasks}
             workers={workers}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
             groupBy={groupBy}
             unreadTaskIdSet={unreadTaskIdSet}
             onSelectTask={(task) => setActiveTaskDrawer(task)}
@@ -1533,6 +1520,7 @@ export default function AdminProjectsPage() {
           <ProjectBoardView
             tasks={filteredProjectTasks}
             workers={workers}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
             unreadTaskIdSet={unreadTaskIdSet}
             onSelectTask={(task) => setActiveTaskDrawer(task)}
             onOpenEditTask={(task) => setEditingTaskModal(task)}
@@ -1572,12 +1560,22 @@ export default function AdminProjectsPage() {
           />
         )}
 
+        {/* View Mode 4b: Project Client Data Vault */}
+        {viewMode === "vault" && (
+          <ProjectClientVaultView
+            project={detailProject}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
+            onOpenGlobalSearch={() => setShowGlobalVaultSearch(true)}
+          />
+        )}
+
         {/* View Mode 5: Overview / Dashboard View */}
         {viewMode === "overview" && (
           <ProjectOverviewView
             project={detailProject}
             tasks={currentProjectTasks}
             workers={workers}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
             onSelectTask={(task) => setActiveTaskDrawer(task)}
             onApproveTask={handleApproveTask}
             onRejectTask={handleRejectTask}
@@ -1593,6 +1591,7 @@ export default function AdminProjectsPage() {
           <TaskDetailDrawer
             task={activeTaskDrawer}
             workers={workers}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
             projectName={detailProject.name}
             onClose={() => setActiveTaskDrawer(null)}
             onUpdateTask={handleUpdateTaskField}
@@ -1606,6 +1605,7 @@ export default function AdminProjectsPage() {
         {showCreateTask && (
           <TaskModalForm
             projectName={detailProject.name}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
             prefillStatus={taskModalPrefill.status}
             prefillPriority={taskModalPrefill.priority}
             prefillDueDate={taskModalPrefill.dueDate}
@@ -1619,6 +1619,7 @@ export default function AdminProjectsPage() {
         {editingTaskModal && (
           <TaskModalForm
             initialTask={editingTaskModal}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
             projectName={detailProject.name}
             workers={workers}
             onClose={() => setEditingTaskModal(null)}
@@ -1637,6 +1638,19 @@ export default function AdminProjectsPage() {
             currentEmail={currentAdminInfo.email}
             onClose={() => setEditingProject(null)}
             onSubmit={handleEditProject}
+          />
+        )}
+
+        {/* Global Smart Vault Search Modal (accessible from inside any project vault too) */}
+        {showGlobalVaultSearch && (
+          <GlobalVaultSearchModal
+            projects={projects}
+            callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
+            onClose={() => setShowGlobalVaultSearch(false)}
+            onOpenProjectVault={(pid) => {
+              setDetailId(pid);
+              setViewMode("vault");
+            }}
           />
         )}
       </div>
@@ -1668,6 +1682,7 @@ export default function AdminProjectsPage() {
           setDetailId(p.id);
           setViewMode("chat");
         }}
+        onOpenVaultSearch={() => setShowGlobalVaultSearch(true)}
         onOpenCreateProject={() => setShowCreateProject(true)}
         onOpenEditProject={(p) => setEditingProject(p)}
         onDeleteProject={handleDeleteProject}
@@ -1716,6 +1731,37 @@ export default function AdminProjectsPage() {
           currentEmail={currentAdminInfo.email}
           onClose={() => setEditingProject(null)}
           onSubmit={handleEditProject}
+        />
+      )}
+      {/* Direct ?task=<id> Deep-Link Drawer even when opened from Projects Hub without ?project= */}
+      {activeTaskDrawer && (
+        <TaskDetailDrawer
+          task={activeTaskDrawer}
+          workers={workers}
+          callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
+          projectName={
+            (activeTaskDrawer.projectId
+              ? projects.find((p) => p.id === activeTaskDrawer.projectId)?.name
+              : undefined) || activeTaskDrawer.projectName
+          }
+          onClose={() => setActiveTaskDrawer(null)}
+          onUpdateTask={handleUpdateTaskField}
+          onApproveTask={handleApproveTask}
+          onRejectTask={handleRejectTask}
+          onDeleteTask={handleDeleteTask}
+        />
+      )}
+
+      {/* Global Smart Vault Search Modal (Hub view) */}
+      {showGlobalVaultSearch && (
+        <GlobalVaultSearchModal
+          projects={projects}
+          callerRole={currentAdminInfo.isSuperAdmin ? "super_admin" : "ops_admin"}
+          onClose={() => setShowGlobalVaultSearch(false)}
+          onOpenProjectVault={(pid) => {
+            setDetailId(pid);
+            setViewMode("vault");
+          }}
         />
       )}
     </div>

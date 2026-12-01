@@ -171,14 +171,14 @@ export default function AdminReimbursementsPage() {
   const open = rows.find((r) => r.id === openId) ?? null;
 
   return (
-    <div className="pb-24">
+    <div className="space-y-4 pb-24">
       <PageHeader
         title="Reimbursements · المصروفات"
         description="HR-POL-2026 clause 5 — outdoor missions (ride-hailing proof) and two-stage purchase approvals."
       />
 
       {!settings.policy2026Enabled && (
-        <div className="mb-4 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-900">
+        <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-900">
           <Svg d={STATE_ICONS.error} className="mt-0.5 h-4 w-4 shrink-0" />
           <p>
             HR-POL-2026 is currently <b>disabled</b> in Policies. Workers can still submit claims; approved claims are always added to payroll as an allowance.
@@ -186,7 +186,7 @@ export default function AdminReimbursementsPage() {
         </div>
       )}
 
-      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
         {[
           { label: "Needs pre-approval", value: counts.pre_approval, tone: "text-amber-600", ring: "bg-amber-500" },
           { label: "Invoices to review", value: counts.review, tone: "text-orange-600", ring: "bg-orange-500" },
@@ -201,20 +201,21 @@ export default function AdminReimbursementsPage() {
         ))}
       </div>
 
-      <div className="ui-card mb-4 overflow-hidden">
-        <div className="flex flex-wrap items-center gap-1 border-b border-zinc-100 px-3 pt-2">
+      <div className="ui-card overflow-hidden">
+        <div role="tablist" aria-label="Reimbursement stages" className="flex flex-wrap items-center gap-1 border-b border-zinc-100 px-3 pt-2">
           {TABS.map((t) => (
             <button
               key={t.key}
               type="button"
+              role="tab"
+              aria-selected={tab === t.key}
               id={`reimb-tab-${t.key}`}
               onClick={() => setTab(t.key)}
-              className={`relative flex items-center gap-2 px-3 pb-2.5 pt-1.5 text-[13px] font-medium transition-colors cursor-pointer ${tab === t.key ? "text-zinc-900" : "text-zinc-500 hover:text-zinc-800"}`}
+              className={`mft-tab-btn relative flex items-center gap-2 px-3 pb-2.5 pt-1.5 text-[13px] font-medium transition-colors cursor-pointer ${tab === t.key ? "text-zinc-900" : "text-zinc-500 hover:text-zinc-800"}`}
             >
               {t.label}
               <span className="text-[11px] text-zinc-400" dir="rtl">{t.ar}</span>
               <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${tab === t.key ? "bg-zinc-900 text-white" : "bg-zinc-100 text-zinc-600"}`}>{counts[t.key]}</span>
-              {tab === t.key && <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-red-600" />}
             </button>
           ))}
         </div>

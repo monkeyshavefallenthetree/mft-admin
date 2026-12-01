@@ -46,6 +46,7 @@ const attrMod = await import("../src/lib/admin/taskAttribution.ts");
 const wsMod = await import("../src/lib/admin/workspace.ts");
 const wsSettingsMod = await import("../src/lib/admin/workspaceSettings.ts");
 const projTypesMod = await import("../src/components/admin/projects/types.ts");
+const vaultMod = await import("../src/lib/admin/projectVault.ts");
 
 let passed = 0;
 const failures: string[] = [];
@@ -293,7 +294,9 @@ await test("Account Manager directory derives dynamically from ADMIN_ACCOUNTS wi
   const withSuper = navMod.getAccountManagerDirectory({ includeSuperAdmin: true });
   assert.equal(withSuper.length, 3);
   assert.equal(withSuper[2].email, "admin@mft.com");
-  assert.equal(withSuper[2].name, "Super Admin");
+  assert.equal(withSuper[2].name, "Sherif");
+  assert.equal(navMod.formatAdminDisplayName("admin@mft.com"), "Sherif");
+  assert.equal(navMod.getAdminRoleMeta("super_admin").label, "Sherif · Super Admin");
 
   const future = navMod.getAccountManagerProfile("omar.hassan@mft.com");
   assert.equal(future.name, "Omar Hassan");
@@ -465,7 +468,15 @@ await test("resolveTaskAssigner & legacy attribution labels unify emails, UIDs, 
 
   const byBareSuper = attrMod.resolveTaskAssigner({ createdByName: "Admin" }, workers);
   assert.equal(byBareSuper.key, "admin@mft.com");
-  assert.equal(byBareSuper.label, "Super Admin");
+  assert.equal(byBareSuper.label, "Sherif");
+
+  const byBareSherif = attrMod.resolveTaskAssigner({ createdByName: "Sherif" }, workers);
+  assert.equal(byBareSherif.key, "admin@mft.com");
+  assert.equal(byBareSherif.label, "Sherif");
+
+  const byLegacySuperAdmin = attrMod.resolveTaskAssigner({ createdByName: "Super Admin" }, workers);
+  assert.equal(byLegacySuperAdmin.key, "admin@mft.com");
+  assert.equal(byLegacySuperAdmin.label, "Sherif");
 
   // Worker UID resolution (both with email and without email)
   const byWorkerUid = attrMod.resolveTaskAssigner({ createdBy: "w_sara" }, workers);
@@ -507,7 +518,7 @@ await test("resolveTaskAssigner & legacy attribution labels unify emails, UIDs, 
     backfillIfMissing: true,
   });
   assert.equal(backfilled.assignedByEmail, "admin@mft.com");
-  assert.equal(backfilled.assignedByName, "Super Admin");
+  assert.equal(backfilled.assignedByName, "Sherif");
 });
 
 /* ─────────────────────────── [4] Pure Workspace Logic ─────────────────────────── */
@@ -1340,6 +1351,473 @@ await test("all 6 admin task write sites + admin notification stack propagate & 
   const badgesHook = fs.readFileSync(path.join(rootDir, "src/lib/admin/useAdminBadges.ts"), "utf8");
   assert.match(badgesHook, /formatAdminNotificationBodyWithAssigner/);
   assert.match(badgesHook, /Assigned by \$\{assigner\}/);
+});
+
+/* ─────────────────────────── [7] Round-15 5-Stage Sherif Workflow & Completion Lock ─────────────────────────── */
+console.log("\n[7] Round-15: 5-Stage Sherif Workflow, Brief & Strategy, Submissions, Edits by Sherif & Completion Lock");
+
+await test("sanitizeHttpUrl strictly permits http/https and blocks javascript/data/vbscript/file XSS URLs", () => {
+  assert.equal(projTypesMod.sanitizeHttpUrl("https://figma.com/file/abc"), "https://figma.com/file/abc");
+  assert.equal(projTypesMod.sanitizeHttpUrl("http://localhost:3000/preview"), "http://localhost:3000/preview");
+  assert.equal(projTypesMod.sanitizeHttpUrl("  https://drive.google.com/doc  "), "https://drive.google.com/doc");
+  assert.equal(projTypesMod.sanitizeHttpUrl("javascript:alert(1)"), undefined);
+  assert.equal(projTypesMod.sanitizeHttpUrl("JAVASCRIPT:alert(document.cookie)"), undefined);
+  assert.equal(projTypesMod.sanitizeHttpUrl("data:text/html,<script>alert(1)</script>"), undefined);
+  assert.equal(projTypesMod.sanitizeHttpUrl("vbscript:msgbox(1)"), undefined);
+  assert.equal(projTypesMod.sanitizeHttpUrl("file:///etc/passwd"), undefined);
+  assert.equal(projTypesMod.sanitizeHttpUrl("/relative/path"), undefined);
+  assert.equal(projTypesMod.sanitizeHttpUrl(""), undefined);
+  assert.equal(projTypesMod.sanitizeHttpUrl(null), undefined);
+});
+
+await test("Brief & Strategy (legacy subtasks fallback), Task Submissions, & File-Specific Edits by Sherif helpers", () => {
+  // Legacy fallback when briefItems is missing
+  const legacyBrief = projTypesMod.getTaskBriefItems({
+    subtasks: [
+      { id: "s1", title: "Brand Guidelines", completed: false },
+      { id: "s2", title: "Color Palette", completed: true },
+    ],
+  });
+  assert.equal(legacyBrief.length, 2);
+  assert.equal(legacyBrief[0].title, "Brand Guidelines");
+  assert.equal(legacyBrief[1].title, "Color Palette");
+
+  // Explicit briefItems takes precedence & sanitizes XSS links
+  const explicitBrief = projTypesMod.getTaskBriefItems({
+    briefItems: [
+      { id: "b1", title: "Campaign Brief", link: "https://notion.so/brief", description: "Target Q2 KPIs" },
+      { id: "b2", title: "Unsafe Link", link: "javascript:alert(1)", description: "Should strip link" },
+    ],
+    subtasks: [{ id: "s1", title: "Ignored Legacy", completed: false }],
+  });
+  assert.equal(explicitBrief.length, 2);
+  assert.equal(explicitBrief[0].link, "https://notion.so/brief");
+  assert.equal(explicitBrief[1].link, undefined);
+
+  // Submissions sanitize links & normalize ISO timestamps
+  const subs = projTypesMod.sanitizeSubmissions([
+    {
+      id: "sub_1",
+      title: "Hero Reel v1.mp4",
+      link: "https://drive.google.com/file/1",
+      description: "9:16 final export",
+      submittedByName: "Ahmed Ali",
+      submittedAt: "2026-11-25T10:00:00.000Z",
+    },
+    {
+      id: "sub_2",
+      title: "XSS Reel",
+      link: "javascript:void(0)",
+    },
+  ]);
+  assert.equal(subs.length, 2);
+  assert.equal(subs[0].link, "https://drive.google.com/file/1");
+  assert.equal(subs[1].link, undefined);
+
+  // Edits by Sherif helpers
+  const edits = projTypesMod.sanitizeTaskEdits([
+    {
+      id: "e1",
+      submissionId: "sub_1",
+      fileName: "Hero Reel v1.mp4",
+      fileLink: "https://drive.google.com/file/1",
+      notes: "Fix logo timing at 0:04",
+      byName: "Sherif",
+      byEmail: "admin@mft.com",
+      byRole: "super_admin",
+      createdAt: "2026-11-25T12:00:00.000Z",
+      resolved: false,
+    },
+    {
+      id: "e2",
+      submissionId: "sub_1",
+      fileName: "Hero Reel v1.mp4",
+      notes: "Already done tweak",
+      byName: "Sherif",
+      byRole: "super_admin",
+      createdAt: "2026-11-25T11:00:00.000Z",
+      resolved: true,
+    },
+    {
+      id: "e3",
+      fileName: "Copy Doc",
+      notes: "AM note",
+      byName: "Doaa",
+      byRole: "ops_admin",
+      createdAt: "2026-11-25T11:30:00.000Z",
+      resolved: false,
+    },
+  ]);
+  assert.equal(edits.length, 3);
+  assert.equal(projTypesMod.isSherifEdit(edits[0]), true);
+  assert.equal(projTypesMod.isSherifEdit(edits[2]), false);
+  assert.equal(projTypesMod.getUnresolvedSherifEdits({ edits }).length, 1);
+  assert.equal(projTypesMod.getUnresolvedSherifEdits({ edits })[0].id, "e1");
+  assert.equal(projTypesMod.getTaskEditsForSubmission({ edits }, subs[0]).length, 2);
+  assert.equal(projTypesMod.hasPendingSherifEdits({ status: "edit", edits }), true);
+  assert.equal(projTypesMod.hasPendingSherifEdits({ status: "edit", returnedBySherif: true, edits: [] }), true);
+  assert.equal(projTypesMod.hasPendingSherifEdits({ status: "completed", returnedBySherif: true, edits }), false);
+});
+
+await test("5-Stage Task Pipeline & Sherif-Only Completion Lock helpers (types.ts + firestore.rules + taskWorkflow.ts)", () => {
+  assert.deepEqual(projTypesMod.TASK_STAGE_ORDER, [
+    "assigned",
+    "in-progress",
+    "edit",
+    "pending-approval",
+    "completed",
+  ]);
+  assert.equal(projTypesMod.STATUS_CONFIG.edit.label, "AM EDIT");
+  assert.equal(projTypesMod.STATUS_CONFIG["pending-approval"].label, "REVIEW BY SHERIF");
+
+  // Role completion lock
+  assert.equal(projTypesMod.canRoleMarkTaskCompleted("super_admin"), true);
+  assert.equal(projTypesMod.canRoleMarkTaskCompleted("ops_admin"), false);
+  assert.equal(projTypesMod.canRoleMarkTaskCompleted("hr_admin"), false);
+  assert.equal(projTypesMod.canRoleMarkTaskCompleted(null), false);
+
+  assert.deepEqual(projTypesMod.getAllowedTaskStatusesForRole("super_admin"), [
+    "assigned",
+    "in-progress",
+    "edit",
+    "pending-approval",
+    "completed",
+  ]);
+  assert.deepEqual(projTypesMod.getAllowedTaskStatusesForRole("ops_admin"), [
+    "assigned",
+    "in-progress",
+    "edit",
+    "pending-approval",
+  ]);
+
+  // firestore.rules strictly locks status == 'completed' to isSuperAdmin()
+  const rules = fs.readFileSync(path.join(rootDir, "firestore.rules"), "utf8");
+  const tasksBlock = rules.match(/match \/tasks\/\{id\}\s*\{[\s\S]*?match \/messages\/\{msgId\}/);
+  assert.ok(tasksBlock, "match /tasks/{id} block must exist");
+  const body = tasksBlock![0];
+  assert.match(
+    body,
+    /function validWorkerTaskStatus\(\)\s*\{[\s\S]*?in \['assigned', 'in-progress', 'edit', 'pending-approval'\]/,
+    "validWorkerTaskStatus() must allow edit & pending-approval and forbid completed",
+  );
+  const opsStatusLocks = body.match(/request\.resource\.data\.get\('status', '(?:assigned|)'\) in \['assigned', 'in-progress', 'edit', 'pending-approval'\]/g) ?? [];
+  assert.ok(opsStatusLocks.length >= 2, "Both ops_admin create & update rules MUST restrict status away from 'completed'");
+
+  const changedOnlyMatch = body.match(/changedOnly\(\[[\s\S]*?\]\)/);
+  assert.ok(changedOnlyMatch, "worker changedOnly list must exist");
+  for (const allowedField of ["'briefItems'", "'submissions'", "'edits'", "'finishedAt'", "'finishedByName'", "'finishedByUid'", "'submittedForEditAt'"]) {
+    assert.ok(changedOnlyMatch![0].includes(allowedField), `Worker changedOnly MUST include ${allowedField}`);
+  }
+  for (const sherifOnlyField of ["'approvedAt'", "'approvedBy'", "'returnedBySherif'", "'sherifReviewedAt'", "'sherifReviewedBy'", "'sentToSherifReviewAt'", "'lastSherifReminderAt'"]) {
+    assert.equal(changedOnlyMatch![0].includes(sherifOnlyField), false, `Worker changedOnly MUST NEVER include Sherif-only field ${sherifOnlyField}`);
+  }
+
+  // formatTaskAssignAlertCopy supports all 3 new workflow actions
+  for (const action of ["submitted_to_edit", "sent_to_sherif", "edits_by_sherif"] as const) {
+    const copy = attrMod.formatTaskAssignAlertCopy({
+      actorName: "Sherif",
+      taskTitle: "Launch Reel",
+      projectName: "Nile Co",
+      action,
+    });
+    assert.ok(copy.alertTitle.includes("Sherif") && copy.pushBody.includes("Sherif"), `Action ${action} must include actorName`);
+  }
+
+  // Static wiring audit for taskWorkflow.ts, Checkpoint Card, URL sync race fix, & Hub deep-link
+  const wfSrc = fs.readFileSync(path.join(rootDir, "src/lib/admin/taskWorkflow.ts"), "utf8");
+  assert.match(wfSrc, /if \(callerRole !== "super_admin"\)/, "approveTaskBySherif MUST guard callerRole === super_admin");
+  assert.match(wfSrc, /returnedBySherif:\s*(?:true|isSherif)/);
+  assert.match(wfSrc, /sentToSherifReviewAt:\s*serverTimestamp\(\)/);
+
+  const cardSrc = fs.readFileSync(path.join(rootDir, "src/components/admin/TaskCheckpointNotificationCard.tsx"), "utf8");
+  assert.match(cardSrc, /TaskCheckpointStepper/);
+  assert.match(cardSrc, /Edits by Sherif/);
+
+  const urlStateSrc = fs.readFileSync(path.join(rootDir, "src/lib/admin/useUrlState.ts"), "utf8");
+  assert.match(urlStateSrc, /export function dispatchUrlSync/);
+  assert.match(urlStateSrc, /detail\?\.search/);
+
+  const layoutSrc = fs.readFileSync(path.join(rootDir, "src/app/admin/layout.tsx"), "utf8");
+  assert.match(layoutSrc, /dispatchUrlSync\(target\.search\)/);
+  assert.match(layoutSrc, /Tasks in AM Edit/);
+  assert.match(layoutSrc, /Review by Sherif waiting/);
+
+  const projPageSrc = fs.readFileSync(path.join(rootDir, "src/app/admin/projects/page.tsx"), "utf8");
+  assert.match(projPageSrc, /Direct \?task=<id> Deep-Link Drawer/);
+  assert.ok(
+    (projPageSrc.match(/callerRole=\{currentAdminInfo\.isSuperAdmin \? "super_admin" : "ops_admin"\}/g) ?? []).length >= 7,
+    "projects/page.tsx MUST pass callerRole to List, Board, Overview, DetailDrawer (detail + hub), and both TaskModalForms",
+  );
+  const wsDetailSrc = fs.readFileSync(
+    path.join(rootDir, "src/components/admin/workspace/WorkspaceProjectDetail.tsx"),
+    "utf8",
+  );
+  assert.match(wsDetailSrc, /callerRole\s*=\s*"ops_admin"/);
+  assert.ok((wsDetailSrc.match(/callerRole=\{callerRole\}/g) ?? []).length >= 2);
+});
+
+/* ─────────────────────────── [8] Round-16 Project Client Data Vault ─────────────────────────── */
+console.log("\n[8] Round-16: Project Client Data Vault (Smart Search, Platforms, Audit Trail & Firestore Rules)");
+
+await test("detectVaultPlatformFromUrl, formatVaultMonthLabel, & resolveVaultCategory detect all platforms & months cleanly", () => {
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://www.canva.com/design/DAG123/edit"), "canva");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://drive.google.com/drive/folders/abc"), "drive");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://docs.google.com/document/d/123"), "drive");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://sheets.google.com/spreadsheets/d/123"), "drive");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://slides.google.com/presentation/d/123"), "drive");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://www.figma.com/file/xyz/Moodboard"), "figma");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://mft.notion.site/Strategy-Deck"), "notion");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://www.loom.com/share/abc123"), "loom");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://www.instagram.com/silkmeadow/"), "social");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://www.tiktok.com/@silkmeadow"), "social");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("https://dropbox.com/sh/abc"), "other");
+  assert.equal(vaultMod.detectVaultPlatformFromUrl("javascript:alert(1)"), "other");
+
+  assert.equal(vaultMod.formatVaultMonthLabel("2026-11"), "Nov 2026");
+  assert.equal(vaultMod.formatVaultMonthLabel("2026-01"), "Jan 2026");
+  assert.equal(vaultMod.formatVaultMonthLabel("2026-12"), "Dec 2026");
+  assert.equal(vaultMod.formatVaultMonthLabel("evergreen"), "Evergreen");
+  assert.equal(vaultMod.formatVaultMonthLabel(""), "Evergreen");
+
+  assert.deepEqual(vaultMod.resolveVaultCategory("mood-boards"), {
+    category: "mood-boards",
+    categoryLabel: "Mood Boards",
+  });
+  assert.deepEqual(vaultMod.resolveVaultCategory("Photoshoot Briefs", "Photoshoot Briefs"), {
+    category: "photoshoot-briefs",
+    categoryLabel: "Photoshoot Briefs",
+  });
+});
+
+await test("smartSearchVaultItems handles exact, Arabic synonyms, typo tolerance ('stratgey silk medow nov', 'canva moad boadrs'), & filters", () => {
+  const sampleItems: Array<import("../src/lib/admin/projectVault.ts").ProjectVaultItem> = [
+    {
+      id: "v1",
+      projectId: "p_silk",
+      projectName: "Silk Meadow",
+      clientName: "Silk Meadow Skincare",
+      platform: "canva",
+      category: "strategy",
+      categoryLabel: "Strategy",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+      title: "Strategy Silk Meadow Nov",
+      url: "https://www.canva.com/design/silk-nov/edit",
+      description: "Monthly social & campaign strategy deck",
+      tags: ["campaign", "q4"],
+      createdByUid: "u_doaa",
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+      createdByRole: "ops_admin",
+      updatedByUid: "u_doaa",
+      updatedByEmail: "doaa@mft.com",
+      updatedByName: "Doaa",
+      updatedByRole: "ops_admin",
+    },
+    {
+      id: "v2",
+      projectId: "p_silk",
+      projectName: "Silk Meadow",
+      clientName: "Silk Meadow Skincare",
+      platform: "canva",
+      category: "mood-boards",
+      categoryLabel: "Mood Boards",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+      title: "Winter Glow Mood Boards",
+      url: "https://www.canva.com/design/silk-mood/edit",
+      description: "Visual tone and art direction references",
+      tags: ["visual", "winter"],
+      createdByUid: "u_worker",
+      createdByEmail: "ahmed@mft.com",
+      createdByName: "Ahmed Ali",
+      createdByRole: "worker",
+      updatedByUid: "u_worker",
+      updatedByEmail: "ahmed@mft.com",
+      updatedByName: "Ahmed Ali",
+      updatedByRole: "worker",
+    },
+    {
+      id: "v3",
+      projectId: "p_67",
+      projectName: "67 Studio",
+      clientName: "67 Studio",
+      platform: "drive",
+      category: "calendar",
+      categoryLabel: "Calendar",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+      title: "Content Calendar Nov 2026",
+      url: "https://sheets.google.com/spreadsheets/d/67-cal",
+      description: "Approved posting schedule",
+      tags: ["reels", "posts"],
+      createdByUid: "u_gloria",
+      createdByEmail: "gloria@mft.com",
+      createdByName: "Gloria",
+      createdByRole: "ops_admin",
+      updatedByUid: "u_gloria",
+      updatedByEmail: "gloria@mft.com",
+      updatedByName: "Gloria",
+      updatedByRole: "ops_admin",
+    },
+    {
+      id: "v4",
+      projectId: "p_arc",
+      projectName: "ARC Motors",
+      clientName: "ARC",
+      platform: "drive",
+      category: "references",
+      categoryLabel: "References",
+      monthKey: "evergreen",
+      monthLabel: "Evergreen",
+      title: "Brand Shoot References Folder",
+      url: "https://drive.google.com/drive/folders/arc-ref",
+      description: "Always-on brand visual references",
+      tags: ["brand", "guidelines"],
+      createdByUid: "u_sherif",
+      createdByEmail: "admin@mft.com",
+      createdByName: "Sherif",
+      createdByRole: "super_admin",
+      updatedByUid: "u_sherif",
+      updatedByEmail: "admin@mft.com",
+      updatedByName: "Sherif",
+      updatedByRole: "super_admin",
+    },
+  ];
+
+  // Typo-tolerant multi-token query -> Strategy Silk Meadow Nov MUST rank #1!
+  const typoStrategy = vaultMod.smartSearchVaultItems(sampleItems, "stratgey silk medow nov");
+  assert.ok(typoStrategy.length >= 1, "Expected typo query to find Strategy Silk Meadow Nov");
+  assert.equal(typoStrategy[0].item.id, "v1", `Expected v1 #1, got ${typoStrategy[0].item.id}`);
+
+  // Typo-tolerant transposed query -> Canva Mood Boards MUST rank #1!
+  const typoMood = vaultMod.smartSearchVaultItems(sampleItems, "canva moad boadrs");
+  assert.ok(typoMood.length >= 1, "Expected typo query to find Mood Boards");
+  assert.equal(typoMood[0].item.id, "v2", `Expected v2 #1, got ${typoMood[0].item.id}`);
+
+  // Arabic synonym queries
+  const arCalendar = vaultMod.smartSearchVaultItems(sampleItems, "كالندر نوفمبر");
+  assert.ok(arCalendar.length >= 1);
+  assert.equal(arCalendar[0].item.id, "v3", "Arabic 'كالندر نوفمبر' must rank Nov Calendar #1");
+
+  const arStrategy = vaultMod.smartSearchVaultItems(sampleItems, "استراتيجي كانفا");
+  assert.ok(arStrategy.length >= 1);
+  assert.equal(arStrategy[0].item.id, "v1", "Arabic 'استراتيجي كانفا' must rank Canva Strategy #1");
+
+  const driveRef = vaultMod.smartSearchVaultItems(sampleItems, "drive ref");
+  assert.ok(driveRef.length >= 1);
+  assert.equal(driveRef[0].item.id, "v4", "'drive ref' must rank Drive References #1");
+
+  // Platform / Category / Month / Project filters
+  const driveOnly = vaultMod.smartSearchVaultItems(sampleItems, "", { platform: "drive" });
+  assert.deepEqual(driveOnly.map((r) => r.item.id).sort(), ["v3", "v4"]);
+
+  const evergreenOnly = vaultMod.smartSearchVaultItems(sampleItems, "", { monthKey: "evergreen" });
+  assert.deepEqual(evergreenOnly.map((r) => r.item.id), ["v4"]);
+
+  const silkMoodOnly = vaultMod.smartSearchVaultItems(sampleItems, "", {
+    projectId: "p_silk",
+    category: "mood-boards",
+  });
+  assert.deepEqual(silkMoodOnly.map((r) => r.item.id), ["v2"]);
+});
+
+await test("buildVaultEditSummary diff tracking, 15-entry editHistory cap, & javascript: URL rejection", async () => {
+  const existing = {
+    title: "Strategy Silk Meadow Oct",
+    url: "https://www.canva.com/design/old",
+    platform: "canva" as const,
+    platformLabel: null,
+    category: "references",
+    categoryLabel: "References",
+    monthKey: "2026-10",
+    monthLabel: "Oct 2026",
+    description: "Old notes",
+    tags: ["v1"],
+  };
+  const summary = vaultMod.buildVaultEditSummary(existing, {
+    url: "https://www.canva.com/design/new",
+    category: "strategy",
+    categoryLabel: "Strategy",
+    monthKey: "2026-11",
+    monthLabel: "Nov 2026",
+  });
+  assert.match(summary, /link/);
+  assert.match(summary, /category \(References → Strategy\)/);
+  assert.match(summary, /month \(Oct 2026 → Nov 2026\)/);
+
+  // 15-entry editHistory cap
+  let history: import("../src/lib/admin/projectVault.ts").VaultEditHistoryEntry[] = [];
+  for (let i = 1; i <= 18; i++) {
+    history = vaultMod.appendVaultEditHistory(history, {
+      action: i === 1 ? "created" : "edited",
+      byUid: `u${i}`,
+      byEmail: `u${i}@mft.com`,
+      byName: `User ${i}`,
+      byRole: "worker",
+      at: `2026-11-${String(i).padStart(2, "0")}T10:00:00.000Z`,
+      summary: `Edit #${i}`,
+    });
+  }
+  assert.equal(history.length, 15, "editHistory MUST be capped strictly to 15 entries");
+  assert.equal(history[0].summary, "Edit #4", "Oldest entries 1..3 must be dropped");
+  assert.equal(history[14].summary, "Edit #18");
+
+  // createProjectVaultItem rejects javascript: XSS URLs before touching Firestore
+  await assert.rejects(
+    () =>
+      vaultMod.createProjectVaultItem(
+        {} as unknown as Parameters<typeof vaultMod.createProjectVaultItem>[0],
+        {
+          projectId: "p1",
+          projectName: "Silk Meadow",
+          platform: "canva",
+          category: "strategy",
+          monthKey: "2026-11",
+          title: "Bad XSS Link",
+          url: "javascript:alert(1)",
+        },
+        { uid: "u1", email: "doaa@mft.com", name: "Doaa", role: "ops_admin" },
+      ),
+    /http:\/\/ or https:\/\//i,
+  );
+});
+
+await test("firestore.rules enforces vaultItems collection-group read, isVaultWriter(), https-only URLs & anti-spoofing, and UI mounts vault cleanly", () => {
+  const rules = fs.readFileSync(path.join(rootDir, "firestore.rules"), "utf8");
+  assert.match(
+    rules,
+    /match \/\{path=\*\*\}\/vaultItems\/\{itemId\}\s*\{\s*allow read:\s*if isSignedIn\(\);\s*\}/,
+    "Collection-group read rule for vaultItems must exist",
+  );
+  const nestedVault = rules.match(/match \/vaultItems\/\{itemId\}\s*\{[\s\S]*?\n      \}/);
+  assert.ok(nestedVault, "Nested projects/{id}/vaultItems/{itemId} rule must exist");
+  const body = nestedVault![0];
+  assert.match(body, /function isVaultWriter\(\)/);
+  assert.match(body, /request\.resource\.data\.get\('url', ''\)\.matches\('\^https\?:\/\/\.\*'\)/);
+  assert.match(body, /request\.resource\.data\.get\('projectId', ''\) == id/);
+  assert.match(body, /request\.resource\.data\.get\('createdByUid', ''\) == request\.auth\.uid/);
+  assert.match(body, /lowerStr\(request\.resource\.data, 'createdByEmail'\) == authEmail\(\)/);
+  assert.match(body, /request\.resource\.data\.get\('updatedByUid', ''\) == request\.auth\.uid/);
+  assert.match(body, /lowerStr\(request\.resource\.data, 'updatedByEmail'\) == authEmail\(\)/);
+  assert.match(body, /request\.resource\.data\.get\('createdByUid', ''\) == resource\.data\.get\('createdByUid', ''\)/);
+  assert.match(body, /allow delete:\s*if isSuperAdmin\(\)/);
+
+  // Verify zero serverTimestamp() inside editHistory array in projectVault.ts
+  const vaultSrc = fs.readFileSync(path.join(rootDir, "src/lib/admin/projectVault.ts"), "utf8");
+  assert.match(vaultSrc, /editHistory:\s*initialHistory/);
+  assert.match(vaultSrc, /editHistory:\s*nextHistory/);
+  assert.doesNotMatch(vaultSrc, /at:\s*serverTimestamp\(\)/, "NEVER put serverTimestamp() inside editHistory array");
+
+  // UI mount checks
+  assert.match(fs.readFileSync(path.join(rootDir, "src/components/admin/projects/ProjectHeaderBar.tsx"), "utf8"), /id:\s*"vault"/);
+  assert.match(fs.readFileSync(path.join(rootDir, "src/components/admin/projects/ProjectsHubView.tsx"), "utf8"), /Smart Vault Search/);
+  assert.match(fs.readFileSync(path.join(rootDir, "src/components/admin/projects/GlobalVaultSearchModal.tsx"), "utf8"), /collectionGroup\(db,\s*"vaultItems"\)/);
+  assert.match(fs.readFileSync(path.join(rootDir, "src/components/admin/projects/ProjectClientVaultView.tsx"), "utf8"), /Recent Vault Activity \(Sherif Audit\)/);
+  assert.match(fs.readFileSync(path.join(rootDir, "src/components/admin/workspace/WorkspaceProjectDetail.tsx"), "utf8"), /ProjectClientVaultView/);
+  assert.match(fs.readFileSync(path.join(rootDir, "src/app/admin/projects/page.tsx"), "utf8"), /ProjectClientVaultView/);
+  assert.match(fs.readFileSync(path.join(rootDir, "src/app/admin/projects/page.tsx"), "utf8"), /GlobalVaultSearchModal/);
+  assert.match(fs.readFileSync(path.join(rootDir, "src/components/admin/CommandPalette.tsx"), "utf8"), /Search Client Vault/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

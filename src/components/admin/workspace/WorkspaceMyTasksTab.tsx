@@ -1,6 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { getAuth } from "firebase/auth";
+import { resolveAdminRole, type AdminRole } from "@/lib/admin/nav";
 import type { WorkspaceAccount } from "@/lib/admin/workspace";
 import { getTaskAssignerLabel } from "@/lib/admin/taskAttribution";
 import {
@@ -8,9 +10,13 @@ import {
   STATUS_CONFIG,
   formatSmartDate,
   getAssigneeIds,
+  getTaskBriefItems,
+  getUnresolvedSherifEdits,
   getWorkerDisplayName,
   getWorkerSortKey,
+  hasPendingSherifEdits,
   parseDate,
+  sanitizeSubmissions,
   type Project,
   type TaskRow,
   type Worker,
@@ -22,6 +28,7 @@ interface Props {
   accounts: WorkspaceAccount[];
   workers: Worker[];
   unreadTaskIdSet: Set<string>;
+  callerRole?: AdminRole;
   statusFilter: string;
   onStatusFilterChange: (next: string) => void;
   onOpenCreateTask: () => void;
@@ -29,6 +36,7 @@ interface Props {
   onOpenEditTask: (task: TaskRow) => void;
   onApproveTask: (task: TaskRow) => Promise<void>;
   onRejectTask: (task: TaskRow) => Promise<void>;
+  onQuickUpdateStatus?: (taskId: string, nextStatus: string) => Promise<void> | void;
   onDeleteTask: (taskId: string) => Promise<void>;
   onOpenProject: (projectId: string) => void;
 }
@@ -39,16 +47,20 @@ export default function WorkspaceMyTasksTab({
   accounts,
   workers,
   unreadTaskIdSet,
+  callerRole,
   statusFilter,
   onStatusFilterChange,
   onOpenCreateTask,
   onSelectTask,
   onOpenEditTask,
   onApproveTask,
-  onRejectTask,
+  onQuickUpdateStatus,
   onDeleteTask,
   onOpenProject,
 }: Props) {
+  const effectiveRole: AdminRole =
+    callerRole ?? resolveAdminRole(getAuth().currentUser?.email) ?? "ops_admin";
+  const isSuper = effectiveRole === "super_admin";
   const [search, setSearch] = useState("");
   const [projectFilter, setProjectFilter] = useState("all");
   const [accountFilter, setAccountFilter] = useState("all");
@@ -83,15 +95,17 @@ export default function WorkspaceMyTasksTab({
   );
 
   const counts = useMemo(() => {
+    let edit = 0;
     let review = 0;
     let inProgress = 0;
     let completed = 0;
     for (const t of tasks) {
-      if (t.status === "pending-approval") review++;
+      if (t.status === "edit") edit++;
+      else if (t.status === "pending-approval") review++;
       else if (t.status === "in-progress") inProgress++;
       else if (t.status === "completed") completed++;
     }
-    return { total: tasks.length, review, inProgress, completed };
+    return { total: tasks.length, edit, review, inProgress, completed };
   }, [tasks]);
 
   const filteredTasks = useMemo(() => {
@@ -158,7 +172,7 @@ export default function WorkspaceMyTasksTab({
   return (
     <div className="space-y-4">
       {/* Quick Status Strip */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         <button
           type="button"
           onClick={() => onStatusFilterChange("all")}
@@ -177,6 +191,27 @@ export default function WorkspaceMyTasksTab({
         <button
           type="button"
           onClick={() =>
+            onStatusFilterChange(statusFilter === "edit" ? "all" : "edit")
+          }
+          className={`ui-card cursor-pointer p-3.5 text-left transition-all ${
+            statusFilter === "edit"
+              ? "ring-2 ring-violet-500 bg-violet-50/40"
+              : counts.edit > 0
+                ? "border-violet-200 bg-violet-50/20 hover:border-violet-300"
+                : "hover:border-zinc-300"
+          }`}
+        >
+          <span className="text-[10.5px] font-semibold uppercase tracking-wider text-violet-800">
+            AM Edit
+          </span>
+          <p className="mt-1 font-code text-xl font-bold tabular-nums text-violet-700">
+            {counts.edit}
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() =>
             onStatusFilterChange(statusFilter === "pending-approval" ? "all" : "pending-approval")
           }
           className={`ui-card cursor-pointer p-3.5 text-left transition-all ${
@@ -188,7 +223,7 @@ export default function WorkspaceMyTasksTab({
           }`}
         >
           <span className="text-[10.5px] font-semibold uppercase tracking-wider text-amber-800">
-            Pending Review
+            Review by Sherif
           </span>
           <p className="mt-1 font-code text-xl font-bold tabular-nums text-amber-700">
             {counts.review}
@@ -251,7 +286,8 @@ export default function WorkspaceMyTasksTab({
             <option value="all">All Statuses</option>
             <option value="assigned">Assigned</option>
             <option value="in-progress">In Progress</option>
-            <option value="pending-approval">Pending Review</option>
+            <option value="edit">AM Edit</option>
+            <option value="pending-approval">Review by Sherif</option>
             <option value="completed">Completed</option>
           </select>
 
@@ -368,9 +404,27 @@ export default function WorkspaceMyTasksTab({
                     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${stCfg.badge}`}>
                       {stCfg.label}
                     </span>
+                    {hasPendingSherifEdits(t) && (
+                      <span className="rounded-full border border-red-300 bg-red-50 px-2 py-0.5 text-[10px] font-bold text-red-700">
+                        ✏️ Edits by Sherif
+                        {getUnresolvedSherifEdits(t).length > 0
+                          ? ` (${getUnresolvedSherifEdits(t).length})`
+                          : ""}
+                      </span>
+                    )}
                     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${prCfg.badge}`}>
                       {prCfg.label}
                     </span>
+                    {getTaskBriefItems(t).length > 0 && (
+                      <span className="rounded-md border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-code text-[10px] font-semibold text-zinc-600">
+                        🧭 {getTaskBriefItems(t).length}
+                      </span>
+                    )}
+                    {sanitizeSubmissions(t.submissions).length > 0 && (
+                      <span className="rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 font-code text-[10px] font-semibold text-sky-700">
+                        📦 {sanitizeSubmissions(t.submissions).length}
+                      </span>
+                    )}
                     {hasUnread && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[9.5px] font-bold text-white">
                         New chat
@@ -424,23 +478,43 @@ export default function WorkspaceMyTasksTab({
                   className="flex shrink-0 flex-wrap items-center gap-1.5"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  {t.status === "pending-approval" && (
+                  {t.status === "edit" && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onQuickUpdateStatus) {
+                          void onQuickUpdateStatus(t.id, "pending-approval");
+                        } else {
+                          onSelectTask(t);
+                        }
+                      }}
+                      className="cursor-pointer rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-amber-700"
+                    >
+                      Send to Sherif →
+                    </button>
+                  )}
+                  {t.status === "pending-approval" && isSuper && (
                     <>
                       <button
                         type="button"
                         onClick={() => void onApproveTask(t)}
                         className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-700"
                       >
-                        Approve
+                        ✓ Accept &amp; Complete
                       </button>
                       <button
                         type="button"
-                        onClick={() => void onRejectTask(t)}
-                        className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-100"
+                        onClick={() => onSelectTask(t)}
+                        className="cursor-pointer rounded-lg border border-red-300 bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-100"
                       >
-                        Send Back
+                        ✏️ Edits by Sherif
                       </button>
                     </>
+                  )}
+                  {t.status === "pending-approval" && !isSuper && (
+                    <span className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[10.5px] font-semibold text-amber-900">
+                      ⏳ Waiting for Sherif
+                    </span>
                   )}
                   <button
                     type="button"

@@ -129,6 +129,7 @@ export default function AdminHRPage() {
   const { isAr, dir, toggleLang, t } = useHrLang();
 
   const [refreshTick, setRefreshTick] = useState(0);
+  const [hrActionsOpen, setHrActionsOpen] = useState(false);
 
   // Modals
   const [sendOpen, setSendOpen] = useState(false);
@@ -393,298 +394,210 @@ export default function AdminHRPage() {
   };
 
   return (
-    <div dir={dir} className="space-y-5">
-      {/* ── Top Command Center Header (Clean 2-Row Studio Architecture) ── */}
-      <div className="ui-card overflow-hidden">
-        {/* Row 1: Identity & System/Gate Controls */}
-        <div className="flex flex-col gap-4 border-b border-zinc-100 p-5 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-red-50 px-2.5 py-0.5 font-code text-[10px] font-semibold uppercase tracking-wider text-red-600">
-                <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
-                {t("إدارة الموارد البشرية والرواتب · HR-POL-2026", "HR OPERATIONS & PAYROLL · HR-POL-2026")}
-              </span>
-              <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 font-code text-[11px] font-semibold text-zinc-700">
-                {t(`دورة الرواتب: ${activePeriod.label}`, `Cycle: ${activePeriod.label}`)}
-              </span>
-            </div>
-            <h2 className="mt-1.5 text-2xl font-bold tracking-tight text-zinc-900">
-              {t("إدارة الموارد البشرية والرواتب والجزاءات", "HR Operations, Payroll & Disciplinary Center")}
+    <div dir={dir} className="space-y-4">
+      {/* ── Slim Studio HR Header (Single Clean Row + "+ HR Actions" Dropdown) ── */}
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-2xl font-bold tracking-tight text-zinc-950">
+              {t("إدارة الموارد البشرية والرواتب", "HR Operations & Payroll")}
             </h2>
-            <p className="mt-1 text-xs sm:text-sm text-zinc-500">
+            <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 font-code text-[11px] font-semibold text-zinc-700">
+              {t(`دورة: ${activePeriod.label}`, `Cycle: ${activePeriod.label}`)}
+            </span>
+          </div>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            {t(
+              "الحضور اليومي، التعيين والأذونات، لائحة الجزاءات، وكشوف الرواتب.",
+              "Daily attendance, joining dates & leave quotas, disciplinary schedule, and automated payroll.",
+            )}
+          </p>
+        </div>
+
+        {/* Slim Controls: AR/EN · Copy PIN · Settings & Office Gate · Policy Lab · + HR Actions ▾ */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            id="hr-lang-toggle"
+            onClick={toggleLang}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50 cursor-pointer"
+          >
+            <SvgI d="M3 5h12M9 3v2m1.048 9.5A18.022 18.022 0 016.412 9m6.088 9h7M11 21l5-10 5 10M12.751 5C11.783 10.77 8.07 15.61 3 18.129" className="h-3.5 w-3.5 text-red-600" />
+            <span>{isAr ? "EN" : "AR"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const pin = computeDailyOfficePin(settings);
+              navigator.clipboard?.writeText(pin);
+              toast.success(
+                t(`تم نسخ كود حضور المكتب اليوم (${pin}) ✓`, `Copied Today's Office PIN (${pin}) ✓`),
+                {
+                  description: t(
+                    "يستخدمه الموظفون داخل الشركة على الأجهزة لبدء الشيفت فوراً.",
+                    "Used by workers inside the office to start their shift immediately.",
+                  ),
+                },
+              );
+            }}
+            title={t("اضغط لنسخ كود حضور المكتب اليومي", "Click to copy today's Office PIN")}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-semibold text-indigo-900 transition-colors hover:bg-indigo-100 cursor-pointer"
+          >
+            <span>{t("PIN:", "PIN:")}</span>
+            <strong className="font-code text-xs tracking-widest text-indigo-950" dir="ltr">
+              {computeDailyOfficePin(settings)}
+            </strong>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPolicyModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50 cursor-pointer"
+          >
+            <SvgI d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" className="h-3.5 w-3.5 text-zinc-500" />
+            <span>
               {t(
-                "متابعة الحضور اليومي، تواريخ التعيين، الأذونات والإجازات، لائحة الجزاءات الرسمية، وكشوف الرواتب.",
-                "Daily attendance, joining dates, permissions & leave, official disciplinary schedule, and automated payroll.",
+                `الإعدادات وبوابة المكتب (${(settings.officeNetworks ?? []).filter((n) => n.active !== false).length})`,
+                `Settings & Office Gate (${(settings.officeNetworks ?? []).filter((n) => n.active !== false).length})`,
               )}
-            </p>
-          </div>
+            </span>
+          </button>
 
-          {/* System & Office Gate Controls */}
-          <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/admin/hr/policy-lab"
+            id="hr-open-policy-lab"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50"
+          >
+            <SvgI d="M9 3v6.5L4.2 18.1A2 2 0 006 21h12a2 2 0 001.8-2.9L15 9.5V3M8 3h8M7 15h10" className="h-3.5 w-3.5 text-zinc-500" />
+            <span>{t("مختبر اللائحة", "Policy Lab")}</span>
+          </Link>
+
+          {/* Consolidated + HR Actions ▾ Dropdown */}
+          <div className="relative">
             <button
               type="button"
-              id="hr-lang-toggle"
-              onClick={toggleLang}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs font-semibold text-red-700 transition-colors hover:bg-red-600 hover:text-white cursor-pointer"
+              id="btn-hr-actions-menu"
+              onClick={() => setHrActionsOpen((v) => !v)}
+              aria-expanded={hrActionsOpen}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-red-700 cursor-pointer"
             >
-              <SvgI d="M3 5h12M9 3v2m1.048 9.5A18.022 18.022 0 016.412 9m6.088 9h7M11 21l5-10 5 10M12.751 5C11.783 10.77 8.07 15.61 3 18.129" className="h-3.5 w-3.5" />
-              <span>{isAr ? "English (EN)" : "العربية (AR)"}</span>
+              <span>{t("+ إجراءات HR ▾", "+ HR Actions ▾")}</span>
             </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                const pin = computeDailyOfficePin(settings);
-                navigator.clipboard?.writeText(pin);
-                toast.success(
-                  t(`تم نسخ كود حضور المكتب اليوم (${pin}) ✓`, `Copied Today's Office PIN (${pin}) ✓`),
-                  {
-                    description: t(
-                      "يستخدمه الموظفون داخل الشركة على الأجهزة لبدء الشيفت فوراً.",
-                      "Used by workers inside the office to start their shift immediately.",
-                    ),
-                  },
-                );
-              }}
-              title={t("اضغط لنسخ كود حضور المكتب اليومي", "Click to copy today's Office PIN")}
-              className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs font-semibold text-indigo-900 transition-colors hover:bg-indigo-100 cursor-pointer"
-            >
-              <SvgI d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" className="h-3.5 w-3.5 text-indigo-600" />
-              <span>{t("كود المكتب:", "Office PIN:")}</span>
-              <strong className="rounded border border-indigo-200 bg-white px-1.5 py-0.5 font-code text-xs tracking-widest text-indigo-950" dir="ltr">
-                {computeDailyOfficePin(settings)}
-              </strong>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPolicyModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs font-semibold text-sky-900 transition-colors hover:bg-sky-100 cursor-pointer"
-            >
-              <SvgI d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5" className="h-3.5 w-3.5 text-sky-600" />
-              <span>
-                {t(
-                  `شبكات الحضور (${(settings.officeNetworks ?? []).filter((n) => n.active !== false).length})`,
-                  `Office Gate & IP (${(settings.officeNetworks ?? []).filter((n) => n.active !== false).length})`,
-                )}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPolicyModalOpen(true)}
-              className="brutal-btn-outline"
-            >
-              <SvgI d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" className="h-3.5 w-3.5" />
-              <span>{t(`إعدادات اللائحة (يوم ${settings.monthStartDay})`, `Policies (Day ${settings.monthStartDay})`)}</span>
-            </button>
-
-            <Link
-              href="/admin/hr/policy-lab"
-              id="hr-open-policy-lab"
-              className="brutal-btn"
-            >
-              <SvgI d="M9 3v6.5L4.2 18.1A2 2 0 006 21h12a2 2 0 001.8-2.9L15 9.5V3M8 3h8M7 15h10" className="h-3.5 w-3.5" />
-              <span>{t("مختبر اللائحة", "Policy Lab")}</span>
-            </Link>
-
-            <button
-              type="button"
-              onClick={() => {
-                setRefreshTick((n) => n + 1);
-                toast.info(t("تم تحديث البيانات الحية", "Refreshed live data"));
-              }}
-              title={t("تحديث البيانات", "Refresh Data")}
-              className="brutal-btn-outline px-2.5"
-            >
-              <SvgI d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* Row 2: Daily HR Quick-Action Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 bg-zinc-50/80 px-5 py-3">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-            {t("إجراءات الموارد البشرية السريعة", "Quick Daily HR Actions")}
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setSection("disciplinary")}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                section === "disciplinary"
-                  ? "border-red-600 bg-red-600 text-white"
-                  : "border-red-200 bg-red-50/80 text-red-800 hover:bg-red-600 hover:text-white"
-              }`}
-            >
-              <SvgI d="M3 6l3 1m0 0l-3 9a5.002 5.002 0 006.001 0M6 7l3 9M6 7l6-2m6 2l3-1m-3 1l-3 9a5.002 5.002 0 006.001 0M18 7l3 9m-3-9l-6-2m0-2v2m0 16V5m0 16H9m3 0h3" className="h-3.5 w-3.5" />
-              <span>{t(`لائحة الجزاءات (${DISCIPLINARY_RULES.length} بند)`, `Disciplinary Schedule (${DISCIPLINARY_RULES.length})`)}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openAdjustmentFor(undefined, "bonus")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-600 hover:text-white cursor-pointer"
-            >
-              <SvgI d="M12 4v16m8-8H4" className="h-3.5 w-3.5" />
-              <span>{t("بونص / مكافأة", "Add Bonus")}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openAdjustmentFor(undefined, "deduction")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/80 px-3 py-1.5 text-xs font-semibold text-red-800 transition-colors hover:bg-red-600 hover:text-white cursor-pointer"
-            >
-              <SvgI d="M20 12H4" className="h-3.5 w-3.5" />
-              <span>{t("خصم / سلفة", "Deduction / Advance")}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSendOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 cursor-pointer"
-            >
-              <SvgI d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" className="h-3.5 w-3.5 text-amber-600" />
-              <span>{t("إرسال تعميم للكل", "Broadcast Alert")}</span>
-            </button>
-
-            <Link
-              href="/admin/reimbursements"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50/80 px-3 py-1.5 text-xs font-semibold text-violet-800 transition-colors hover:bg-violet-100"
-            >
-              <SvgI d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z" className="h-3.5 w-3.5" />
-              <span>{t(`المصروفات والمأموريات (${pendingExpensesCount})`, `Expenses (${pendingExpensesCount})`)}</span>
-            </Link>
-
-            <button
-              type="button"
-              onClick={exportPayrollCsv}
-              className="brutal-btn-outline py-1.5"
-            >
-              <SvgI d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" className="h-3.5 w-3.5" />
-              <span>{t("تصدير شيت الرواتب CSV", "Export Payroll CSV")}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* ── Guided 5-Step Quick Workflow Cards (Easy HR Navigation) ── */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
-        {[
-          {
-            key: "overview",
-            step: isAr ? "الخطوة 1" : "STEP 1",
-            title: t("حضور اليوم والوردية", "Today's Attendance"),
-            sub: t(
-              `${hrSummary.presentToday} حاضر · ${hrSummary.lateToday} متأخر · ${hrSummary.absentToday} غائب`,
-              `${hrSummary.presentToday} present · ${hrSummary.lateToday} late · ${hrSummary.absentToday} absent`,
-            ),
-            action: t("متابعة الحضور والأعذار", "Monitor & Excuse"),
-            accent: "bg-emerald-500",
-          },
-          {
-            key: "compliance",
-            step: isAr ? "الخطوة 2" : "STEP 2",
-            title: t("التعيين والأذونات والإجازات", "Joining, Permissions & Leave"),
-            sub:
-              missingHireCount > 0
-                ? t(`${missingHireCount} موظف بحاجة لتحديد تاريخ التعيين`, `${missingHireCount} worker(s) need joining date`)
-                : t("الأذونات الشهرية (4/240د) ورصيد الإجازات", "Monthly permissions (4/240m) & leave balances"),
-            action: t("ضبط التعيين والرصيد", "Set Dates & Quotas"),
-            accent: missingHireCount > 0 ? "bg-amber-500" : "bg-sky-500",
-          },
-          {
-            key: "payroll",
-            step: isAr ? "الخطوة 3" : "STEP 3",
-            title: t("الرواتب وكشوف المرتبات", "Monthly Payroll & Payslips"),
-            sub: t(
-              `صافي الدورة: ${payrollTotals.net} ج.م · إداري: -${payrollTotals.manualDeductions} ج.م`,
-              `Net due: EGP ${payrollTotals.net} · Ded: -EGP ${payrollTotals.manualDeductions}`,
-            ),
-            action: t("مراجعة الرواتب والطباعة", "Review & Print Payslips"),
-            accent: "bg-red-500",
-          },
-          {
-            key: "disciplinary",
-            step: isAr ? "الخطوة 4" : "STEP 4",
-            title: t("لائحة الجزاءات والمخالفات", "Disciplinary Schedule"),
-            sub: t(
-              `${DISCIPLINARY_RULES.length} مادة قانونية (مواعيد، سلوك، نظام عمل) مع خصم تلقائي`,
-              `${DISCIPLINARY_RULES.length} official articles with auto EGP deduction`,
-            ),
-            action: t("تصفح اللائحة وتوقيع جزاء", "View Rules & Apply Penalty"),
-            accent: "bg-rose-500",
-          },
-          {
-            key: "holidays",
-            step: isAr ? "الخطوة 5" : "STEP 5",
-            title: t("العطلات الرسمية والسياسات", "Holidays & Work Policies"),
-            sub: t(
-              `${holidays.length} عطلة رسمية مسجلة · بداية الشهر يوم ${settings.monthStartDay}`,
-              `${holidays.length} official holidays · Cycle starts Day ${settings.monthStartDay}`,
-            ),
-            action: t("إدارة العطلات والسياسات", "Manage Holidays & Rules"),
-            accent: "bg-zinc-600",
-          },
-        ].map((card) => {
-          const active = section === card.key;
-          return (
-            <button
-              key={card.key}
-              type="button"
-              onClick={() => setSection(card.key)}
-              className={`ui-card ui-card-hover relative flex flex-col justify-between overflow-hidden p-4 text-start transition-all cursor-pointer ${
-                active ? "ring-2 ring-red-600 bg-red-50/20" : ""
-              }`}
-            >
-              <span className={`absolute inset-x-0 top-0 h-1 ${active ? "bg-red-600" : card.accent}`} />
-              <div>
-                <div className="flex items-center justify-between font-code text-[10px] font-bold uppercase text-zinc-400">
-                  <span>{card.step}</span>
-                  {active && (
-                    <span className="rounded-full bg-red-600 px-2 py-0.5 text-[9px] text-white">
-                      {t("نشط", "Active")}
+            {hrActionsOpen && (
+              <div className="absolute right-0 mt-1.5 w-56 rounded-2xl border border-zinc-200 bg-white py-1.5 shadow-xl z-40 animate-scale-in">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHrActionsOpen(false);
+                    openAdjustmentFor(undefined, "bonus");
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-start text-xs font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
+                >
+                  <span>＋</span>
+                  <span>{t("بونص / مكافأة", "Add Bonus")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHrActionsOpen(false);
+                    openAdjustmentFor(undefined, "deduction");
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-start text-xs font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
+                >
+                  <span>−</span>
+                  <span>{t("خصم / سلفة", "Deduction / Advance")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHrActionsOpen(false);
+                    setSendOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-start text-xs font-semibold text-amber-900 hover:bg-amber-50 cursor-pointer"
+                >
+                  <span>📢</span>
+                  <span>{t("إرسال تعميم للكل", "Broadcast Alert")}</span>
+                </button>
+                <Link
+                  href="/admin/reimbursements"
+                  onClick={() => setHrActionsOpen(false)}
+                  className="flex w-full items-center justify-between px-3.5 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                >
+                  <span>{t("المصروفات والمأموريات", "Expenses & Missions")}</span>
+                  {pendingExpensesCount > 0 && (
+                    <span className="rounded-full bg-violet-100 px-1.5 py-0.5 font-code text-[10px] font-bold text-violet-800">
+                      {pendingExpensesCount}
                     </span>
                   )}
-                </div>
-                <div className="mt-1.5 text-sm font-bold text-zinc-900">{card.title}</div>
-                <div className="mt-1 text-[11px] leading-relaxed text-zinc-500">{card.sub}</div>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHrActionsOpen(false);
+                    setSection("disciplinary");
+                  }}
+                  className="flex w-full items-center justify-between px-3.5 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  <span>{t("لائحة الجزاءات", "Disciplinary Schedule")}</span>
+                  <span className="font-code text-[10px] text-zinc-400">{DISCIPLINARY_RULES.length}</span>
+                </button>
+                <div className="my-1 border-t border-zinc-100" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHrActionsOpen(false);
+                    exportPayrollCsv();
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-start text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  <span>⬇</span>
+                  <span>{t("تصدير شيت الرواتب CSV", "Export Payroll CSV")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHrActionsOpen(false);
+                    setRefreshTick((n) => n + 1);
+                    toast.info(t("تم تحديث البيانات الحية", "Refreshed live data"));
+                  }}
+                  className="flex w-full items-center gap-2 px-3.5 py-2 text-start text-xs font-semibold text-zinc-600 hover:bg-zinc-50 cursor-pointer"
+                >
+                  <span>↻</span>
+                  <span>{t("تحديث البيانات", "Refresh Live Data")}</span>
+                </button>
               </div>
-              <div className="mt-3 inline-flex items-center gap-1 text-[11px] font-semibold text-red-600">
-                <span>{card.action}</span>
-                <span>{isAr ? "←" : "→"}</span>
-              </div>
-            </button>
-          );
-        })}
+            )}
+          </div>
+        </div>
       </div>
 
       {/* ── Official Holiday Banner (If Today is a Holiday) ── */}
       {todayHoliday && (
-        <div className="ui-card flex items-center justify-between gap-3 border-emerald-300 bg-emerald-50/70 p-4 animate-fade-in">
+        <div className="ui-card flex items-center justify-between gap-3 border-emerald-300 bg-emerald-50/70 p-3.5 animate-fade-in">
           <div className="flex items-center gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
-              <SvgI d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" className="h-5 w-5" />
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white">
+              <SvgI d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" className="h-4 w-4" />
             </span>
             <div>
-              <div className="text-sm font-bold text-emerald-950">
+              <div className="text-xs font-bold text-emerald-950">
                 {t(`اليوم عطلة رسمية: ${todayHoliday.name}`, `Today is an Official Holiday: ${todayHoliday.name}`)}
               </div>
-              <p className="mt-0.5 text-xs text-emerald-800">
+              <p className="text-[11px] text-emerald-800">
                 {t(
-                  "العمل معفى اليوم ولن يتم احتساب أي خصم غياب على الموظفين في هذا التاريخ.",
-                  "Work shift is excused. Workers will NOT incur absence deductions on this date.",
+                  "العمل معفى اليوم ولن يتم احتساب أي خصم غياب على الموظفين.",
+                  "Work shift is excused — zero absence deductions today.",
                 )}
               </p>
             </div>
           </div>
-          <span className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white">
+          <span className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white">
             {t("عطلة مدفوعة الأجر", "Paid Holiday")}
           </span>
         </div>
       )}
 
-      {/* ── Accessible Single-Row Navigation Tablist ── */}
+      {/* ── Accessible Single-Row Navigation Tablist with Live Pill Counts ── */}
       <div
         role="tablist"
         aria-label={t("أقسام الموارد البشرية", "HR Modules")}
@@ -692,6 +605,16 @@ export default function AdminHRPage() {
       >
         {HR_NAV_TABS.map((tab) => {
           const isSelected = section === tab.key;
+          const badgeCount =
+            tab.key === "overview"
+              ? hrSummary.presentToday
+              : tab.key === "compliance"
+                ? missingHireCount
+                : tab.key === "disciplinary"
+                  ? DISCIPLINARY_RULES.length
+                  : tab.key === "holidays"
+                    ? holidays.length
+                    : 0;
           return (
             <button
               key={tab.key}
@@ -703,7 +626,7 @@ export default function AdminHRPage() {
                 setSection(tab.key);
                 e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
               }}
-              className={`mft-tab-btn flex shrink-0 items-center gap-2 rounded-t-lg px-4 py-3 text-xs font-semibold transition-colors cursor-pointer ${
+              className={`mft-tab-btn flex shrink-0 items-center gap-1.5 rounded-t-lg px-3.5 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
                 isSelected
                   ? "bg-red-50/60 text-red-700"
                   : "text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900"
@@ -711,6 +634,19 @@ export default function AdminHRPage() {
             >
               <SvgI d={tab.icon} className={`h-4 w-4 ${isSelected ? "text-red-600" : "text-zinc-400"}`} />
               <span>{isAr ? tab.ar : tab.en}</span>
+              {badgeCount > 0 && (
+                <span
+                  className={`rounded-full px-1.5 py-[1px] font-code text-[10px] font-bold ${
+                    isSelected
+                      ? "bg-red-600 text-white"
+                      : tab.key === "compliance" && missingHireCount > 0
+                        ? "bg-amber-100 text-amber-800"
+                        : "bg-zinc-100 text-zinc-600"
+                  }`}
+                >
+                  {badgeCount}
+                </span>
+              )}
             </button>
           );
         })}

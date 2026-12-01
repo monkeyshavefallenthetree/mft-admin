@@ -229,6 +229,7 @@ export default function AdminOverviewPage() {
   const [now, setNow] = useState(() => new Date());
   const [chartDays, setChartDays] = useState<7 | 14 | 28>(14);
   const [chartMode, setChartMode] = useState<"matrix" | "area" | "bar" | "heatmap">("matrix");
+  const [showAllModules, setShowAllModules] = useState(false);
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 60_000);
@@ -367,9 +368,10 @@ export default function AdminOverviewPage() {
     const newSubs = submissions.filter((x) => !x.status || x.status === "new");
 
     const statusDist = [
-      { key: "assigned", label: "To do", color: "#2563eb", value: tasks.filter((t) => t.status === "assigned").length },
-      { key: "in-progress", label: "In progress", color: "#d97706", value: tasks.filter((t) => t.status === "in-progress").length },
-      { key: "pending-approval", label: "In review", color: "#ea580c", value: pendingApproval.length },
+      { key: "assigned", label: "Assigned", color: "#2563eb", value: tasks.filter((t) => t.status === "assigned").length },
+      { key: "in-progress", label: "In progress", color: "#0ea5e9", value: tasks.filter((t) => t.status === "in-progress").length },
+      { key: "edit", label: "AM Edit", color: "#8b5cf6", value: tasks.filter((t) => t.status === "edit").length },
+      { key: "pending-approval", label: "Review by Sherif", color: "#d97706", value: pendingApproval.length },
       { key: "completed", label: "Completed", color: "#059669", value: completedTasks.length },
     ];
 
@@ -428,19 +430,21 @@ export default function AdminOverviewPage() {
       if (!at) return;
       const verb =
         t.status === "completed"
-          ? "completed"
+          ? "completed by Sherif"
           : t.status === "pending-approval"
-            ? "submitted for review"
-            : toDate(t.updatedAt)
-              ? "updated"
-              : "created";
+            ? "in Review by Sherif"
+            : t.status === "edit"
+              ? "in AM Edit"
+              : toDate(t.updatedAt)
+                ? "updated"
+                : "created";
       acts.push({
         id: "t" + t.id,
         at,
         title: t.title,
         meta: `Task ${verb}`,
-        href: "/admin/tasks",
-        tone: t.status === "completed" ? "emerald" : t.status === "pending-approval" ? "amber" : "blue",
+        href: `/admin/tasks?task=${encodeURIComponent(t.id)}`,
+        tone: t.status === "completed" ? "emerald" : t.status === "pending-approval" ? "amber" : t.status === "edit" ? "violet" : "blue",
         icon: ICONS.tasks,
       });
     });
@@ -1628,53 +1632,79 @@ export default function AdminOverviewPage() {
         </div>
       </section>
 
-      {/* ── Complete 12-Module Directory ── */}
-      <section>
-        <SectionHeader title="Workspace Modules" subtitle="Direct access to every operational and HR control center" />
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {modules.map((m) => {
-            const t = TONES[m.tone];
-            return (
-              <Link
-                key={m.title}
-                href={m.href}
-                target={m.external ? "_blank" : undefined}
-                rel={m.external ? "noopener noreferrer" : undefined}
-                className="ui-card ui-card-hover group flex flex-col justify-between p-5"
-              >
-                <div>
-                  <div className="flex items-center gap-3">
-                    <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${t.bg} ${t.fg}`}>
-                      <Icon d={m.icon} />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-semibold text-zinc-900">{m.title}</p>
-                      <p className="truncate text-xs text-zinc-500">{m.desc}</p>
-                    </div>
-                  </div>
-                  {m.stats.length > 0 ? (
-                    <div className="mt-4 grid grid-cols-3 divide-x divide-zinc-100 rounded-xl border border-zinc-100 bg-zinc-50/70 py-2.5">
-                      {m.stats.map(([l, v]) => (
-                        <div key={l as string} className="px-2 text-center">
-                          <p className="font-code text-sm font-bold tabular-nums text-zinc-900">{v}</p>
-                          <p className="text-[10px] font-medium uppercase tracking-wide text-zinc-500">{l}</p>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="mt-4 rounded-xl border border-zinc-100 bg-zinc-50/70 py-3.5 text-center text-xs text-zinc-500">
-                      {m.external ? "Opens external CMS ↗" : "View full audit trail →"}
-                    </div>
-                  )}
-                </div>
-                <span className="mt-4 inline-flex items-center gap-1 text-xs font-semibold text-zinc-500 transition-colors group-hover:text-red-600">
-                  Open {m.title}
-                  <Icon d="M9 5l7 7-7 7" className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-                </span>
-              </Link>
-            );
-          })}
+      {/* ── Collapsible Module Directory (collapsed by default to reduce redundancy with Sidebar) ── */}
+      <section className="mft-archive-bar p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAllModules((v) => !v)}
+            aria-expanded={showAllModules}
+            className="inline-flex cursor-pointer items-center gap-2 text-left text-xs font-bold text-zinc-700 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white"
+          >
+            <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-zinc-200/80 text-[10px] dark:bg-zinc-800">
+              {showAllModules ? "▾" : "▸"}
+            </span>
+            <span>All Modules ({modules.length})</span>
+            <span className="font-normal text-zinc-400">
+              {showAllModules ? "Click to collapse directory" : "Quick jump to every operational & HR center"}
+            </span>
+          </button>
+          {!showAllModules && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {modules.slice(0, 6).map((m) => (
+                <Link
+                  key={m.title}
+                  href={m.href}
+                  className="rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1 text-[11px] font-semibold text-zinc-600 transition-colors hover:border-zinc-300 hover:text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                >
+                  {m.title}
+                </Link>
+              ))}
+            </div>
+          )}
         </div>
+        {showAllModules && (
+          <div className="mt-4 grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {modules.map((m) => {
+              const t = TONES[m.tone];
+              return (
+                <Link
+                  key={m.title}
+                  href={m.href}
+                  target={m.external ? "_blank" : undefined}
+                  rel={m.external ? "noopener noreferrer" : undefined}
+                  className="ui-card ui-card-hover group flex flex-col justify-between p-4"
+                >
+                  <div>
+                    <div className="flex items-center gap-3">
+                      <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${t.bg} ${t.fg}`}>
+                        <Icon d={m.icon} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold text-zinc-900">{m.title}</p>
+                        <p className="truncate text-[11px] text-zinc-500">{m.desc}</p>
+                      </div>
+                    </div>
+                    {m.stats.length > 0 && (
+                      <div className="mt-3 grid grid-cols-3 divide-x divide-zinc-100 rounded-xl border border-zinc-100 bg-zinc-50/70 py-2">
+                        {m.stats.map(([l, v]) => (
+                          <div key={l as string} className="px-2 text-center">
+                            <p className="font-code text-xs font-bold tabular-nums text-zinc-900">{v}</p>
+                            <p className="text-[9.5px] font-medium uppercase tracking-wide text-zinc-500">{l}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <span className="mt-3 inline-flex items-center gap-1 text-[11px] font-semibold text-zinc-500 transition-colors group-hover:text-red-600">
+                    Open {m.title}
+                    <Icon d="M9 5l7 7-7 7" className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                  </span>
+                </Link>
+              );
+            })}
+          </div>
+        )}
       </section>
     </div>
   );

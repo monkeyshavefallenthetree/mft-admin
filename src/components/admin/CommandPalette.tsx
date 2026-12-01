@@ -83,8 +83,8 @@ export default function CommandPalette({
         ? [
             {
               id: "att-approvals",
-              label: "Review task approvals",
-              hint: "Tasks submitted by workers",
+              label: "Review by Sherif",
+              hint: "Tasks waiting for Sherif's final review & completion",
               icon: "M5 13l4 4L19 7",
               count: badges.pendingApprovals,
               run: nav(FILTERED_LINKS.pendingApprovals),
@@ -111,11 +111,11 @@ export default function CommandPalette({
         ? [
             {
               id: "att-my-approvals",
-              label: "Review my task approvals",
-              hint: "My Workspace → Tasks awaiting review",
+              label: "Review tasks in AM Edit",
+              hint: "My Workspace → Tasks awaiting AM edit/review",
               icon: "M5 13l4 4L19 7",
               count: badges.pendingApprovals,
-              run: nav("/admin/workspace?tab=tasks&status=pending-approval"),
+              run: nav("/admin/workspace?tab=tasks&status=edit"),
             },
             {
               id: "att-my-chats",
@@ -170,6 +170,19 @@ export default function CommandPalette({
               icon: "M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z",
               keywords: "ai super assistant copilot chat help policy draft",
               run: act(onOpenAi),
+            },
+          ]
+        : []),
+      ...(isSuper || isOpsOnly
+        ? [
+            {
+              id: "open-client-vault-search",
+              group: "Actions" as Group,
+              label: "Search Client Vault / Canva & Drive Links",
+              hint: "Smart search across Strategy, Calendars, Mood Boards & References",
+              icon: "M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z",
+              keywords: "vault client data canva drive figma notion strategy calendar mood boards references links",
+              run: nav("/admin/projects?vaultSearch=1"),
             },
           ]
         : []),

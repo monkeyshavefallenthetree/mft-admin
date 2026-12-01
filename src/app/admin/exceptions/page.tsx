@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   collection,
   onSnapshot,
@@ -802,11 +802,27 @@ export default function AdminExceptionsPage() {
   ];
 
   const hasFilters = !!(typeFilter || workerFilter || search || dateFilter !== "all");
+  const secondaryFilterCount =
+    (typeFilter ? 1 : 0) + (workerFilter ? 1 : 0) + (dateFilter !== "all" ? 1 : 0);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (filtersRef.current && !filtersRef.current.contains(e.target as Node)) {
+        setFiltersOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [filtersOpen]);
+
   const selectedIds = [...selected];
   const selectedPending = selectedIds.filter((id) => statusOf(byId(id) ?? ({} as ExceptionRequest)) === "pending");
 
   return (
-    <div className="pb-24">
+    <div className="space-y-4 pb-24">
       <PageHeader
         title="Exception requests"
         description="Late arrival and absence justifications submitted by workers."
@@ -818,7 +834,7 @@ export default function AdminExceptionsPage() {
       />
 
       {/* Stat strip */}
-      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
         {[
           { label: "Awaiting decision", value: counts.pending, tone: "text-amber-600", ring: "bg-amber-500" },
           { label: "Approved", value: counts.approved, tone: "text-emerald-600", ring: "bg-emerald-500" },
@@ -834,57 +850,100 @@ export default function AdminExceptionsPage() {
       </div>
 
       {/* Tabs + filters */}
-      <div className="ui-card mb-4 overflow-hidden">
-        <div className="flex flex-wrap items-center gap-1 border-b border-zinc-100 px-3 pt-2">
+      <div className="ui-card">
+        <div role="tablist" aria-label="Exception request status" className="flex flex-wrap items-center gap-1 border-b border-zinc-100 px-3 pt-2">
           {tabs.map((t) => (
             <button
               key={t.key || "all"}
               type="button"
+              role="tab"
+              aria-selected={statusFilter === t.key}
               id={`exceptions-tab-${t.key || "all"}`}
               onClick={() => setStatusFilter(t.key)}
-              className={`relative flex items-center gap-2 px-3 pb-2.5 pt-1.5 text-[13px] font-medium transition-colors cursor-pointer ${
+              className={`mft-tab-btn relative flex items-center gap-2 px-3 pb-2.5 pt-1.5 text-[13px] font-medium transition-colors cursor-pointer ${
                 statusFilter === t.key ? "text-zinc-900" : "text-zinc-500 hover:text-zinc-800"
               }`}
             >
               {t.label}
               <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${statusFilter === t.key ? "bg-zinc-900 text-white" : "bg-zinc-100 text-zinc-600"}`}>{t.count}</span>
-              {statusFilter === t.key && <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-red-600" />}
             </button>
           ))}
         </div>
-        <div className="flex flex-col gap-2 p-3 md:flex-row md:items-center">
-          <div className="relative flex-1">
+        <div className="flex flex-wrap items-center gap-2 p-3">
+          <div className="relative flex-1 min-w-[200px]">
             <Svg d={STATE_ICONS.search} className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
             <input id="exceptions-search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search worker, email or reason…" className="brutal-input pl-9" />
           </div>
-          <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className="brutal-input md:w-52">
-            <option value="">All request types</option>
-            <option value="external_mission">🚗 External Mission (مأمورية خارجية)</option>
-            <option value="late">Late Excuse (استثناء تأخير)</option>
-            <option value="advance_late">Late Permission (إذن تأخير شهري)</option>
-            <option value="early_permission">Early Permission (إذن انصراف مبكر)</option>
-            <option value="absent">Absence</option>
-            <option value="overtime">Overtime</option>
-            <option value="unpaid_leave">Unpaid Leave (إجازة بدون مرتب)</option>
-            <option value="annual_leave">Annual Leave (سنوية)</option>
-            <option value="sick_leave">Sick Leave (مرضية)</option>
-            <option value="emergency_leave">Emergency Leave (عارضة)</option>
-            <option value="advance_request">Salary Advance (سلفة)</option>
-          </select>
-          <select value={dateFilter} onChange={(e) => setDateFilter(e.target.value)} className="brutal-input md:w-36">
-            <option value="all">All time</option>
-            <option value="today">Today</option>
-            <option value="week">Last 7 days</option>
-            <option value="month">Last 30 days</option>
-          </select>
-          <select value={workerFilter} onChange={(e) => setWorkerFilter(e.target.value)} className="brutal-input md:w-48">
-            <option value="">All workers</option>
-            {workerOptions.map(([id, name]) => (
-              <option key={id} value={id}>
-                {name}
-              </option>
-            ))}
-          </select>
+          <div className="relative" ref={filtersRef}>
+            <button
+              type="button"
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen((v) => !v)}
+              className={`brutal-btn-outline ${secondaryFilterCount > 0 ? "!border-zinc-900 !text-zinc-900" : ""}`}
+            >
+              <span>Filters</span>
+              {secondaryFilterCount > 0 && (
+                <span className="rounded-full bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  {secondaryFilterCount}
+                </span>
+              )}
+              <span className="text-[10px] opacity-60">▾</span>
+            </button>
+            {filtersOpen && (
+              <div className="absolute right-0 top-full z-40 mt-1.5 w-72 space-y-3 rounded-xl border border-zinc-200 bg-white p-3.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Request Type</label>
+                  <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className="brutal-input w-full text-xs">
+                    <option value="">All request types</option>
+                    <option value="external_mission">🚗 External Mission (مأمورية خارجية)</option>
+                    <option value="late">Late Excuse (استثناء تأخير)</option>
+                    <option value="advance_late">Late Permission (إذن تأخير شهري)</option>
+                    <option value="early_permission">Early Permission (إذن انصراف مبكر)</option>
+                    <option value="absent">Absence</option>
+                    <option value="overtime">Overtime</option>
+                    <option value="unpaid_leave">Unpaid Leave (إجازة بدون مرتب)</option>
+                    <option value="annual_leave">Annual Leave (سنوية)</option>
+                    <option value="sick_leave">Sick Leave (مرضية)</option>
+                    <option value="emergency_leave">Emergency Leave (عارضة)</option>
+                    <option value="advance_request">Salary Advance (سلفة)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Time Range</label>
+                  <select value={dateFilter} onChange={(e) => setDateFilter(e.target.value)} className="brutal-input w-full text-xs">
+                    <option value="all">All time</option>
+                    <option value="today">Today</option>
+                    <option value="week">Last 7 days</option>
+                    <option value="month">Last 30 days</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Worker</label>
+                  <select value={workerFilter} onChange={(e) => setWorkerFilter(e.target.value)} className="brutal-input w-full text-xs">
+                    <option value="">All workers</option>
+                    {workerOptions.map(([id, name]) => (
+                      <option key={id} value={id}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {secondaryFilterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTypeFilter("");
+                      setWorkerFilter("");
+                      setDateFilter("all");
+                    }}
+                    className="w-full rounded-lg border border-zinc-200 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           {hasFilters && (
             <button
               type="button"
@@ -894,14 +953,14 @@ export default function AdminExceptionsPage() {
                 setSearch("");
                 setDateFilter("all");
               }}
-              className="px-2 text-xs font-medium text-zinc-500 hover:text-zinc-900 cursor-pointer"
+              className="px-2 text-xs font-semibold text-red-600 hover:underline cursor-pointer"
             >
               Reset
             </button>
           )}
         </div>
         {filtered.length > 0 && (
-          <label className="flex cursor-pointer items-center gap-3 border-t border-zinc-100 bg-zinc-50 px-4 py-2 text-xs text-zinc-600">
+          <label className="flex cursor-pointer items-center gap-3 rounded-b-2xl border-t border-zinc-100 bg-zinc-50 px-4 py-2 text-xs text-zinc-600">
             <input type="checkbox" className="mft-check" checked={allSelected} onChange={toggleAll} />
             Select all {filtered.length} shown
           </label>

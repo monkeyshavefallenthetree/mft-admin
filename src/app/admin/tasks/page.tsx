@@ -46,14 +46,37 @@ import LinkifiedText, { stripRichHtml } from "@/components/admin/ui/LinkifiedTex
 import RichDescriptionEditor from "@/components/admin/ui/RichDescriptionEditor";
 import ProjectBoardView from "@/components/admin/projects/ProjectBoardView";
 import { ChartCard, BarCompare, DonutBreakdown } from "@/components/admin/ui/Charts";
-import { SubtaskItem, TaskRow, Worker as ProjectWorker, sanitizeSubtask, sanitizeSubtasks } from "@/components/admin/projects/types";
-
-function formatExternalUrl(url?: string): string {
-  if (!url) return "";
-  const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
-}
+import {
+  BriefStrategyItem,
+  STATUS_CONFIG,
+  StatusCategory,
+  SubtaskItem,
+  TaskEditItem,
+  TaskRow,
+  TaskSubmissionItem,
+  Worker as ProjectWorker,
+  getAllowedTaskStatusesForRole,
+  getTaskBriefItems,
+  getUnresolvedSherifEdits,
+  hasPendingSherifEdits,
+  sanitizeBriefItem,
+  sanitizeBriefItems,
+  sanitizeHttpUrl,
+  sanitizeSubmissions,
+  sanitizeTaskEdits,
+} from "@/components/admin/projects/types";
+import { resolveAdminRole, type AdminRole } from "@/lib/admin/nav";
+import {
+  approveTaskBySherif,
+  returnTaskWithFileEdits,
+  sendTaskToSherifReview,
+} from "@/lib/admin/taskWorkflow";
+import {
+  TaskBriefStrategySection,
+  TaskEditsSection,
+  TaskStageActionBanner,
+  TaskSubmissionsSection,
+} from "@/components/admin/projects/TaskWorkflowSections";
 
 interface Task {
   id: string;
@@ -86,7 +109,21 @@ interface Task {
   department?: string;
   photo?: string | null;
   startedAt?: { toDate?: () => Date } | Date | string | null;
+  finishedAt?: { toDate?: () => Date } | Date | string | null;
+  finishedByUid?: string | null;
+  finishedByName?: string | null;
+  submittedForEditAt?: { toDate?: () => Date } | Date | string | null;
+  sentToSherifReviewAt?: { toDate?: () => Date } | Date | string | null;
+  sentToSherifByName?: string | null;
   submittedForApprovalAt?: { toDate?: () => Date } | Date | string | null;
+  approvedAt?: { toDate?: () => Date } | Date | string | null;
+  approvedBy?: string | null;
+  sherifReviewedAt?: { toDate?: () => Date } | Date | string | null;
+  sherifReviewedBy?: string | null;
+  returnedBySherif?: boolean;
+  briefItems?: BriefStrategyItem[];
+  submissions?: TaskSubmissionItem[];
+  edits?: TaskEditItem[];
   subtasks?: SubtaskItem[];
 }
 
@@ -109,8 +146,9 @@ interface Worker {
 
 const STATUS_COLORS: Record<string, string> = {
   assigned: "bg-blue-50 text-blue-700 border-blue-300 font-bold",
-  "in-progress": "bg-amber-50 text-amber-800 border-amber-300 font-bold",
-  "pending-approval": "bg-amber-50 text-amber-800 border-amber-300 font-bold",
+  "in-progress": "bg-sky-50 text-sky-800 border-sky-300 font-bold",
+  edit: "bg-violet-50 text-violet-800 border-violet-300 font-bold",
+  "pending-approval": "bg-amber-100 text-amber-900 border-amber-400 font-bold",
   completed: "bg-emerald-50 text-emerald-700 border-emerald-300 font-bold",
 };
 
@@ -152,7 +190,7 @@ function formatLocalDateInput(val: unknown): string {
 }
 
 type ModalMode = "create" | "edit" | null;
-type StatusFilter = "all" | "assigned" | "in-progress" | "pending-approval" | "completed";
+type StatusFilter = "all" | "assigned" | "in-progress" | "edit" | "pending-approval" | "completed";
 
 export default function AdminTasksPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -166,6 +204,9 @@ export default function AdminTasksPage() {
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const [chatNotifications, setChatNotifications] = useState<ChatNotification[]>([]);
   const [deepLinkTaskId, setDeepLinkTaskId] = useUrlState("task", "");
+  const [callerRole, setCallerRole] = useState<AdminRole>("super_admin");
+  const [workflowBusy, setWorkflowBusy] = useState(false);
+  const [editTargetSubmission, setEditTargetSubmission] = useState<TaskSubmissionItem | null>(null);
 
   // Filters & Search (mirrored to the URL so views are shareable)
   const [statusFilterRaw, setStatusFilterRaw] = useUrlState("status", "all");
@@ -176,7 +217,9 @@ export default function AdminTasksPage() {
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [priorityFilter, setPriorityFilter] = useState<string>("all");
   const [assignedByFilter, setAssignedByFilter] = useState<string>("all");
-  const [showAnalytics, setShowAnalytics] = useState<boolean>(true);
+  const [showAnalytics, setShowAnalytics] = useState<boolean>(false);
+  const [filtersOpen, setFiltersOpen] = useState<boolean>(false);
+  const [archiveExpanded, setArchiveExpanded] = useState<boolean>(false);
 
   // View Mode: list vs board
   const [viewModeRaw, setViewModeRaw] = useUrlState("view", "list");
@@ -188,18 +231,10 @@ export default function AdminTasksPage() {
   const [editId, setEditId] = useState("");
   const [workerSearch, setWorkerSearch] = useState("");
   const [saving, setSaving] = useState(false);
-  const [detailSubtaskTitle, setDetailSubtaskTitle] = useState("");
-  const [detailSubtaskDesc, setDetailSubtaskDesc] = useState("");
-  const [detailSubtaskLink, setDetailSubtaskLink] = useState("");
-  const [detailSubtaskBusy, setDetailSubtaskBusy] = useState(false);
-  const [editingDetailStId, setEditingDetailStId] = useState<string | null>(null);
-  const [editDetailStTitle, setEditDetailStTitle] = useState("");
-  const [editDetailStDesc, setEditDetailStDesc] = useState("");
-  const [editDetailStLink, setEditDetailStLink] = useState("");
 
-  const [formSubtaskTitle, setFormSubtaskTitle] = useState("");
-  const [formSubtaskDesc, setFormSubtaskDesc] = useState("");
-  const [formSubtaskLink, setFormSubtaskLink] = useState("");
+  const [formBriefTitle, setFormBriefTitle] = useState("");
+  const [formBriefDesc, setFormBriefDesc] = useState("");
+  const [formBriefLink, setFormBriefLink] = useState("");
 
   const [form, setForm] = useState({
     title: "",
@@ -214,8 +249,11 @@ export default function AdminTasksPage() {
     dueDate: "",
     photo: "",
     notificationMessage: "",
-    subtasks: [] as SubtaskItem[],
+    briefItems: [] as BriefStrategyItem[],
   });
+
+  const isSuperAdmin = callerRole === "super_admin";
+  const allowedStatuses = getAllowedTaskStatusesForRole(callerRole);
 
   useEffect(() => {
     const q = query(collection(db, "tasks"), orderBy("createdAt", "desc"));
@@ -286,138 +324,40 @@ export default function AdminTasksPage() {
     }
   }, [deepLinkTaskId, tasks, setDeepLinkTaskId]);
 
-  const handleToggleDetailSubtask = async (stId: string) => {
-    if (!detailTask || detailSubtaskBusy) return;
-    setDetailSubtaskBusy(true);
-    try {
-      const current = sanitizeSubtasks(detailTask.subtasks);
-      const updated = current.map((st) => (st.id === stId ? { ...st, completed: !st.completed } : st));
-      await updateDoc(doc(db, "tasks", detailTask.id), { subtasks: sanitizeSubtasks(updated) });
-    } catch (err) {
-      console.error("Failed to toggle subtask:", err);
-      toast.error("Failed to update checklist item");
-    } finally {
-      setDetailSubtaskBusy(false);
+  const handleAddFormBriefItem = () => {
+    if (!formBriefTitle.trim()) return;
+    if (formBriefLink.trim() && !sanitizeHttpUrl(formBriefLink)) {
+      toast.warning("Invalid link URL", { description: "Links must start with http:// or https://" });
+      return;
     }
-  };
-
-  const handleAddDetailSubtask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!detailTask || !detailSubtaskTitle.trim() || detailSubtaskBusy) return;
-    setDetailSubtaskBusy(true);
-    try {
-      const current = sanitizeSubtasks(detailTask.subtasks);
-      const newSt = sanitizeSubtask({
-        title: detailSubtaskTitle,
-        description: detailSubtaskDesc,
-        link: detailSubtaskLink,
-        completed: false,
-      });
-      await updateDoc(doc(db, "tasks", detailTask.id), { subtasks: sanitizeSubtasks([...current, newSt]) });
-      setDetailSubtaskTitle("");
-      setDetailSubtaskDesc("");
-      setDetailSubtaskLink("");
-      toast.success("Checklist item added");
-    } catch (err) {
-      console.error("Failed to add subtask:", err);
-      toast.error("Failed to add checklist item");
-    } finally {
-      setDetailSubtaskBusy(false);
-    }
-  };
-
-  const handleStartEditDetailSubtask = (st: SubtaskItem) => {
-    setEditingDetailStId(st.id);
-    setEditDetailStTitle(st.title);
-    setEditDetailStDesc(st.description || "");
-    setEditDetailStLink(st.link || "");
-  };
-
-  const handleSaveEditDetailSubtask = async () => {
-    if (!detailTask || !editingDetailStId || !editDetailStTitle.trim() || detailSubtaskBusy) return;
-    setDetailSubtaskBusy(true);
-    try {
-      const current = sanitizeSubtasks(detailTask.subtasks);
-      const updated = current.map((st) =>
-        st.id === editingDetailStId
-          ? sanitizeSubtask({
-              ...st,
-              title: editDetailStTitle,
-              description: editDetailStDesc,
-              link: editDetailStLink,
-            })
-          : st
-      );
-      await updateDoc(doc(db, "tasks", detailTask.id), { subtasks: sanitizeSubtasks(updated) });
-      setEditingDetailStId(null);
-      setEditDetailStTitle("");
-      setEditDetailStDesc("");
-      setEditDetailStLink("");
-      toast.success("Checklist item updated");
-    } catch (err) {
-      console.error("Failed to edit subtask:", err);
-      toast.error("Failed to update checklist item");
-    } finally {
-      setDetailSubtaskBusy(false);
-    }
-  };
-
-  const handleCancelEditDetailSubtask = () => {
-    setEditingDetailStId(null);
-    setEditDetailStTitle("");
-    setEditDetailStDesc("");
-    setEditDetailStLink("");
-  };
-
-  const handleDeleteDetailSubtask = async (stId: string) => {
-    if (!detailTask || detailSubtaskBusy) return;
-    setDetailSubtaskBusy(true);
-    try {
-      const current = sanitizeSubtasks(detailTask.subtasks);
-      const updated = current.filter((st) => st.id !== stId);
-      await updateDoc(doc(db, "tasks", detailTask.id), { subtasks: sanitizeSubtasks(updated) });
-      toast.success("Checklist item removed");
-    } catch (err) {
-      console.error("Failed to delete subtask:", err);
-      toast.error("Failed to remove checklist item");
-    } finally {
-      setDetailSubtaskBusy(false);
-    }
-  };
-
-  const handleAddFormSubtask = () => {
-    if (!formSubtaskTitle.trim()) return;
-    const item = sanitizeSubtask({
-      title: formSubtaskTitle,
-      description: formSubtaskDesc,
-      link: formSubtaskLink,
-      completed: false,
+    const item = sanitizeBriefItem({
+      title: formBriefTitle,
+      description: formBriefDesc,
+      link: formBriefLink,
+      createdAt: new Date().toISOString(),
     });
-    setForm((prev) => ({ ...prev, subtasks: [...prev.subtasks, item] }));
-    setFormSubtaskTitle("");
-    setFormSubtaskDesc("");
-    setFormSubtaskLink("");
+    setForm((prev) => ({ ...prev, briefItems: [...prev.briefItems, item] }));
+    setFormBriefTitle("");
+    setFormBriefDesc("");
+    setFormBriefLink("");
   };
 
-  const handleToggleFormSubtask = (stId: string) => {
+  const handleRemoveFormBriefItem = (briefId: string) => {
     setForm((prev) => ({
       ...prev,
-      subtasks: prev.subtasks.map((st) => (st.id === stId ? { ...st, completed: !st.completed } : st)),
+      briefItems: prev.briefItems.filter((b) => b.id !== briefId),
     }));
   };
 
-  const handleRemoveFormSubtask = (stId: string) => {
-    setForm((prev) => ({
-      ...prev,
-      subtasks: prev.subtasks.filter((st) => st.id !== stId),
-    }));
-  };
-
-  // Subscribe to admin chat notifications for unread badges on task cards (sound & toast are handled globally by useAdminBadges)
+  // Subscribe to admin chat notifications + resolve callerRole
   useEffect(() => {
     let chatUnsub: (() => void) | null = null;
     const authUnsub = onAuthStateChanged(getAuth(), (user) => {
       if (!user) return;
+      void user.getIdTokenResult().then((res) => {
+        const resolved = resolveAdminRole(user.email, res.claims);
+        if (resolved) setCallerRole(resolved);
+      }).catch(() => {});
       chatUnsub = subscribeAdminChatNotifications(db, (notifs) => {
         setChatNotifications(notifs);
       });
@@ -451,8 +391,9 @@ export default function AdminTasksPage() {
     setChatBusy(true);
     try {
       const admin = getAuth().currentUser;
+      const actor = resolveTaskActor(admin, callerRole);
       const senderUid = admin?.uid ?? "admin";
-      const senderName = admin?.displayName || admin?.email || "Admin";
+      const senderName = actor.name;
       await sendTaskMessage(db, detailTask.id, {
         text: chatInput,
         senderUid,
@@ -533,11 +474,11 @@ export default function AdminTasksPage() {
       dueDate: "",
       photo: "",
       notificationMessage: "",
-      subtasks: [],
+      briefItems: [],
     });
-    setFormSubtaskTitle("");
-    setFormSubtaskDesc("");
-    setFormSubtaskLink("");
+    setFormBriefTitle("");
+    setFormBriefDesc("");
+    setFormBriefLink("");
     setWorkerSearch("");
     setModalMode("create");
   };
@@ -559,11 +500,11 @@ export default function AdminTasksPage() {
       dueDate: dueDateStr,
       photo: task.photo || "",
       notificationMessage: "",
-      subtasks: sanitizeSubtasks(task.subtasks),
+      briefItems: getTaskBriefItems(task),
     });
-    setFormSubtaskTitle("");
-    setFormSubtaskDesc("");
-    setFormSubtaskLink("");
+    setFormBriefTitle("");
+    setFormBriefDesc("");
+    setFormBriefLink("");
     setEditId(task.id);
     setWorkerSearch("");
     setModalMode("edit");
@@ -613,7 +554,8 @@ export default function AdminTasksPage() {
       const matchedProject = form.projectId ? projects.find((p) => p.id === form.projectId) ?? null : null;
       const projName = form.projectId ? projectById.get(form.projectId) || form.projectName : form.projectName;
       const assignedTo = firestoreAssignedTo(form.assignedWorkerIds);
-      const assignedWorkerNames = form.assignedWorkerIds.map((id) => getWorkerName(id)).join(", ");
+      const assignedWorkerNamesList = form.assignedWorkerIds.map((id) => getWorkerName(id));
+      const assignedWorkerNames = assignedWorkerNamesList.join(", ");
 
       const scopedTaskNotifyTarget = (
         ownerEmail?: string | null,
@@ -635,6 +577,9 @@ export default function AdminTasksPage() {
           accountName: matchedProject?.clientName ?? null,
           assignedAtValue: serverTimestamp(),
         });
+        const cleanBrief = sanitizeBriefItems(form.briefItems);
+        const safeInitialStatus =
+          !isSuperAdmin && form.status === "completed" ? "assigned" : form.status || "assigned";
         const payload: Record<string, unknown> = {
           title: form.title.trim(),
           description: form.description.trim(),
@@ -644,11 +589,14 @@ export default function AdminTasksPage() {
           assignedTo,
           assignedWorkerName: assignedWorkerNames || "Unassigned",
           priority: form.priority,
-          status: "assigned",
+          status: safeInitialStatus,
           startDate: form.startDate ? new Date(form.startDate) : null,
           dueDate: form.dueDate ? new Date(form.dueDate) : null,
-          subtasks: sanitizeSubtasks(form.subtasks),
+          briefItems: cleanBrief,
           ...attribution,
+          ...(safeInitialStatus === "pending-approval"
+            ? { sentToSherifReviewAt: serverTimestamp(), sentToSherifByName: actorName }
+            : {}),
           createdAt: serverTimestamp(),
         };
         if (form.projectId) {
@@ -673,9 +621,11 @@ export default function AdminTasksPage() {
             taskId: taskRef.id,
             projectId: form.projectId || null,
             projectName: projName || null,
+            taskStage: safeInitialStatus,
             assignedByName: actorName,
             assignedByEmail: actor.email,
             assignedByRole: actor.role,
+            workerNames: assignedWorkerNamesList,
             priority: form.priority || "medium",
             isRead: false,
             createdAt: serverTimestamp(),
@@ -697,6 +647,7 @@ export default function AdminTasksPage() {
           ...scopedTaskNotifyTarget(matchedProject?.accountManagerEmail),
           category: "task",
           eventType: "task_created",
+          taskStage: safeInitialStatus as StatusCategory,
           title: `📋 Task Assigned by ${actorName}: ${form.title.trim()}`,
           body: `${actorName} assigned "${form.title.trim()}" to ${assignedWorkerNames || "Unassigned"}${projName ? ` (${projName})` : ""}.`,
           href: `/admin/tasks?task=${encodeURIComponent(taskRef.id)}`,
@@ -704,6 +655,7 @@ export default function AdminTasksPage() {
           actorName,
           assignedByName: actorName,
           assignedByEmail: actor.email,
+          workerNames: assignedWorkerNamesList,
           taskId: taskRef.id,
           projectId: form.projectId || undefined,
         });
@@ -711,6 +663,11 @@ export default function AdminTasksPage() {
         void logActivity({ action: "created", entity: "task", entityId: taskRef.id, label: form.title.trim(), detail: projName || undefined });
       } else if (modalMode === "edit" && editId) {
         const existingTask = tasks.find((t) => t.id === editId);
+        if (!isSuperAdmin && form.status === "completed" && existingTask?.status !== "completed") {
+          toast.warning("Only Sherif can mark a task completed");
+          setSaving(false);
+          return;
+        }
         const reassignAttribution = buildTaskReassignAttribution({
           actor,
           prevAssignedTo: existingTask?.assignedTo,
@@ -719,6 +676,7 @@ export default function AdminTasksPage() {
           prevHistory: existingTask?.assignmentHistory,
           assignedAtValue: serverTimestamp(),
         });
+        const cleanBrief = sanitizeBriefItems(form.briefItems);
         const updateData: Record<string, unknown> = {
           title: form.title.trim(),
           description: form.description.trim(),
@@ -731,7 +689,11 @@ export default function AdminTasksPage() {
           status: form.status,
           startDate: form.startDate ? new Date(form.startDate) : null,
           dueDate: form.dueDate ? new Date(form.dueDate) : null,
-          subtasks: sanitizeSubtasks(form.subtasks),
+          briefItems: cleanBrief,
+          ...(cleanBrief.length === 0 ? { subtasks: [] } : {}),
+          ...(form.status === "pending-approval" && existingTask?.status !== "pending-approval"
+            ? { sentToSherifReviewAt: serverTimestamp(), sentToSherifByName: actorName, returnedBySherif: false }
+            : {}),
           ...reassignAttribution,
           updatedAt: serverTimestamp(),
         };
@@ -842,167 +804,66 @@ export default function AdminTasksPage() {
 
   const approveTask = async (id: string) => {
     const task = tasks.find((t) => t.id === id);
-    const currentAdmin = getAuth().currentUser;
-    const actor = resolveTaskActor(currentAdmin);
-    const actorName = actor.name;
-    await updateDoc(doc(db, "tasks", id), {
-      status: "completed",
-      approvedAt: serverTimestamp(),
-      approvedBy: actorName,
-      approvedByEmail: actor.email,
-      updatedAt: serverTimestamp(),
-    });
-    if (task) {
-      const ids = assignedWorkerIds(task.assignedTo);
-      const approveAssigner = resolveTaskAssigner(task);
+    if (!task) return;
+    if (!isSuperAdmin) {
+      toast.warning("Only Sherif can approve and mark a task completed");
+      return;
+    }
+    try {
       const approveProjName =
         (task.projectId ? projectById.get(task.projectId) : null) || task.projectName || null;
-      const approveCopy = formatTaskAssignAlertCopy({
-        actorName,
-        taskTitle: task.title,
+      await approveTaskBySherif(db, {
+        task: task as unknown as TaskRow,
+        workers: workers as unknown as ProjectWorker[],
         projectName: approveProjName,
-        action: "approved",
+        currentUser: getAuth().currentUser,
+        callerRole: "super_admin",
       });
-      for (const workerId of ids) {
-        await addDoc(collection(db, "alerts"), {
-          recipients: [workerId],
-          title: approveCopy.alertTitle,
-          message: approveCopy.alertMessage,
-          type: "task",
-          taskId: task.id,
-          projectId: task.projectId || null,
-          projectName: approveProjName,
-          assignedByName: approveAssigner.isLegacy ? actorName : approveAssigner.label,
-          assignedByEmail: approveAssigner.email || actor.email,
-          priority: "medium",
-          isRead: false,
-          createdAt: serverTimestamp(),
-          sentAt: serverTimestamp(),
-          sentBy: actorName,
-        });
-      }
-      if (ids.length > 0) {
-        void sendExpoPushToWorkers(db, {
-          recipientUids: ids,
-          title: approveCopy.pushTitle,
-          body: approveCopy.pushBody,
-          taskId: task.id,
-          taskTitle: task.title,
-        }).catch(() => {});
-      }
-      const ownerEmail =
-        (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
-        task.assignedByEmail ??
-        null;
-      const cleanOwner = (ownerEmail || "").trim().toLowerCase();
-      void notifyAdmins(db, {
-        ...(cleanOwner && cleanOwner !== (actor.email || "").trim().toLowerCase()
-          ? { targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[], targetEmails: [cleanOwner] }
-          : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }),
-        category: "task",
-        eventType: "task_approved",
-        title: `✅ Task Approved by ${actorName}: ${task.title}`,
-        body: `${actorName} approved task "${task.title}".`,
-        href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
-        actorUid: currentAdmin?.uid,
-        actorName,
-        assignedByName: approveAssigner.isLegacy ? null : approveAssigner.label,
-        assignedByEmail: approveAssigner.email,
-        taskId: task.id,
-        projectId: task.projectId,
-      });
+      toast.success("Task approved & completed by Sherif", { description: task.title });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to approve task");
     }
-    toast.success("Task approved", { description: task?.title });
-    void logActivity({ action: "approved", entity: "task", entityId: id, label: task?.title || id });
   };
 
   const rejectTask = async (id: string) => {
-    const pending = tasks.find((t) => t.id === id);
-    const reason = await promptDialog({
-      title: `Request changes${pending?.title ? ` on "${pending.title}"` : ""}`,
-      message: "The task goes back to In progress and assignees are notified.",
-      placeholder: "Reason / feedback for the worker (optional)",
-      multiline: true,
-      confirmLabel: "Send back",
-    });
-    if (reason === null) return; // cancelled
-    const feedback = reason.trim() || "No reason provided";
     const task = tasks.find((t) => t.id === id);
-    const currentAdmin = getAuth().currentUser;
-    const actor = resolveTaskActor(currentAdmin);
-    const actorName = actor.name;
-    await updateDoc(doc(db, "tasks", id), {
-      status: "in-progress",
-      rejectedAt: serverTimestamp(),
-      rejectedBy: actorName,
-      rejectedByEmail: actor.email,
-      rejectionReason: feedback,
-      updatedAt: serverTimestamp(),
+    if (!task) return;
+    const reason = await promptDialog({
+      title: isSuperAdmin
+        ? `Edits by Sherif on "${task.title}"`
+        : `Request edits on "${task.title}"`,
+      message: isSuperAdmin
+        ? "Task returns to AM Edit with Edits by Sherif and notifies both Worker & Account Manager."
+        : "Enter file edit notes to log on this task.",
+      placeholder: "Which file and what edits are needed?",
+      multiline: true,
+      confirmLabel: isSuperAdmin ? "Send Edits by Sherif" : "Send Edits",
     });
-    if (task) {
-      const ids = assignedWorkerIds(task.assignedTo);
-      const rejectAssigner = resolveTaskAssigner(task);
+    if (reason === null) return;
+    try {
       const rejectProjName =
         (task.projectId ? projectById.get(task.projectId) : null) || task.projectName || null;
-      const rejectCopy = formatTaskAssignAlertCopy({
-        actorName,
-        taskTitle: task.title,
+      await returnTaskWithFileEdits(db, {
+        task: task as unknown as TaskRow,
+        workers: workers as unknown as ProjectWorker[],
         projectName: rejectProjName,
-        customMessage: feedback,
-        action: "rejected",
+        currentUser: getAuth().currentUser,
+        callerRole,
+        newEdits: [
+          {
+            fileName: task.submissions?.[0]?.title || "General Deliverable",
+            fileLink: task.submissions?.[0]?.link,
+            notes: reason.trim() || "Needs revision",
+          },
+        ],
+        targetStatus: "edit",
       });
-      for (const workerId of ids) {
-        await addDoc(collection(db, "alerts"), {
-          recipients: [workerId],
-          title: rejectCopy.alertTitle,
-          message: rejectCopy.alertMessage,
-          type: "task",
-          taskId: task.id,
-          projectId: task.projectId || null,
-          projectName: rejectProjName,
-          assignedByName: rejectAssigner.isLegacy ? actorName : rejectAssigner.label,
-          assignedByEmail: rejectAssigner.email || actor.email,
-          priority: "high",
-          isRead: false,
-          createdAt: serverTimestamp(),
-          sentAt: serverTimestamp(),
-          sentBy: actorName,
-        });
-      }
-      if (ids.length > 0) {
-        void sendExpoPushToWorkers(db, {
-          recipientUids: ids,
-          title: rejectCopy.pushTitle,
-          body: rejectCopy.pushBody,
-          taskId: task.id,
-          taskTitle: task.title,
-        }).catch(() => {});
-      }
-      const rejectOwner =
-        (task.projectId ? projects.find((p) => p.id === task.projectId)?.accountManagerEmail : null) ??
-        task.assignedByEmail ??
-        null;
-      const cleanRejectOwner = (rejectOwner || "").trim().toLowerCase();
-      void notifyAdmins(db, {
-        ...(cleanRejectOwner && cleanRejectOwner !== (actor.email || "").trim().toLowerCase()
-          ? { targetRoles: ["super_admin", "ops_admin"] as ("super_admin" | "ops_admin")[], targetEmails: [cleanRejectOwner] }
-          : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }),
-        category: "task",
-        eventType: "task_rejected",
-        title: `⚠️ Changes Requested by ${actorName}: ${task.title}`,
-        body: rejectCopy.alertMessage,
-        href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
-        actorUid: currentAdmin?.uid,
-        actorName,
-        assignedByName: rejectAssigner.isLegacy ? null : rejectAssigner.label,
-        assignedByEmail: rejectAssigner.email,
-        taskId: task.id,
-        projectId: task.projectId,
-        urgent: true,
+      toast.warning(isSuperAdmin ? "Returned to AM Edit (Edits by Sherif)" : "Edits requested", {
+        description: task.title,
       });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to return task");
     }
-    toast.warning("Changes requested", { description: task?.title });
-    void logActivity({ action: "rejected", entity: "task", entityId: id, label: task?.title || id, detail: feedback });
   };
 
   const quickUpdateStatus = async (taskId: string, newStatus: string) => {
@@ -1010,27 +871,36 @@ export default function AdminTasksPage() {
     if (!t || t.status === newStatus) return;
 
     if (newStatus === "completed") {
+      if (!isSuperAdmin) {
+        toast.warning("Only Sherif can mark a task completed");
+        return;
+      }
       await approveTask(taskId);
       return;
     }
     if (newStatus === "pending-approval") {
-      await updateDoc(doc(db, "tasks", taskId), {
-        status: "pending-approval",
-        submittedForApprovalAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const statusProjName =
+        (t.projectId ? projectById.get(t.projectId) : null) || t.projectName || null;
+      await sendTaskToSherifReview(db, {
+        task: t as unknown as TaskRow,
+        workers: workers as unknown as ProjectWorker[],
+        projectName: statusProjName,
+        currentUser: getAuth().currentUser,
+        callerRole,
       });
-    } else {
-      await updateDoc(doc(db, "tasks", taskId), {
-        status: newStatus,
-        updatedAt: serverTimestamp(),
-        ...(newStatus === "in-progress" && !t.startedAt ? { startedAt: serverTimestamp() } : {}),
-      });
+      toast.success("Sent to Review by Sherif", { description: t.title });
+      return;
     }
+    await updateDoc(doc(db, "tasks", taskId), {
+      status: newStatus,
+      updatedAt: serverTimestamp(),
+      ...(newStatus === "in-progress" && !t.startedAt ? { startedAt: serverTimestamp() } : {}),
+    });
     const currentAdmin = getAuth().currentUser;
     const actor = resolveTaskActor(currentAdmin);
     const actorName = actor.name;
     const statusAssigner = resolveTaskAssigner(t);
-    const statusLabel = newStatus.replace(/-/g, " ");
+    const statusLabel = STATUS_CONFIG[newStatus]?.label || newStatus.replace(/-/g, " ");
     const statusProjName =
       (t.projectId ? projectById.get(t.projectId) : null) || t.projectName || null;
     const statusCopy = formatTaskAssignAlertCopy({
@@ -1061,6 +931,7 @@ export default function AdminTasksPage() {
         : { targetRoles: ["super_admin"] as ("super_admin" | "ops_admin")[] }),
       category: "task",
       eventType: "task_status_changed",
+      taskStage: newStatus as StatusCategory,
       title: `🔄 Task Status · ${actorName}: ${t.title}`,
       body: `${actorName} moved "${t.title}" to ${statusLabel}.`,
       href: `/admin/tasks?task=${encodeURIComponent(taskId)}`,
@@ -1071,7 +942,7 @@ export default function AdminTasksPage() {
       taskId,
       projectId: t.projectId,
     });
-    toast.success(`Task moved to ${newStatus.replace(/-/g, " ")}`, { description: t.title });
+    toast.success(`Task moved to ${statusLabel}`, { description: t.title });
     void logActivity({ action: "updated", entity: "task", entityId: taskId, label: t.title, detail: `Moved to ${newStatus}` });
   };
 
@@ -1084,16 +955,16 @@ export default function AdminTasksPage() {
       department: "general",
       assignedWorkerIds: [],
       priority: "medium",
-      status: prefill.status || "assigned",
+      status: !isSuperAdmin && prefill.status === "completed" ? "assigned" : prefill.status || "assigned",
       startDate: "",
       dueDate: "",
       photo: "",
       notificationMessage: "",
-      subtasks: [],
+      briefItems: [],
     });
-    setFormSubtaskTitle("");
-    setFormSubtaskDesc("");
-    setFormSubtaskLink("");
+    setFormBriefTitle("");
+    setFormBriefDesc("");
+    setFormBriefLink("");
     setWorkerSearch("");
     setModalMode("create");
   };
@@ -1110,16 +981,6 @@ export default function AdminTasksPage() {
     if (d instanceof Date) return d.toLocaleDateString();
     if (typeof d === "string") return new Date(d).toLocaleDateString();
     return "No due date";
-  };
-
-  const formatDateTime = (d: unknown) => {
-    if (!d) return "—";
-    if (typeof (d as { toDate?: () => Date }).toDate === "function") {
-      return (d as { toDate: () => Date }).toDate().toLocaleString();
-    }
-    if (d instanceof Date) return d.toLocaleString();
-    if (typeof d === "string") return new Date(d).toLocaleString();
-    return "—";
   };
 
   // Analytics Computations
@@ -1200,26 +1061,22 @@ export default function AdminTasksPage() {
   }
 
   return (
-    <div className="space-y-6">
-      {/* Studio Executive Header */}
+    <div className="space-y-4">
+      {/* Slim Page Header */}
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
-          <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-[11px] font-semibold tracking-wide text-zinc-600 shadow-2xs mb-2">
-            <span className="h-1.5 w-1.5 rounded-full bg-red-600" />
-            <span>STUDIO WORKSPACE · DIRECTIVE DISPATCH &amp; EXECUTION</span>
-          </div>
           <div className="flex items-center gap-3 flex-wrap">
-            <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-zinc-950">
+            <h2 className="text-2xl font-bold tracking-tight text-zinc-950">
               Task Operations &amp; Directives
             </h2>
             {chatNotifications.length > 0 && (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-red-50 border border-red-200 rounded-full text-red-700 text-xs font-semibold">
-                <span className="h-2 w-2 rounded-full bg-red-600 animate-ping" />
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-red-50 border border-red-200 rounded-full text-red-700 text-xs font-semibold">
+                <span className="h-1.5 w-1.5 rounded-full bg-red-600" />
                 {chatNotifications.length} unread {chatNotifications.length === 1 ? "message" : "messages"}
               </span>
             )}
           </div>
-          <p className="mt-1 text-xs sm:text-sm text-zinc-500">
+          <p className="mt-0.5 text-xs text-zinc-500">
             Track assigned directives, review worker submissions, and manage cross-department execution.
           </p>
         </div>
@@ -1284,38 +1141,44 @@ export default function AdminTasksPage() {
         </div>
       </div>
 
-      {/* Interactive Status Metrics */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-        {[
-          { id: "all" as const, label: "All Directives", value: tasks.length, color: "text-zinc-950", ring: "ring-zinc-900" },
-          { id: "assigned" as const, label: "Assigned", value: tasks.filter((t) => t.status === "assigned").length, color: "text-blue-700", ring: "ring-blue-600" },
-          { id: "in-progress" as const, label: "In Progress", value: tasks.filter((t) => t.status === "in-progress").length, color: "text-amber-700", ring: "ring-amber-500" },
-          { id: "pending-approval" as const, label: "Pending Review", value: tasks.filter((t) => t.status === "pending-approval").length, color: "text-orange-700", ring: "ring-orange-500" },
-          { id: "completed" as const, label: "Completed", value: tasks.filter((t) => t.status === "completed").length, color: "text-emerald-700", ring: "ring-emerald-600" },
-        ].map((s) => {
-          const isSelected = statusFilter === s.id;
-          const pct = tasks.length > 0 ? Math.round((s.value / tasks.length) * 100) : 0;
-          return (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => setStatusFilter(s.id)}
-              className={`ui-card ui-card-hover p-4 text-left transition-all cursor-pointer ${
-                isSelected ? `ring-2 ${s.ring} bg-zinc-50/70` : ""
-              }`}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                  {s.label}
+      {/* Slim Interactive 5-Stage Status Strip */}
+      <div className="mft-compact-strip justify-between">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: "all" as const, label: "Active", value: tasks.filter((t) => t.status !== "completed").length, activeCls: "bg-zinc-900 text-white border-zinc-900" },
+            { id: "assigned" as const, label: "Assigned", value: tasks.filter((t) => t.status === "assigned").length, activeCls: "bg-blue-600 text-white border-blue-600" },
+            { id: "in-progress" as const, label: "In Progress", value: tasks.filter((t) => t.status === "in-progress").length, activeCls: "bg-sky-600 text-white border-sky-600" },
+            { id: "edit" as const, label: "AM Edit", value: tasks.filter((t) => t.status === "edit").length, activeCls: "bg-violet-600 text-white border-violet-600" },
+            { id: "pending-approval" as const, label: "Review by Sherif", value: tasks.filter((t) => t.status === "pending-approval").length, activeCls: "bg-amber-600 text-white border-amber-600" },
+            { id: "completed" as const, label: "Archive", value: tasks.filter((t) => t.status === "completed").length, activeCls: "bg-emerald-600 text-white border-emerald-600" },
+          ].map((s) => {
+            const isSelected = statusFilter === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => setStatusFilter(s.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
+                  isSelected
+                    ? s.activeCls
+                    : "border-zinc-200/80 bg-zinc-50/80 text-zinc-700 hover:bg-zinc-100"
+                }`}
+              >
+                <span>{s.label}</span>
+                <span
+                  className={`rounded-full px-1.5 py-[1px] font-code text-[10px] font-bold ${
+                    isSelected ? "bg-white/20 text-white" : "bg-zinc-200/80 text-zinc-700"
+                  }`}
+                >
+                  {s.value}
                 </span>
-                <span className="font-code text-[10px] font-semibold text-zinc-400">
-                  {pct}%
-                </span>
-              </div>
-              <div className={`font-code text-2xl font-bold mt-1.5 ${s.color}`}>{s.value}</div>
-            </button>
-          );
-        })}
+              </button>
+            );
+          })}
+        </div>
+        <span className="font-code text-[11px] font-semibold text-zinc-400">
+          {tasks.length} total
+        </span>
       </div>
 
       {/* Collapsible Executive Analytics Row */}
@@ -1355,110 +1218,175 @@ export default function AdminTasksPage() {
         </div>
       )}
 
-      {/* Search & Multi-Facet Filter Bar */}
-      <div className="ui-card p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-          <div className="relative flex-1 min-w-[220px] max-w-md">
-            <svg className="w-4 h-4 text-zinc-400 absolute left-3 top-2.5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-            </svg>
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search by title, description, worker, project..."
-              aria-label="Search tasks"
-              className="w-full pl-9 pr-8 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs text-zinc-900 focus:outline-none focus:border-zinc-900 focus:bg-white transition-all"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery("")}
-                aria-label="Clear search"
-                className="absolute right-2.5 top-1.5 text-zinc-400 hover:text-zinc-900 text-sm font-bold cursor-pointer"
+      {/* Compact Search + Project + Filters Popover Bar */}
+      {(() => {
+        const secondaryFilterCount =
+          (departmentFilter !== "all" ? 1 : 0) +
+          (priorityFilter !== "all" ? 1 : 0) +
+          (assignedByFilter !== "all" ? 1 : 0);
+        return (
+          <div className="ui-card relative p-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
+              <div className="relative flex-1 min-w-[200px] max-w-md">
+                <svg className="w-4 h-4 text-zinc-400 absolute left-3 top-2 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                </svg>
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search tasks, worker, project..."
+                  aria-label="Search tasks"
+                  className="w-full pl-9 pr-8 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs text-zinc-900 focus:outline-none focus:border-zinc-900 focus:bg-white transition-all"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1.5 text-zinc-400 hover:text-zinc-900 text-sm font-bold cursor-pointer"
+                  >
+                    &times;
+                  </button>
+                )}
+              </div>
+
+              <select
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                aria-label="Filter by project"
+                className="px-2.5 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 focus:outline-none focus:border-zinc-900 cursor-pointer"
               >
-                &times;
-              </button>
-            )}
+                <option value="all">All Projects</option>
+                <option value="unlinked">Stand-alone (No Project)</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setFiltersOpen((v) => !v)}
+                  aria-expanded={filtersOpen}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    filtersOpen || secondaryFilterCount > 0
+                      ? "border-zinc-900 bg-zinc-900 text-white"
+                      : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50"
+                  }`}
+                >
+                  <span>Filters</span>
+                  {secondaryFilterCount > 0 && (
+                    <span className="rounded-full bg-red-500 px-1.5 py-[1px] font-code text-[10px] font-bold text-white">
+                      {secondaryFilterCount}
+                    </span>
+                  )}
+                </button>
+
+                {filtersOpen && (
+                  <div className="absolute left-0 mt-2 w-72 rounded-2xl border border-zinc-200 bg-white p-3.5 shadow-xl z-40 space-y-2.5 animate-scale-in">
+                    <div>
+                      <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Department
+                      </label>
+                      <select
+                        value={departmentFilter}
+                        onChange={(e) => setDepartmentFilter(e.target.value)}
+                        aria-label="Filter by department"
+                        className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 capitalize cursor-pointer"
+                      >
+                        <option value="all">All Departments</option>
+                        {DEPARTMENTS.map((d) => (
+                          <option key={d.value} value={d.value}>
+                            {d.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Priority
+                      </label>
+                      <select
+                        value={priorityFilter}
+                        onChange={(e) => setPriorityFilter(e.target.value)}
+                        aria-label="Filter by priority"
+                        className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 cursor-pointer"
+                      >
+                        <option value="all">All Priorities</option>
+                        <option value="urgent">🔴 Urgent</option>
+                        <option value="high">🟠 High</option>
+                        <option value="medium">🔵 Medium</option>
+                        <option value="low">⚪ Low</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Assigned By
+                      </label>
+                      <select
+                        value={assignedByFilter}
+                        onChange={(e) => setAssignedByFilter(e.target.value)}
+                        aria-label="Filter by assigner"
+                        className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 cursor-pointer"
+                      >
+                        <option value="all">Assigned By: Anyone</option>
+                        {assignerOptions.map((a) => (
+                          <option key={a.key} value={a.key}>
+                            By {a.name} ({a.count})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex items-center justify-between pt-1 border-t border-zinc-100">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDepartmentFilter("all");
+                          setPriorityFilter("all");
+                          setAssignedByFilter("all");
+                        }}
+                        className="text-xs font-semibold text-red-600 hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFiltersOpen(false)}
+                        className="rounded-lg bg-zinc-900 px-3 py-1 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {hasExtraFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDepartmentFilter("all");
+                    setPriorityFilter("all");
+                    setProjectFilter("all");
+                    setAssignedByFilter("all");
+                    setSearchQuery("");
+                  }}
+                  className="text-xs font-semibold text-red-600 hover:underline cursor-pointer px-1.5"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
+            <div className="font-code text-xs text-zinc-500 font-semibold">
+              {filteredTasks.length} of {tasks.length}
+            </div>
           </div>
-
-          <select
-            value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
-            aria-label="Filter by project"
-            className="px-3 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 focus:outline-none focus:border-zinc-900 cursor-pointer"
-          >
-            <option value="all">All Projects</option>
-            <option value="unlinked">Stand-alone (No Project)</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={departmentFilter}
-            onChange={(e) => setDepartmentFilter(e.target.value)}
-            aria-label="Filter by department"
-            className="px-3 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 focus:outline-none focus:border-zinc-900 cursor-pointer capitalize"
-          >
-            <option value="all">All Departments</option>
-            {DEPARTMENTS.map((d) => (
-              <option key={d.value} value={d.value}>
-                {d.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
-            aria-label="Filter by priority"
-            className="px-3 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 focus:outline-none focus:border-zinc-900 cursor-pointer"
-          >
-            <option value="all">All Priorities</option>
-            <option value="urgent">🔴 Urgent</option>
-            <option value="high">🟠 High</option>
-            <option value="medium">🔵 Medium</option>
-            <option value="low">⚪ Low</option>
-          </select>
-
-          <select
-            value={assignedByFilter}
-            onChange={(e) => setAssignedByFilter(e.target.value)}
-            aria-label="Filter by assigner"
-            className="px-3 py-1.5 bg-zinc-50/70 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-700 focus:outline-none focus:border-zinc-900 cursor-pointer"
-          >
-            <option value="all">Assigned By: Anyone</option>
-            {assignerOptions.map((a) => (
-              <option key={a.key} value={a.key}>
-                By {a.name} ({a.count})
-              </option>
-            ))}
-          </select>
-
-          {hasExtraFilters && (
-            <button
-              type="button"
-              onClick={() => {
-                setDepartmentFilter("all");
-                setPriorityFilter("all");
-                setProjectFilter("all");
-                setAssignedByFilter("all");
-                setSearchQuery("");
-              }}
-              className="text-xs font-semibold text-red-600 hover:underline cursor-pointer px-1.5"
-            >
-              Reset
-            </button>
-          )}
-        </div>
-
-        <div className="font-code text-xs text-zinc-500 font-semibold">
-          Showing {filteredTasks.length} of {tasks.length} directives
-        </div>
-      </div>
+        );
+      })()}
 
       {/* Task Content: Board vs List */}
       {viewMode === "board" ? (
@@ -1482,6 +1410,7 @@ export default function AdminTasksPage() {
             tasks={filteredTasks as unknown as TaskRow[]}
             workers={workers as unknown as ProjectWorker[]}
             unreadTaskIdSet={unreadTaskIdSet}
+            callerRole={callerRole}
             onSelectTask={(task) => setDetailTask(task as unknown as Task)}
             onOpenEditTask={(task) => openEdit(task as unknown as Task)}
             onDeleteTask={(taskId) => deleteTask(taskId)}
@@ -1516,191 +1445,246 @@ export default function AdminTasksPage() {
             </button>
           )}
         </div>
-      ) : (
-        <div className="space-y-3.5">
-          {filteredTasks.map((task) => {
-            const projLabel =
-              task.projectName || (task.projectId ? projectById.get(task.projectId) || task.projectId : "");
-            const unreadForTask = chatNotifications.filter((n) => n.taskId === task.id).length;
+      ) : (() => {
+        const splitArchive = statusFilter === "all";
+        const mainTasks = splitArchive
+          ? filteredTasks.filter((t) => t.status !== "completed")
+          : filteredTasks;
+        const archivedTasks = splitArchive
+          ? filteredTasks.filter((t) => t.status === "completed")
+          : [];
 
-            return (
-              <div
-                key={task.id}
-                className="ui-card ui-card-hover p-5 transition-all"
-              >
-                <div className="flex flex-col sm:flex-row justify-between gap-3 mb-3">
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {projLabel && (
-                        <span className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200/80 px-2.5 py-0.5 rounded-lg">
-                          📁 {projLabel}
-                        </span>
-                      )}
-                      {task.accountName && (
-                        <span className="text-[11px] font-semibold text-violet-700 bg-violet-50 border border-violet-200/80 px-2.5 py-0.5 rounded-lg">
-                          Account: {task.accountName}
-                        </span>
-                      )}
-                      <span className="text-[11px] font-medium capitalize text-zinc-600 bg-zinc-100 border border-zinc-200/80 px-2.5 py-0.5 rounded-lg">
-                        {task.department || "general"}
+        const renderDirectiveCard = (task: Task) => {
+          const projLabel =
+            task.projectName || (task.projectId ? projectById.get(task.projectId) || task.projectId : "");
+          const unreadForTask = chatNotifications.filter((n) => n.taskId === task.id).length;
+          const briefCount = getTaskBriefItems(task).length;
+          const subCount = sanitizeSubmissions(task.submissions).length;
+          const sherifEditsCount = getUnresolvedSherifEdits(task).length;
+
+          return (
+            <div
+              key={task.id}
+              className="ui-card ui-card-hover p-4 transition-all"
+            >
+              <div className="flex flex-col sm:flex-row justify-between gap-2.5 mb-2.5">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {projLabel && (
+                      <span className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200/80 px-2 py-0.5 rounded-lg">
+                        📁 {projLabel}
                       </span>
+                    )}
+                    {(task.priority === "urgent" || task.priority === "high") && (
                       <span
-                        className={`text-[10px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${
+                        className={`text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
                           task.priority === "urgent"
                             ? "bg-red-50 text-red-700 border-red-200"
-                            : task.priority === "high"
-                            ? "bg-orange-50 text-orange-700 border-orange-200"
-                            : task.priority === "medium"
-                            ? "bg-blue-50 text-blue-700 border-blue-200"
-                            : "bg-zinc-50 text-zinc-600 border-zinc-200"
+                            : "bg-orange-50 text-orange-700 border-orange-200"
                         }`}
                       >
                         {task.priority}
                       </span>
-                      {task.photo && (
-                        <a
-                          href={task.photo}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-[11px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2.5 py-0.5 rounded-lg hover:bg-purple-100 inline-flex items-center gap-1"
-                        >
-                          📷 Proof Photo ↗
-                        </a>
-                      )}
-                      {task.subtasks && task.subtasks.length > 0 && (
-                        <span
-                          className={`font-code text-[11px] font-semibold px-2 py-0.5 border rounded-lg ${
-                            task.subtasks.every((s) => s.completed)
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                              : "bg-zinc-100 text-zinc-700 border-zinc-200"
-                          }`}
-                          title="Checklist / Subtasks progress"
-                        >
-                          ☑ {task.subtasks.filter((s) => s.completed).length}/{task.subtasks.length}
-                        </span>
-                      )}
-                    </div>
-
-                    <h3 className="text-base font-bold text-zinc-950 pt-1">{task.title}</h3>
-                  </div>
-
-                  <span
-                    className={`inline-flex items-center gap-1.5 self-start px-3 py-1 rounded-full text-[11px] font-semibold uppercase border shrink-0 ${
-                      STATUS_COLORS[task.status] || STATUS_COLORS.assigned
-                    }`}
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        task.status === "completed"
-                          ? "bg-emerald-500"
-                          : task.status === "pending-approval"
-                          ? "bg-amber-500"
-                          : "bg-blue-500"
-                      }`}
-                    />
-                    {task.status.replace(/-/g, " ")}
-                  </span>
-                </div>
-
-                {task.description && (
-                  <div className="text-xs text-zinc-600 leading-relaxed mb-4 bg-zinc-50/70 border border-zinc-100 rounded-xl p-3">
-                    <LinkifiedText text={task.description} />
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-zinc-600 mb-4">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-zinc-400 font-medium">Assigned to:</span>
-                    <span className="font-semibold text-zinc-900 bg-zinc-100 px-2.5 py-0.5 rounded-lg border border-zinc-200/80">
-                      {formatAssignees(task.assignedTo)}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-zinc-400 font-medium">Assigned by:</span>
-                    <span className="font-semibold text-sky-800 bg-sky-50 px-2.5 py-0.5 rounded-lg border border-sky-200/80">
-                      {getTaskAssignerLabel(task)}
-                    </span>
-                  </div>
-                  {hasDistinctCreator(task) && (
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-zinc-400 font-medium">Created by:</span>
-                      <span className="font-medium text-zinc-700">{getTaskCreatorLabel(task)}</span>
-                    </div>
-                  )}
-                  {task.startDate && (
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-zinc-400 font-medium">Start:</span>
-                      <span className="font-code font-semibold text-zinc-800">{formatTaskDate(task.startDate)}</span>
-                    </div>
-                  )}
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-zinc-400 font-medium">Deadline:</span>
-                    <span className="font-code font-semibold text-zinc-900">{formatTaskDate(task.dueDate)}</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-zinc-400 font-medium">Created:</span>
-                    <span className="font-code text-zinc-500">{formatTaskDate(task.createdAt)}</span>
-                  </div>
-                </div>
-
-                {/* Action Toolbar */}
-                <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-zinc-100">
-                  <button
-                    type="button"
-                    onClick={() => openEdit(task)}
-                    className="brutal-btn"
-                  >
-                    <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                    </svg>
-                    <span>Edit Task</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setDetailTask(task)}
-                    className="relative brutal-btn-outline"
-                  >
-                    <span>Details &amp; Chat</span>
-                    {unreadForTask > 0 && (
-                      <span className="ml-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 font-code text-[10px] font-bold text-white px-1">
-                        {unreadForTask}
+                    )}
+                    {hasPendingSherifEdits(task) && (
+                      <span className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-300 px-2 py-0.5 rounded-lg">
+                        ✏️ Edits by Sherif{sherifEditsCount > 0 ? ` (${sherifEditsCount})` : ""}
                       </span>
                     )}
-                  </button>
+                    {(briefCount > 0 || subCount > 0 || task.photo) && (
+                      <span className="font-code text-[10.5px] text-zinc-500">
+                        {[
+                          briefCount > 0 ? `🧭 ${briefCount}` : "",
+                          subCount > 0 ? `📦 ${subCount}` : "",
+                          task.photo ? "📷 1" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    )}
+                  </div>
 
-                  {task.status === "pending-approval" && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void approveTask(task.id)}
-                        className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl transition-colors cursor-pointer"
-                      >
-                        ✓ Approve
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void rejectTask(task.id)}
-                        className="px-3.5 py-2 border border-red-200 bg-red-50 text-red-700 hover:bg-red-600 hover:text-white text-xs font-semibold rounded-xl transition-colors cursor-pointer"
-                      >
-                        ✕ Request Changes
-                      </button>
-                    </>
+                  <h3 className="text-sm font-bold text-zinc-950 pt-0.5">{task.title}</h3>
+                  <p className="text-[11px] text-zinc-500 capitalize">
+                    {[
+                      task.department || "general",
+                      task.accountName ? `Account: ${task.accountName}` : "",
+                      `To: ${formatAssignees(task.assignedTo)}`,
+                      `By: ${getTaskAssignerLabel(task)}`,
+                      task.dueDate ? `Due: ${formatTaskDate(task.dueDate)}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 self-start px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold uppercase border shrink-0 ${
+                    STATUS_COLORS[task.status] || STATUS_COLORS.assigned
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      task.status === "completed"
+                        ? "bg-emerald-500"
+                        : task.status === "pending-approval"
+                        ? "bg-amber-500"
+                        : task.status === "edit"
+                        ? "bg-violet-500"
+                        : "bg-blue-500"
+                    }`}
+                  />
+                  {STATUS_CONFIG[task.status]?.label || task.status.replace(/-/g, " ")}
+                </span>
+              </div>
+
+              {task.description && (
+                <div className="text-xs text-zinc-600 leading-relaxed mb-3 line-clamp-2">
+                  <LinkifiedText text={task.description} />
+                </div>
+              )}
+
+              {/* Compact Action Toolbar */}
+              <div className="flex flex-wrap items-center gap-2 pt-2.5 border-t border-zinc-100">
+                <button
+                  type="button"
+                  onClick={() => openEdit(task)}
+                  className="brutal-btn py-1.5 px-3 text-xs"
+                >
+                  <span>Edit</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setDetailTask(task)}
+                  className="relative brutal-btn-outline py-1.5 px-3 text-xs"
+                >
+                  <span>Details &amp; Chat</span>
+                  {unreadForTask > 0 && (
+                    <span className="ml-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 font-code text-[10px] font-bold text-white px-1">
+                      {unreadForTask}
+                    </span>
                   )}
+                </button>
 
+                {task.status === "edit" && (
                   <button
                     type="button"
-                    onClick={() => void deleteTask(task.id)}
-                    className="ml-auto px-3 py-1.5 text-zinc-400 hover:text-red-600 hover:bg-red-50 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
+                    onClick={() => void quickUpdateStatus(task.id, "pending-approval")}
+                    className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-xl transition-colors cursor-pointer"
                   >
-                    Delete
+                    Send to Review by Sherif →
                   </button>
-                </div>
+                )}
+
+                {task.status === "pending-approval" && isSuperAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void approveTask(task.id)}
+                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl transition-colors cursor-pointer"
+                    >
+                      ✓ Accept &amp; Complete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDetailTask(task)}
+                      className="px-3 py-1.5 border border-red-200 bg-red-50 text-red-700 hover:bg-red-600 hover:text-white text-xs font-semibold rounded-xl transition-colors cursor-pointer"
+                    >
+                      ✏️ Return (Edits by Sherif)
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void deleteTask(task.id)}
+                  className="ml-auto px-2.5 py-1 text-zinc-400 hover:text-red-600 hover:bg-red-50 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                >
+                  Delete
+                </button>
               </div>
-            );
-          })}
-        </div>
-      )}
+            </div>
+          );
+        };
+
+        return (
+          <div className="space-y-4">
+            {mainTasks.length === 0 && archivedTasks.length > 0 ? (
+              <div className="ui-card p-8 text-center">
+                <p className="text-sm font-bold text-zinc-900">All active directives are clear</p>
+                <p className="mt-1 text-xs text-zinc-500">
+                  {archivedTasks.length} completed task{archivedTasks.length === 1 ? "" : "s"} stored cleanly in Completed Archive below.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setArchiveExpanded(true)}
+                  className="mt-3 rounded-xl border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  Show Completed Archive ({archivedTasks.length})
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {mainTasks.map(renderDirectiveCard)}
+              </div>
+            )}
+
+            {/* Collapsible Completed Archive (collapsed by default in Active view) */}
+            {splitArchive && archivedTasks.length > 0 && (
+              <section className="mft-archive-bar p-3">
+                <button
+                  type="button"
+                  onClick={() => setArchiveExpanded((v) => !v)}
+                  aria-expanded={archiveExpanded}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-xs font-bold text-zinc-600 hover:text-zinc-950"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-zinc-200/80 text-[10px]">
+                      {archiveExpanded ? "▾" : "▸"}
+                    </span>
+                    <span>✓ Completed Archive ({archivedTasks.length})</span>
+                  </span>
+                  <span className="font-normal text-[11px] text-zinc-400">
+                    {archiveExpanded ? "Hide completed" : "Expand completed"}
+                  </span>
+                </button>
+                {archiveExpanded && (
+                  <div className="mt-3 divide-y divide-zinc-200/70 rounded-xl border border-zinc-200/80 bg-white">
+                    {archivedTasks.map((t) => {
+                      const projLabel =
+                        t.projectName || (t.projectId ? projectById.get(t.projectId) || t.projectId : "");
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setDetailTask(t)}
+                          className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs transition-colors hover:bg-zinc-50"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="text-emerald-600 font-bold">✓</span>
+                            <span className="truncate font-semibold text-zinc-700 line-through decoration-zinc-300">
+                              {t.title}
+                            </span>
+                            {projLabel && (
+                              <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-500">
+                                {projLabel}
+                              </span>
+                            )}
+                          </div>
+                          <span className="shrink-0 font-code text-[10.5px] text-zinc-400">
+                            {formatAssignees(t.assignedTo)} · {formatTaskDate(t.approvedAt || t.dueDate || t.createdAt)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Task Details Modal */}
       {detailTask && (
@@ -1710,7 +1694,7 @@ export default function AdminTasksPage() {
             onClick={() => setDetailTask(null)}
           >
             <div
-              className="ui-card rounded-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 space-y-4 text-xs text-zinc-800 shadow-2xl animate-scale-in"
+              className="ui-card rounded-2xl w-full max-w-3xl max-h-[92vh] overflow-y-auto p-6 space-y-4 text-xs text-zinc-800 shadow-2xl animate-scale-in"
               onClick={(e) => e.stopPropagation()}
             >
               {/* Header */}
@@ -1780,7 +1764,7 @@ export default function AdminTasksPage() {
                   <div className="p-2.5 rounded-xl bg-zinc-50/70 border border-zinc-100">
                     <span className="text-zinc-400 font-semibold uppercase text-[10px]">Status</span>
                     <span className="font-semibold text-zinc-900 uppercase block mt-0.5">
-                      {detailTask.status.replace(/-/g, " ")}
+                      {STATUS_CONFIG[detailTask.status]?.label || detailTask.status.replace(/-/g, " ")}
                     </span>
                   </div>
                   <div className="col-span-2 p-2.5 rounded-xl bg-zinc-50/70 border border-zinc-100">
@@ -1838,192 +1822,117 @@ export default function AdminTasksPage() {
                 )}
               </div>
 
-              {/* Checklist & Subtasks Section */}
-              <div className="pt-3 border-t border-zinc-100 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-bold text-zinc-950 flex items-center gap-1.5">
-                    <span>☑</span> Checklist &amp; Subtasks
-                    {detailTask.subtasks && detailTask.subtasks.length > 0 && (
-                      <span className="font-code text-[10px] font-semibold text-zinc-600 bg-zinc-100 px-2 py-0.5 rounded-full">
-                        {detailTask.subtasks.filter((s) => s.completed).length}/{detailTask.subtasks.length}
-                      </span>
-                    )}
-                  </h4>
-                </div>
+              {/* 5-Stage Visual Pipeline + Role-Aware Actions & Edits by Sherif Composer */}
+              <TaskStageActionBanner
+                task={detailTask as unknown as TaskRow}
+                role={callerRole}
+                busy={workflowBusy}
+                onSendToSherif={async () => {
+                  setWorkflowBusy(true);
+                  try {
+                    await sendTaskToSherifReview(db, {
+                      task: detailTask as unknown as TaskRow,
+                      workers: workers as unknown as ProjectWorker[],
+                      projectName:
+                        (detailTask.projectId ? projectById.get(detailTask.projectId) : null) ||
+                        detailTask.projectName ||
+                        null,
+                      currentUser: getAuth().currentUser,
+                      callerRole,
+                    });
+                    toast.success("Sent to Review by Sherif");
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : "Failed to send to Sherif");
+                  } finally {
+                    setWorkflowBusy(false);
+                  }
+                }}
+                onReturnToInProgress={async () => {
+                  await quickUpdateStatus(detailTask.id, "in-progress");
+                }}
+                onApproveComplete={async () => {
+                  setWorkflowBusy(true);
+                  try {
+                    await approveTask(detailTask.id);
+                  } finally {
+                    setWorkflowBusy(false);
+                  }
+                }}
+                onSubmitSherifEdits={async (draftEdits) => {
+                  setWorkflowBusy(true);
+                  try {
+                    await returnTaskWithFileEdits(db, {
+                      task: detailTask as unknown as TaskRow,
+                      workers: workers as unknown as ProjectWorker[],
+                      projectName:
+                        (detailTask.projectId ? projectById.get(detailTask.projectId) : null) ||
+                        detailTask.projectName ||
+                        null,
+                      currentUser: getAuth().currentUser,
+                      callerRole,
+                      newEdits: draftEdits,
+                      targetStatus: "edit",
+                    });
+                    toast.warning("Returned to AM Edit with Edits by Sherif");
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : "Failed to send edits");
+                  } finally {
+                    setWorkflowBusy(false);
+                  }
+                }}
+              />
 
-                {detailTask.subtasks && detailTask.subtasks.length > 0 && (
-                  <div className="h-1.5 w-full bg-zinc-100 rounded-full overflow-hidden">
-                    <div
-                      style={{
-                        width: `${Math.round(
-                          (detailTask.subtasks.filter((s) => s.completed).length / detailTask.subtasks.length) * 100
-                        )}%`,
-                      }}
-                      className="h-full bg-emerald-500 transition-all duration-300"
-                    />
-                  </div>
-                )}
+              {/* Brief & Strategy (Replaces Subtasks) */}
+              <TaskBriefStrategySection
+                task={detailTask as unknown as TaskRow}
+                onSaveBriefItems={async (nextBrief, clearLegacy) => {
+                  await updateDoc(doc(db, "tasks", detailTask.id), {
+                    briefItems: sanitizeBriefItems(nextBrief),
+                    ...(clearLegacy ? { subtasks: [] } : {}),
+                    updatedAt: serverTimestamp(),
+                  });
+                }}
+              />
 
-                <div className="space-y-2">
-                  {(detailTask.subtasks || []).map((st) => {
-                    const isEditing = editingDetailStId === st.id;
-                    if (isEditing) {
-                      return (
-                        <div key={st.id} className="p-3 bg-white border border-red-400 rounded-xl space-y-2 shadow-2xs">
-                          <input
-                            type="text"
-                            value={editDetailStTitle}
-                            onChange={(e) => setEditDetailStTitle(e.target.value)}
-                            placeholder="Subtask title (required)"
-                            className="w-full text-xs px-2.5 py-1.5 border border-zinc-200 rounded-lg focus:border-zinc-900 focus:outline-none"
-                            autoFocus
-                          />
-                          <input
-                            type="text"
-                            value={editDetailStDesc}
-                            onChange={(e) => setEditDetailStDesc(e.target.value)}
-                            placeholder="Description or notes (optional)"
-                            className="w-full text-[11px] px-2.5 py-1.5 border border-zinc-200 rounded-lg focus:border-zinc-900 focus:outline-none text-zinc-700"
-                          />
-                          <input
-                            type="text"
-                            value={editDetailStLink}
-                            onChange={(e) => setEditDetailStLink(e.target.value)}
-                            placeholder="Link URL (optional)"
-                            className="w-full text-[11px] px-2.5 py-1.5 border border-zinc-200 rounded-lg focus:border-zinc-900 focus:outline-none text-blue-700"
-                          />
-                          <div className="flex justify-end gap-1.5 pt-1">
-                            <button
-                              type="button"
-                              onClick={handleCancelEditDetailSubtask}
-                              className="text-xs px-2.5 py-1 rounded-lg border border-zinc-200 hover:bg-zinc-50 text-zinc-600 cursor-pointer"
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleSaveEditDetailSubtask}
-                              disabled={!editDetailStTitle.trim() || detailSubtaskBusy}
-                              className="text-xs font-semibold px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white disabled:opacity-40 cursor-pointer"
-                            >
-                              Save
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    }
+              {/* Task Submissions */}
+              <TaskSubmissionsSection
+                task={detailTask as unknown as TaskRow}
+                onSaveSubmissions={async (nextSubmissions) => {
+                  await updateDoc(doc(db, "tasks", detailTask.id), {
+                    submissions: sanitizeSubmissions(nextSubmissions),
+                    updatedAt: serverTimestamp(),
+                  });
+                }}
+                onQuickAddEditForFile={(sub) => setEditTargetSubmission(sub)}
+              />
 
-                    return (
-                      <div
-                        key={st.id}
-                        className={`p-2.5 bg-white border border-zinc-200/80 rounded-xl transition-all group ${
-                          st.completed ? "bg-zinc-50/80 opacity-80" : "hover:border-zinc-300"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2.5">
-                          <label className="flex items-start gap-2.5 flex-1 min-w-0 cursor-pointer select-none">
-                            <input
-                              type="checkbox"
-                              checked={st.completed}
-                              onChange={() => handleToggleDetailSubtask(st.id)}
-                              className="accent-emerald-600 w-4 h-4 mt-0.5 rounded cursor-pointer shrink-0"
-                            />
-                            <div className="flex-1 min-w-0">
-                              <span
-                                className={`text-xs font-semibold block break-words ${
-                                  st.completed ? "line-through text-zinc-400" : "text-zinc-900"
-                                }`}
-                              >
-                                {st.title}
-                              </span>
-                              {st.description && (
-                                <p
-                                  className={`text-[11px] mt-0.5 whitespace-pre-wrap break-words ${
-                                    st.completed ? "text-zinc-400 line-through" : "text-zinc-600"
-                                  }`}
-                                >
-                                  <LinkifiedText text={st.description} />
-                                </p>
-                              )}
-                              {st.link && (
-                                <div className="mt-1.5">
-                                  <a
-                                    href={formatExternalUrl(st.link)}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2 py-0.5 rounded-md transition-colors cursor-pointer max-w-full truncate"
-                                    title={st.link}
-                                  >
-                                    <span className="truncate">{st.link.replace(/^https?:\/\//i, "")}</span>
-                                  </a>
-                                </div>
-                              )}
-                            </div>
-                          </label>
-                          <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
-                            <button
-                              type="button"
-                              onClick={() => handleStartEditDetailSubtask(st)}
-                              className="p-1 text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 rounded-md text-xs cursor-pointer"
-                              title="Edit subtask"
-                            >
-                              ✏️
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteDetailSubtask(st.id)}
-                              className="p-1 text-zinc-400 hover:text-red-600 hover:bg-red-50 rounded-md text-xs cursor-pointer"
-                              title="Delete subtask"
-                            >
-                              &times;
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {(!detailTask.subtasks || detailTask.subtasks.length === 0) && (
-                    <p className="text-xs text-zinc-400 py-1">No subtasks or checklist steps yet.</p>
-                  )}
-                </div>
-
-                <form onSubmit={handleAddDetailSubtask} className="bg-zinc-50/70 border border-zinc-200/80 rounded-xl p-2.5 space-y-2">
-                  <input
-                    type="text"
-                    value={detailSubtaskTitle}
-                    onChange={(e) => setDetailSubtaskTitle(e.target.value)}
-                    placeholder="+ Subtask title (required)..."
-                    className="w-full text-xs px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg focus:outline-none focus:border-zinc-900"
-                  />
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={detailSubtaskDesc}
-                      onChange={(e) => setDetailSubtaskDesc(e.target.value)}
-                      placeholder="Description / criteria (optional)..."
-                      className="text-[11px] px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg focus:outline-none focus:border-zinc-900 text-zinc-700"
-                    />
-                    <input
-                      type="text"
-                      value={detailSubtaskLink}
-                      onChange={(e) => setDetailSubtaskLink(e.target.value)}
-                      placeholder="Link URL (optional)"
-                      className="text-[11px] px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg focus:outline-none focus:border-zinc-900 text-zinc-700"
-                    />
-                  </div>
-                  <div className="flex justify-end pt-0.5">
-                    <button
-                      type="submit"
-                      disabled={!detailSubtaskTitle.trim()}
-                      className="px-3 py-1 bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold rounded-lg disabled:opacity-40 cursor-pointer"
-                    >
-                      + Add Subtask
-                    </button>
-                  </div>
-                </form>
-              </div>
+              {/* File-Specific Edits ("Edits by Sherif" & AM Edits) */}
+              <TaskEditsSection
+                task={detailTask as unknown as TaskRow}
+                role={callerRole}
+                preselectedSubmission={editTargetSubmission}
+                onClearPreselected={() => setEditTargetSubmission(null)}
+                onSaveEdits={async (nextEdits) => {
+                  await updateDoc(doc(db, "tasks", detailTask.id), {
+                    edits: sanitizeTaskEdits(nextEdits),
+                    updatedAt: serverTimestamp(),
+                  });
+                }}
+                onAddFileEditWithNotify={async (draftEdit) => {
+                  await returnTaskWithFileEdits(db, {
+                    task: detailTask as unknown as TaskRow,
+                    workers: workers as unknown as ProjectWorker[],
+                    projectName:
+                      (detailTask.projectId ? projectById.get(detailTask.projectId) : null) ||
+                      detailTask.projectName ||
+                      null,
+                    currentUser: getAuth().currentUser,
+                    callerRole,
+                    newEdits: [draftEdit],
+                    targetStatus: detailTask.status === "in-progress" ? "in-progress" : "edit",
+                  });
+                }}
+              />
 
               {/* Task Chat */}
               <div className="pt-3 border-t border-zinc-100">
@@ -2075,29 +1984,6 @@ export default function AdminTasksPage() {
                   </button>
                 </form>
               </div>
-
-              {detailTask.status === "pending-approval" && (
-                <div className="flex gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await approveTask(detailTask.id);
-                    }}
-                    className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
-                  >
-                    ✓ Approve Task
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await rejectTask(detailTask.id);
-                    }}
-                    className="flex-1 py-2 rounded-xl border border-red-200 bg-red-50 text-red-700 hover:bg-red-600 hover:text-white text-xs font-semibold cursor-pointer"
-                  >
-                    ✕ Request Changes
-                  </button>
-                </div>
-              )}
 
               {/* Bottom Modal Actions */}
               <div className="flex gap-2.5 pt-3 border-t border-zinc-100">
@@ -2312,10 +2198,16 @@ export default function AdminTasksPage() {
                         onChange={(e) => setForm({ ...form, status: e.target.value })}
                         className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900"
                       >
-                        <option value="assigned">Assigned</option>
-                        <option value="in-progress">In Progress</option>
-                        <option value="pending-approval">Pending Approval</option>
-                        <option value="completed">Completed</option>
+                        {allowedStatuses.map((st) => (
+                          <option key={st} value={st}>
+                            {STATUS_CONFIG[st]?.label || st}
+                          </option>
+                        ))}
+                        {!isSuperAdmin && form.status === "completed" && (
+                          <option value="completed" disabled>
+                            COMPLETED (SHERIF ONLY)
+                          </option>
+                        )}
                       </select>
                     </div>
                   ) : (
@@ -2453,102 +2345,95 @@ export default function AdminTasksPage() {
                   />
                 </div>
 
-                {/* Checklist & Subtasks Builder */}
+                {/* Brief & Strategy Builder (Replaces Subtasks) */}
                 <div className="border border-zinc-200 rounded-xl p-3.5 bg-zinc-50/70 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <label className="block text-[11px] font-semibold text-zinc-800">
-                      Checklist &amp; Subtasks ({form.subtasks.length})
+                      🧭 Brief &amp; Strategy ({form.briefItems.length})
                     </label>
                     <span className="text-[10px] text-zinc-400">
-                      Title, description &amp; links
+                      Title, link &amp; description
                     </span>
                   </div>
 
                   <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                    {form.subtasks.map((st) => (
-                      <div
-                        key={st.id}
-                        className={`p-2 bg-white border border-zinc-200 rounded-lg text-xs flex items-start justify-between gap-2 ${
-                          st.completed ? "bg-zinc-50 opacity-70" : ""
-                        }`}
-                      >
-                        <label className="flex items-start gap-2 flex-1 min-w-0 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={st.completed}
-                            onChange={() => handleToggleFormSubtask(st.id)}
-                            className="accent-emerald-600 w-3.5 h-3.5 mt-0.5 rounded cursor-pointer shrink-0"
-                          />
+                    {form.briefItems.map((item) => {
+                      const safeLink = sanitizeHttpUrl(item.link);
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-2 bg-white border border-zinc-200 rounded-lg text-xs flex items-start justify-between gap-2"
+                        >
                           <div className="flex-1 min-w-0">
-                            <span className={`font-semibold block truncate ${st.completed ? "line-through text-zinc-400" : "text-zinc-900"}`}>
-                              {st.title}
+                            <span className="font-semibold block truncate text-zinc-900">
+                              {item.title}
                             </span>
-                            {st.description && (
-                              <p className={`text-[11px] whitespace-pre-wrap ${st.completed ? "line-through text-zinc-400" : "text-zinc-500"}`}>
-                                <LinkifiedText text={st.description} />
+                            {item.description && (
+                              <p className="text-[11px] whitespace-pre-wrap text-zinc-500">
+                                <LinkifiedText text={item.description} />
                               </p>
                             )}
-                            {st.link && (
+                            {safeLink && (
                               <a
-                                href={formatExternalUrl(st.link)}
+                                href={safeLink}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 onClick={(e) => e.stopPropagation()}
                                 className="inline-flex items-center gap-1 text-[10px] text-blue-600 hover:underline mt-0.5 truncate"
                               >
                                 <span>🔗</span>
-                                <span className="truncate">{st.link.replace(/^https?:\/\//i, "")}</span>
+                                <span className="truncate">{safeLink.replace(/^https?:\/\//i, "")}</span>
                               </a>
                             )}
                           </div>
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveFormSubtask(st.id)}
-                          className="text-zinc-400 hover:text-red-600 px-1 cursor-pointer text-sm font-bold shrink-0"
-                          title="Remove item"
-                        >
-                          &times;
-                        </button>
-                      </div>
-                    ))}
-                    {form.subtasks.length === 0 && (
-                      <p className="text-xs text-zinc-400 py-0.5">No subtasks added yet.</p>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFormBriefItem(item.id)}
+                            className="text-zinc-400 hover:text-red-600 px-1 cursor-pointer text-sm font-bold shrink-0"
+                            title="Remove brief item"
+                          >
+                            &times;
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {form.briefItems.length === 0 && (
+                      <p className="text-xs text-zinc-400 py-0.5">No Brief &amp; Strategy items added yet.</p>
                     )}
                   </div>
 
                   <div className="bg-white border border-zinc-200 rounded-xl p-2.5 space-y-2">
                     <input
                       type="text"
-                      value={formSubtaskTitle}
-                      onChange={(e) => setFormSubtaskTitle(e.target.value)}
-                      placeholder="+ Subtask title (required)..."
+                      value={formBriefTitle}
+                      onChange={(e) => setFormBriefTitle(e.target.value)}
+                      placeholder="+ Brief / Strategy title (required)..."
                       className="w-full text-xs px-2.5 py-1.5 border border-zinc-200 rounded-lg focus:border-zinc-900 focus:outline-none"
                     />
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <input
-                        type="text"
-                        value={formSubtaskDesc}
-                        onChange={(e) => setFormSubtaskDesc(e.target.value)}
-                        placeholder="Description / criteria (optional)..."
-                        className="text-[11px] px-2.5 py-1 border border-zinc-200 rounded-lg focus:border-zinc-900 focus:outline-none text-zinc-700"
+                        type="url"
+                        value={formBriefLink}
+                        onChange={(e) => setFormBriefLink(e.target.value)}
+                        placeholder="https://... (Figma, Drive, Doc link)"
+                        className="text-[11px] px-2.5 py-1 border border-zinc-200 rounded-lg focus:border-zinc-900 focus:outline-none text-blue-700"
                       />
                       <input
                         type="text"
-                        value={formSubtaskLink}
-                        onChange={(e) => setFormSubtaskLink(e.target.value)}
-                        placeholder="Link URL (optional)"
+                        value={formBriefDesc}
+                        onChange={(e) => setFormBriefDesc(e.target.value)}
+                        placeholder="Description / creative direction..."
                         className="text-[11px] px-2.5 py-1 border border-zinc-200 rounded-lg focus:border-zinc-900 focus:outline-none text-zinc-700"
                       />
                     </div>
                     <div className="flex justify-end pt-0.5">
                       <button
                         type="button"
-                        onClick={handleAddFormSubtask}
-                        disabled={!formSubtaskTitle.trim()}
+                        onClick={handleAddFormBriefItem}
+                        disabled={!formBriefTitle.trim()}
                         className="px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 text-white text-[11px] font-semibold rounded-lg disabled:opacity-40 cursor-pointer transition-colors"
                       >
-                        + Add Subtask
+                        + Add Brief Item
                       </button>
                     </div>
                   </div>

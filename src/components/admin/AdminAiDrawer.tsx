@@ -13,7 +13,7 @@ import {
   formatTaskAssignAlertCopy,
   resolveTaskActor,
 } from "@/lib/admin/taskAttribution";
-import { sanitizeSubtasks } from "@/components/admin/projects/types";
+import { sanitizeBriefItems, sanitizeSubtasks } from "@/components/admin/projects/types";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
 import type {
@@ -21,13 +21,32 @@ import type {
   AdminAiChatResponse,
   AdminAiClientReplyDraft,
   AdminAiCreateTaskDraft,
+  AdminAiDialect,
   AdminAiDraft,
+  AdminAiGenerateReportDraft,
   AdminAiHistoryTurn,
   AdminAiHrNoticeDraft,
   AdminAiProviderInfo,
   AdminAiSendHrAlertDraft,
   AdminAiStatusResponse,
 } from "@/lib/admin/adminAiTypes";
+import AiReportCard from "@/components/admin/AiReportCard";
+import AiActionCard, {
+  executeAgentActionDraft,
+  type ExecutableAgentDraft,
+} from "@/components/admin/AiActionCards";
+import {
+  isBrowserSpeechRecognitionSupported,
+  isMediaRecorderSupported,
+  isSpeechSynthesisSupported,
+  speakTextWithBestVoice,
+  startAudioRecording,
+  startBrowserSpeechRecognition,
+  stopSpeaking,
+  unlockSpeechSynthesis,
+  type ActiveAudioRecorder,
+  type BrowserSpeechRecognitionInstance,
+} from "@/lib/admin/voiceSpeech";
 
 interface Props {
   open: boolean;
@@ -48,8 +67,59 @@ interface UiMessage {
   draft?: AdminAiDraft | null;
   drafts?: AdminAiDraft[];
   draftDone?: boolean;
+  actionDoneByKey?: Record<string, boolean>;
   createdByIndex?: Record<number, { taskId?: string; href?: string }>;
   setupHint?: boolean;
+}
+
+const MAX_PERSISTED_TURNS = 30;
+
+function isExecutableAgentDraft(d: AdminAiDraft): d is ExecutableAgentDraft {
+  return (
+    d.type === "update_task" ||
+    d.type === "create_project" ||
+    d.type === "create_workspace_account" ||
+    d.type === "assign_project_am" ||
+    d.type === "review_exception" ||
+    d.type === "review_worker"
+  );
+}
+
+const ADMIN_AI_STORAGE_PREFIX = "mft_admin_ai_v1_";
+
+function getStorageKey(uid: string | undefined, role: AdminRole): string | null {
+  if (!uid) return null;
+  return `${ADMIN_AI_STORAGE_PREFIX}${uid}_${role}`;
+}
+
+/**
+ * Clears persisted Admin Super AI chat transcripts from localStorage.
+ * Called on sign-out and unauthorized auth fallbacks so sensitive HR/payroll/studio
+ * conversations never linger on shared studio machines.
+ */
+export function clearAdminAiHistory(uid?: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const prefix = uid ? `${ADMIN_AI_STORAGE_PREFIX}${uid}_` : ADMIN_AI_STORAGE_PREFIX;
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (key && key.startsWith(prefix)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function formatTimer(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 
 const ARABIC_RE = /[\u0600-\u06FF]/;
@@ -126,9 +196,10 @@ function SafeMarkdown({ content }: { content: string }) {
 function quickPromptsFor(role: AdminRole, pathname: string): Array<{ label: string; prompt: string }> {
   if (role === "ops_admin") {
     return [
+      { label: "📊 تقرير مشاريعي", prompt: "طلعلي تقرير المشاريع والتاسكات بتاعتي" },
       { label: "My Workspace briefing", prompt: "Give me a briefing of my accounts, my projects, and my overdue or pending tasks" },
-      { label: "My pending approvals", prompt: "Which of my tasks are pending approval right now?" },
       { label: "Draft task", prompt: "Create task for marketing to prepare social media delivery assets" },
+      { label: "مشروع جديد", prompt: "اعملي مشروع جديد باسم Q2 Campaign" },
       { label: "ملخص حساباتي", prompt: "اعرض ملخص حساباتي ومشاريعي والمهام المتأخرة أو المعلقة للاعتماد" },
     ];
   }
@@ -136,26 +207,27 @@ function quickPromptsFor(role: AdminRole, pathname: string): Array<{ label: stri
   if (role === "hr_admin") {
     if (pathname.startsWith("/admin/exceptions")) {
       return [
+        { label: "📊 تقرير الاستثناءات", prompt: "طلعلي تقرير الاستثناءات والمصاريف" },
         { label: "Pending exceptions", prompt: "Summarize all pending exceptions, overtime, and leave requests" },
         { label: "HR-POL-2026 rules", prompt: "Explain HR-POL-2026 overtime, lateness, and 240m permission quota rules" },
-        { label: "Live attendance", prompt: "Who is online, idle, or late today?" },
         { label: "Draft HR alert", prompt: "Draft an HR alert reminding staff about 10:00–11:00 clock-in and 2h check-in" },
       ];
     }
     return [
+      { label: "📊 تقرير الحضور", prompt: "طلعلي تقرير الحضور للشهر ده" },
+      { label: "💰 تقرير المرتبات", prompt: "طلعلي تقرير المرتبات HR-POL-2026" },
       { label: "ملخص الحضور", prompt: "مين متصل أونلاين ومين متأخر أو خامل اليوم؟" },
       { label: "Pending reviews", prompt: "Show pending exceptions, overtime requests, and reimbursements" },
-      { label: "لائحة HR-POL-2026", prompt: "لخّص قواعد التأخير والأوفرتايم ورصيد الإجازات في لائحة HR-POL-2026" },
       { label: "Draft HR alert", prompt: "Draft an HR announcement reminding the team about 2h presence check-ins" },
     ];
   }
 
   return [
     { label: "Studio briefing", prompt: "Give me today's full studio briefing across Operations, HR attendance, and pending approvals" },
+    { label: "📊 تقرير المرتبات", prompt: "طلعلي تقرير المرتبات HR-POL-2026" },
+    { label: "📊 تقرير المشاريع", prompt: "طلعلي تقرير المشاريع والتاسكات وحجم شغل الأكونت مانجرز" },
     { label: "ملخص الحضور والمهام", prompt: "اعرض ملخص الحضور اليوم والمتأخرين مع المهام المعلقة للاعتماد" },
-    { label: "HR-POL-2026", prompt: "Summarize HR-POL-2026 overtime approval and monthly permission rules" },
     { label: "Draft task", prompt: "Create task for development team to audit client portal delivery" },
-    { label: "Draft HR alert", prompt: "Draft an HR announcement about timely clock-in and 2-hour check-ins" },
   ];
 }
 
@@ -190,7 +262,7 @@ interface EditableTaskDraftState {
   accountName: string;
   workerIds: string[];
   workerNamesById: Record<string, string>;
-  subtasks: string[];
+  briefItems: Array<{ title: string; link?: string; description?: string }>;
 }
 
 function toEditableTaskState(draft: AdminAiCreateTaskDraft): EditableTaskDraftState {
@@ -206,6 +278,18 @@ function toEditableTaskState(draft: AdminAiCreateTaskDraft): EditableTaskDraftSt
       workerNamesById[id] = name;
     }
   }
+  const initialBriefItems =
+    Array.isArray(draft.briefItems) && draft.briefItems.length > 0
+      ? draft.briefItems
+          .filter((b) => b && typeof b.title === "string" && b.title.trim())
+          .map((b) => ({
+            title: b.title.trim(),
+            ...(b.link ? { link: b.link } : {}),
+            ...(b.description ? { description: b.description } : {}),
+          }))
+      : Array.isArray(draft.subtasks)
+        ? draft.subtasks.filter(Boolean).map((title) => ({ title }))
+        : [];
   return {
     title: draft.title || "",
     description: draft.description || "",
@@ -218,7 +302,7 @@ function toEditableTaskState(draft: AdminAiCreateTaskDraft): EditableTaskDraftSt
     accountName: draft.accountName ?? "",
     workerIds: initialWorkers,
     workerNamesById,
-    subtasks: Array.isArray(draft.subtasks) ? draft.subtasks.filter(Boolean) : [],
+    briefItems: initialBriefItems,
   };
 }
 
@@ -281,13 +365,24 @@ async function executeCreateTaskFromDraft(params: {
     assignedAtValue: serverTimestamp(),
   });
 
+  const cleanBriefItems = sanitizeBriefItems(
+    state.briefItems.map((item, idx) => ({
+      id: `ai_brief_${Date.now()}_${idx}`,
+      title: item.title,
+      link: item.link ?? "",
+      description: item.description ?? "",
+    })),
+  );
+
   const cleanSubtasks = sanitizeSubtasks(
-    state.subtasks.map((title, idx) => ({
+    cleanBriefItems.map((item, idx) => ({
       id: `ai_sub_${Date.now()}_${idx}`,
-      title,
+      title: item.title,
       completed: false,
     })),
   );
+
+  const workerNames = workerIds.map((id) => workerNameById.get(id) || id);
 
   const payload: Record<string, unknown> = {
     title: cleanTitle,
@@ -301,6 +396,7 @@ async function executeCreateTaskFromDraft(params: {
     status: "assigned",
     startDate: null,
     dueDate: state.dueDate ? new Date(`${state.dueDate}T12:00:00Z`) : null,
+    briefItems: cleanBriefItems,
     subtasks: cleanSubtasks,
     ...attribution,
     createdAt: serverTimestamp(),
@@ -327,11 +423,13 @@ async function executeCreateTaskFromDraft(params: {
           message: copy.alertMessage,
           type: "task_assigned",
           taskId: ref.id,
+          taskStage: "assigned",
           projectId: chosenProject?.id || null,
           projectName: chosenProject?.name || chosenAccount?.name || null,
           assignedByName: actorName,
           assignedByEmail: actor.email,
           assignedByRole: actor.role,
+          workerNames,
           priority: state.priority || "medium",
           isRead: false,
           createdAt: serverTimestamp(),
@@ -387,6 +485,8 @@ async function executeCreateTaskFromDraft(params: {
     assignedByEmail: actor.email,
     taskId: ref.id,
     projectId: chosenProject?.id,
+    taskStage: "assigned",
+    workerNames,
   });
 
   void logActivity({
@@ -593,27 +693,28 @@ function CreateTaskDraftCard({
           )}
         </div>
 
-        {/* Subtasks Preview (when extracted) */}
-        {state.subtasks.length > 0 && (
+        {/* Brief & Strategy Preview (when extracted) */}
+        {state.briefItems.length > 0 && (
           <div className="space-y-1 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-2 dark:border-zinc-700 dark:bg-zinc-800/50">
             <p className="font-code text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
-              Subtasks ({state.subtasks.length})
+              🧭 Brief &amp; Strategy ({state.briefItems.length})
             </p>
             <div className="flex flex-wrap gap-1">
-              {state.subtasks.map((st, stIdx) => (
+              {state.briefItems.map((item, stIdx) => (
                 <span
-                  key={`${st}-${stIdx}`}
+                  key={`${item.title}-${stIdx}`}
                   className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10.5px] text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
                 >
-                  <span>{st}</span>
+                  <span>{item.title}</span>
+                  {item.link && <span className="text-[9px] text-blue-600 dark:text-blue-400">↗</span>}
                   {!done && !busy && (
                     <button
                       type="button"
-                      aria-label={`Remove subtask ${st}`}
+                      aria-label={`Remove brief item ${item.title}`}
                       onClick={() =>
                         onChange({
                           ...state,
-                          subtasks: state.subtasks.filter((_, i) => i !== stIdx),
+                          briefItems: state.briefItems.filter((_, i) => i !== stIdx),
                         })
                       }
                       className="cursor-pointer text-zinc-400 hover:text-red-600"
@@ -811,22 +912,29 @@ function TaskDraftBatchBlock({
 
 function DraftCard({
   draft,
+  role,
   done,
   onMarkDone,
   onPromoteNoticeToAlert,
 }: {
-  draft: Exclude<AdminAiDraft, AdminAiCreateTaskDraft>;
+  draft: AdminAiSendHrAlertDraft | AdminAiClientReplyDraft | AdminAiHrNoticeDraft;
+  role: AdminRole;
   done?: boolean;
   onMarkDone: () => void;
   onPromoteNoticeToAlert: (notice: AdminAiHrNoticeDraft) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const isOpsTeamReminder = role === "ops_admin";
 
-  // HR Alert draft editable state
+  // HR Alert / Team Reminder draft editable state
   const [alertTitle, setAlertTitle] = useState(draft.type === "send_hr_alert" ? draft.title : "");
   const [alertMsg, setAlertMsg] = useState(draft.type === "send_hr_alert" ? draft.message : "");
   const [alertRecip, setAlertRecip] = useState<AdminAiSendHrAlertDraft["recipient"]>(
-    draft.type === "send_hr_alert" ? draft.recipient : "all",
+    draft.type === "send_hr_alert"
+      ? isOpsTeamReminder
+        ? "individual"
+        : draft.recipient
+      : "all",
   );
   const [alertDept, setAlertDept] = useState(draft.type === "send_hr_alert" ? (draft.department ?? "general") : "general");
   const [alertPrio, setAlertPrio] = useState<AdminAiSendHrAlertDraft["priority"]>(
@@ -849,18 +957,20 @@ function DraftCard({
     }
 
     const ok = await confirmDialog({
-      title: "Send HR alert to workers?",
-      message: `Broadcast "${alertTitle.trim()}" to ${alertRecip === "all" ? "all approved workers" : alertRecip === "department" ? `${alertDept} department` : "selected workers"}?`,
-      confirmLabel: "Send Alert",
+      title: isOpsTeamReminder ? "Send team reminder to selected workers?" : "Send HR alert to workers?",
+      message: isOpsTeamReminder
+        ? `Send "${alertTitle.trim()}" to ${draft.workerIds?.length ?? 0} selected team member(s)?`
+        : `Broadcast "${alertTitle.trim()}" to ${alertRecip === "all" ? "all approved workers" : alertRecip === "department" ? `${alertDept} department` : "selected workers"}?`,
+      confirmLabel: isOpsTeamReminder ? "Send Reminder" : "Send Alert",
     });
     if (!ok) return;
 
     setBusy(true);
     try {
       let recipients: string[] = [];
-      if (alertRecip === "individual" && draft.workerIds && draft.workerIds.length > 0) {
+      if ((isOpsTeamReminder || alertRecip === "individual") && draft.workerIds && draft.workerIds.length > 0) {
         recipients = draft.workerIds;
-      } else {
+      } else if (!isOpsTeamReminder) {
         const snap = await getDocs(query(collection(db, "workers"), where("status", "==", "approved")));
         snap.forEach((d) => {
           const data = d.data();
@@ -875,17 +985,25 @@ function DraftCard({
         return;
       }
 
-      const adminEmail = auth.currentUser?.email || "admin";
+      const actor = resolveTaskActor(auth.currentUser);
+      const actorName = actor.name;
       await addDoc(collection(db, "alerts"), {
-        type: draft.alertType || "system_announcement",
+        type: isOpsTeamReminder ? "schedule" : draft.alertType || "system_announcement",
         title: alertTitle.trim(),
         message: alertMsg.trim(),
-        recipient: alertRecip,
-        department: alertRecip === "department" ? alertDept : "",
+        recipient: isOpsTeamReminder ? "individual" : alertRecip,
+        department: !isOpsTeamReminder && alertRecip === "department" ? alertDept : "",
         workerId: recipients.length === 1 ? recipients[0] : "",
-        priority: alertPrio,
+        priority: isOpsTeamReminder ? "medium" : alertPrio,
         recipients,
-        sentBy: adminEmail,
+        sentBy: actorName,
+        ...(isOpsTeamReminder
+          ? {
+              assignedByName: actorName,
+              assignedByEmail: actor.email,
+              assignedByRole: actor.role,
+            }
+          : {}),
         sentAt: serverTimestamp(),
         createdAt: serverTimestamp(),
         recipientCount: recipients.length,
@@ -895,29 +1013,37 @@ function DraftCard({
 
       void sendExpoPushToWorkers(db, {
         recipientUids: recipients,
-        title: `HR Alert: ${alertTitle.trim()}`,
+        title: isOpsTeamReminder ? `${actorName} · ${alertTitle.trim()}` : `HR Alert · ${actorName}: ${alertTitle.trim()}`,
         body: alertMsg.trim(),
-        tab: "alerts",
-        urgent: alertPrio === "high",
+        tab: isOpsTeamReminder ? "tasks" : "alerts",
+        urgent: !isOpsTeamReminder && alertPrio === "high",
       });
 
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "hr_admin"],
-        category: "hr",
-        eventType: "hr_alert_sent",
-        title: `📢 HR Alert Sent: ${alertTitle.trim()}`,
-        body: `${adminEmail} sent "${alertTitle.trim()}" to ${recipients.length} worker(s) via MFT Super AI.`,
-        href: "/admin/hr?tab=announcements",
+        targetRoles: isOpsTeamReminder ? ["super_admin"] : ["super_admin", "hr_admin"],
+        category: isOpsTeamReminder ? "task" : "hr",
+        eventType: isOpsTeamReminder ? "team_reminder_sent" : "hr_alert_sent",
+        title: isOpsTeamReminder
+          ? `💬 Team Reminder by ${actorName}: ${alertTitle.trim()}`
+          : `📢 HR Alert by ${actorName}: ${alertTitle.trim()}`,
+        body: `${actorName} sent "${alertTitle.trim()}" to ${recipients.length} worker(s) via MFT Super AI.`,
+        href: isOpsTeamReminder ? "/admin/workspace?tab=tasks" : "/admin/hr?tab=announcements",
         actorUid: auth.currentUser?.uid,
-        actorName: adminEmail,
-        urgent: alertPrio === "high",
+        actorName,
+        ...(isOpsTeamReminder
+          ? {
+              assignedByName: actorName,
+              assignedByEmail: actor.email,
+            }
+          : {}),
+        urgent: !isOpsTeamReminder && alertPrio === "high",
       });
 
       void logActivity({
         action: "created",
-        entity: "hr",
-        label: `Sent alert: ${alertTitle.trim()} to ${recipients.length} workers`,
-        detail: "Sent via MFT Super AI",
+        entity: isOpsTeamReminder ? "task" : "hr",
+        label: `Sent ${isOpsTeamReminder ? "team reminder" : "alert"}: ${alertTitle.trim()} to ${recipients.length} workers`,
+        detail: `Sent by ${actorName} via MFT Super AI`,
       });
 
       toast.success(`Alert sent to ${recipients.length} worker(s)`);
@@ -973,12 +1099,12 @@ function DraftCard({
           <div className="grid grid-cols-3 gap-1.5">
             <select
               value={alertRecip}
-              disabled={done || busy}
+              disabled={done || busy || isOpsTeamReminder}
               onChange={(e) => setAlertRecip(e.target.value as AdminAiSendHrAlertDraft["recipient"])}
               className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
             >
-              <option value="all">All Approved</option>
-              <option value="department">Department</option>
+              {!isOpsTeamReminder && <option value="all">All Approved</option>}
+              {!isOpsTeamReminder && <option value="department">Department</option>}
               {draft.workerIds && draft.workerIds.length > 0 && (
                 <option value="individual">Selected ({draft.workerIds.length})</option>
               )}
@@ -1102,13 +1228,154 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
   const [scopedProjects, setScopedProjects] = useState<AiScopedProjectOption[]>([]);
   const [scopedAccounts, setScopedAccounts] = useState<AiScopedAccountOption[]>([]);
   const [approvedWorkers, setApprovedWorkers] = useState<AiWorkerOption[]>([]);
+  const [executingAllMsgId, setExecutingAllMsgId] = useState<string | null>(null);
+
+  // Voice Assistant state (Egyptian Arabic مصري default + Standard Arabic + English)
+  const [dialect, setDialect] = useState<AdminAiDialect>("ar-EG");
+  const [useWhisperMode, setUseWhisperMode] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [handsFree, setHandsFree] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState("");
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const voiceMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!voiceMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (voiceMenuRef.current && !voiceMenuRef.current.contains(e.target as Node)) {
+        setVoiceMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [voiceMenuOpen]);
+  const recognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
+  const recorderRef = useRef<ActiveAudioRecorder | null>(null);
+  const loadedStorageKeyRef = useRef<string | null>(null);
+  const handsFreeRef = useRef(false);
+  const openRef = useRef(open);
+  const startListeningRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    handsFreeRef.current = handsFree;
+  }, [handsFree]);
+
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
 
   const quickPrompts = useMemo(() => quickPromptsFor(role, pathname), [role, pathname]);
 
-  // Load strictly role-scoped projects, workspace accounts & approved workers for task creation cards
+  // Persistent Chat Memory (localStorage keyed by uid + role; last 30 turns)
+  useEffect(() => {
+    if (!open) return;
+    const key = getStorageKey(auth.currentUser?.uid, role);
+    if (!key || loadedStorageKeyRef.current === key) return;
+    loadedStorageKeyRef.current = key;
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        const safeMsgs = parsed
+          .filter(
+            (m): m is UiMessage =>
+              Boolean(m) &&
+              typeof m === "object" &&
+              typeof (m as UiMessage).id === "string" &&
+              ((m as UiMessage).role === "user" || (m as UiMessage).role === "assistant") &&
+              typeof (m as UiMessage).content === "string",
+          )
+          .slice(-MAX_PERSISTED_TURNS);
+        if (safeMsgs.length > 0) setMessages(safeMsgs);
+      }
+    } catch {
+      /* ignore corrupt storage */
+    }
+  }, [open, role]);
+
+  useEffect(() => {
+    const key = getStorageKey(auth.currentUser?.uid, role);
+    if (!key || loadedStorageKeyRef.current !== key) return;
+    try {
+      if (messages.length === 0) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, JSON.stringify(messages.slice(-MAX_PERSISTED_TURNS)));
+      }
+    } catch {
+      /* ignore quota errors */
+    }
+  }, [messages, role]);
+
+  // Stop voice & recording cleanly when drawer closes or unmounts
+  const stopAllVoiceActivity = () => {
+    stopSpeaking();
+    setSpeakingMsgId(null);
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+      recognitionRef.current = null;
+    }
+    if (recorderRef.current) {
+      try {
+        recorderRef.current.cancel();
+      } catch {
+        /* ignore */
+      }
+      recorderRef.current = null;
+    }
+    setListening(false);
+    setInterimTranscript("");
+    setRecordingSec(0);
+  };
+
+  useEffect(() => {
+    if (!open) {
+      stopAllVoiceActivity();
+    }
+    return () => {
+      stopSpeaking();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          /* ignore */
+        }
+        recognitionRef.current = null;
+      }
+      if (recorderRef.current) {
+        try {
+          recorderRef.current.cancel();
+        } catch {
+          /* ignore */
+        }
+        recorderRef.current = null;
+      }
+    };
+  }, [open]);
+
+  // Live recording timer while listening
+  useEffect(() => {
+    if (!listening) {
+      setRecordingSec(0);
+      return;
+    }
+    const id = window.setInterval(() => setRecordingSec((s) => s + 1), 1_000);
+    return () => window.clearInterval(id);
+  }, [listening]);
+
+  // Load strictly role-scoped projects, workspace accounts & approved workers for action cards
   useEffect(() => {
     if (!open || (role !== "super_admin" && role !== "ops_admin")) return;
     let cancelled = false;
@@ -1211,12 +1478,13 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     };
   }, [open, role]);
 
-  // Escape key closes drawer
+  // Escape key closes drawer (with immediate voice barge-in cancel)
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        stopSpeaking();
         onClose();
       }
     };
@@ -1231,11 +1499,43 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     }
   }, [messages, sending]);
 
-  if (!open) return null;
+  const speakAssistantMessage = (msgId: string, text: string, rearmAfter = false) => {
+    if (!isSpeechSynthesisSupported()) return;
+    if (speakingMsgId === msgId) {
+      stopSpeaking();
+      setSpeakingMsgId(null);
+      return;
+    }
+    setSpeakingMsgId(msgId);
+    speakTextWithBestVoice({
+      text,
+      dialect,
+      onStart: () => setSpeakingMsgId(msgId),
+      onEnd: () => {
+        setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+        if (rearmAfter && handsFreeRef.current && openRef.current) {
+          window.setTimeout(() => {
+            if (handsFreeRef.current && openRef.current) {
+              startListeningRef.current();
+            }
+          }, 350);
+        }
+      },
+      onError: () => {
+        setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+      },
+    });
+  };
 
-  const sendMessage = async (textOverride?: string) => {
+  const sendMessage = async (textOverride?: string, fromVoice = false) => {
     const trimmed = (textOverride ?? input).trim();
     if (!trimmed || sending) return;
+
+    if (fromVoice || autoSpeak || handsFree) {
+      unlockSpeechSynthesis();
+    }
+    stopSpeaking();
+    setSpeakingMsgId(null);
 
     const userMsg: UiMessage = {
       id: `u-${Date.now()}`,
@@ -1269,6 +1569,8 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           message: trimmed,
           history,
           pathname,
+          dialect,
+          voiceMode: fromVoice || handsFree,
         }),
       });
 
@@ -1295,10 +1597,11 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
             ? [data.draft]
             : [];
 
+      const assistantId = `a-${Date.now()}`;
       setMessages((prev) => [
         ...prev,
         {
-          id: `a-${Date.now()}`,
+          id: assistantId,
           role: "assistant",
           content: data.reply,
           provider: data.provider,
@@ -1308,9 +1611,14 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           draft: responseDrafts[0] ?? null,
           drafts: responseDrafts,
           createdByIndex: {},
+          actionDoneByKey: {},
           setupHint: data.setupHint,
         },
       ]);
+
+      if ((autoSpeak || handsFree || fromVoice) && data.reply) {
+        speakAssistantMessage(assistantId, data.reply, handsFree);
+      }
     } catch (err) {
       setMessages((prev) => [
         ...prev,
@@ -1326,6 +1634,198 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
       setSending(false);
     }
   };
+
+  const transcribeAndSendBlob = async (blob: Blob, mimeType: string) => {
+    setTranscribing(true);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        toast.error("Sign in again to use voice transcription");
+        return;
+      }
+      const ext = mimeType.includes("mp4") ? "mp4" : mimeType.includes("ogg") ? "ogg" : "webm";
+      const form = new FormData();
+      form.append("audio", blob, `voice.${ext}`);
+      form.append("dialect", dialect);
+
+      const res = await fetch("/api/ai/admin/transcribe", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      const data = (await res.json()) as { ok: boolean; text?: string; error?: string };
+      if (!res.ok || !data.ok || !data.text?.trim()) {
+        toast.error("Voice transcription failed", {
+          description: data.error || "Please try speaking clearly or use Browser Live Mic.",
+        });
+        return;
+      }
+      const transcript = data.text.trim();
+      setInput(transcript);
+      void sendMessage(transcript, true);
+    } catch (err) {
+      toast.error("Voice upload failed", {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const stopListening = async () => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        /* ignore */
+      }
+      recognitionRef.current = null;
+      setListening(false);
+      return;
+    }
+    if (recorderRef.current) {
+      const rec = recorderRef.current;
+      recorderRef.current = null;
+      setListening(false);
+      const audio = await rec.stop();
+      if (audio && audio.blob.size > 0) {
+        await transcribeAndSendBlob(audio.blob, audio.mimeType);
+      }
+    }
+  };
+
+  const startListening = async () => {
+    if (sending || transcribing) return;
+    unlockSpeechSynthesis();
+    stopSpeaking();
+    setSpeakingMsgId(null);
+
+    if (listening) {
+      await stopListening();
+      return;
+    }
+
+    const canLiveSpeech = isBrowserSpeechRecognitionSupported();
+    const shouldUseWhisper = useWhisperMode || !canLiveSpeech;
+
+    if (!shouldUseWhisper && canLiveSpeech) {
+      setListening(true);
+      setInterimTranscript("");
+      const inst = startBrowserSpeechRecognition({
+        dialect,
+        onInterim: (txt) => {
+          setInterimTranscript(txt);
+          setInput(txt);
+        },
+        onFinal: (finalTxt) => {
+          setInterimTranscript("");
+          setInput(finalTxt);
+          void sendMessage(finalTxt, true);
+        },
+        onError: (code) => {
+          setListening(false);
+          setInterimTranscript("");
+          recognitionRef.current = null;
+          if (code === "not-allowed" || code === "service-not-allowed") {
+            toast.error("Microphone permission denied");
+          } else if (code !== "aborted" && code !== "no-speech") {
+            toast.info("Switching to Whisper voice mode…");
+            setUseWhisperMode(true);
+          }
+        },
+        onEnd: () => {
+          setListening(false);
+          setInterimTranscript("");
+          recognitionRef.current = null;
+        },
+      });
+      if (inst) {
+        recognitionRef.current = inst;
+        return;
+      }
+    }
+
+    // Tier 2: MediaRecorder -> Groq Whisper / Gemini Audio server endpoint
+    if (!isMediaRecorderSupported()) {
+      toast.warning("Voice recording is not supported in this browser");
+      return;
+    }
+    try {
+      const rec = await startAudioRecording(45_000);
+      recorderRef.current = rec;
+      setListening(true);
+      setInterimTranscript(
+        dialect === "ar-EG"
+          ? "بيسجّل صوتك بالمصري… اضغط المايك تاني للإرسال"
+          : dialect === "ar-SA"
+            ? "جارٍ التسجيل… اضغط الميكروفون مجدداً للإرسال"
+            : "Recording audio… tap Mic again to transcribe & send",
+      );
+    } catch (err) {
+      setListening(false);
+      toast.error("Could not access microphone", {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  startListeningRef.current = () => {
+    void startListening();
+  };
+
+  const handleClearConversation = () => {
+    stopAllVoiceActivity();
+    setMessages([]);
+    const key = getStorageKey(auth.currentUser?.uid, role);
+    if (key) {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const handleExecuteAllActions = async (msgId: string, actionDrafts: ExecutableAgentDraft[]) => {
+    setExecutingAllMsgId(msgId);
+    let okCount = 0;
+    try {
+      for (let i = 0; i < actionDrafts.length; i++) {
+        const d = actionDrafts[i];
+        const key = `${d.type}-${i}`;
+        const existingMsg = messages.find((x) => x.id === msgId);
+        if (existingMsg?.actionDoneByKey?.[key]) continue;
+        try {
+          await executeAgentActionDraft({
+            draft: d,
+            role,
+            scopedProjects,
+            scopedAccounts,
+            approvedWorkers,
+          });
+          okCount += 1;
+          setMessages((prev) =>
+            prev.map((x) =>
+              x.id === msgId
+                ? { ...x, actionDoneByKey: { ...(x.actionDoneByKey ?? {}), [key]: true } }
+                : x,
+            ),
+          );
+        } catch (err) {
+          toast.error(`Step ${i + 1} failed`, {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      if (okCount > 0) {
+        toast.success(`Executed ${okCount} action${okCount === 1 ? "" : "s"}`);
+      }
+    } finally {
+      setExecutingAllMsgId(null);
+    }
+  };
+
+  if (!open) return null;
 
   const promoteNoticeToAlert = (msgId: string, notice: AdminAiHrNoticeDraft) => {
     const promoted: AdminAiSendHrAlertDraft = {
@@ -1420,16 +1920,19 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
             {messages.length > 0 && (
               <button
                 type="button"
-                onClick={() => setMessages([])}
+                onClick={handleClearConversation}
                 className="rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
-                title="Clear conversation"
+                title="Clear conversation & memory"
               >
                 Clear
               </button>
             )}
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => {
+                stopAllVoiceActivity();
+                onClose();
+              }}
               aria-label="Close MFT Super AI"
               className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
             >
@@ -1579,7 +2082,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                     </div>
                   )}
 
-                  {/* Confirmed Quick-Action Draft Cards (Single or Multi-Task Batch) */}
+                  {/* Confirmed Quick-Action Draft Cards, Interactive Live Reports & Multi-Step Plans */}
                   {(() => {
                     const allDrafts =
                       m.drafts && m.drafts.length > 0 ? m.drafts : m.draft ? [m.draft] : [];
@@ -1587,12 +2090,74 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                     const taskDrafts = allDrafts.filter(
                       (d): d is AdminAiCreateTaskDraft => d.type === "create_task",
                     );
-                    const otherDrafts = allDrafts.filter(
-                      (d): d is Exclude<AdminAiDraft, AdminAiCreateTaskDraft> =>
-                        d.type !== "create_task",
+                    const reportDrafts = allDrafts.filter(
+                      (d): d is AdminAiGenerateReportDraft => d.type === "generate_report",
                     );
+                    const actionDrafts = allDrafts.filter(isExecutableAgentDraft);
+                    const copyOrAlertDrafts = allDrafts.filter(
+                      (
+                        d,
+                      ): d is
+                        | AdminAiSendHrAlertDraft
+                        | AdminAiClientReplyDraft
+                        | AdminAiHrNoticeDraft =>
+                        d.type === "send_hr_alert" ||
+                        d.type === "client_reply_draft" ||
+                        d.type === "hr_notice_draft",
+                    );
+                    const remainingActionCount = actionDrafts.filter(
+                      (d, idx) => !m.actionDoneByKey?.[`${d.type}-${idx}`],
+                    ).length;
+
                     return (
                       <>
+                        {actionDrafts.length > 1 && remainingActionCount > 1 && (
+                          <div dir="ltr" className="mt-3">
+                            <button
+                              type="button"
+                              disabled={executingAllMsgId === m.id}
+                              onClick={() => void handleExecuteAllActions(m.id, actionDrafts)}
+                              className="w-full rounded-xl bg-red-600 px-3 py-2 text-xs font-bold text-white shadow-xs transition-colors hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              {executingAllMsgId === m.id
+                                ? "Executing Plan…"
+                                : `Execute All (${remainingActionCount}) Actions`}
+                            </button>
+                          </div>
+                        )}
+                        {actionDrafts.map((ad, adIdx) => {
+                          const key = `${ad.type}-${adIdx}`;
+                          return (
+                            <AiActionCard
+                              key={`${m.id}-${key}`}
+                              draft={ad}
+                              role={role}
+                              scopedProjects={scopedProjects}
+                              scopedAccounts={scopedAccounts}
+                              approvedWorkers={approvedWorkers}
+                              done={Boolean(m.actionDoneByKey?.[key])}
+                              onMarkDone={() =>
+                                setMessages((prev) =>
+                                  prev.map((x) =>
+                                    x.id === m.id
+                                      ? {
+                                          ...x,
+                                          actionDoneByKey: {
+                                            ...(x.actionDoneByKey ?? {}),
+                                            [key]: true,
+                                          },
+                                        }
+                                      : x,
+                                  ),
+                                )
+                              }
+                              onOpenHref={(href) => {
+                                onNavigate(href);
+                                onClose();
+                              }}
+                            />
+                          );
+                        })}
                         {taskDrafts.length > 0 && (
                           <TaskDraftBatchBlock
                             key={`${m.id}-tasks-${taskDrafts.length}`}
@@ -1623,10 +2188,18 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                             }}
                           />
                         )}
-                        {otherDrafts.map((od, odIdx) => (
+                        {reportDrafts.map((rd, rdIdx) => (
+                          <AiReportCard
+                            key={`${m.id}-report-${rd.reportType}-${rdIdx}`}
+                            draft={rd}
+                            role={role}
+                          />
+                        ))}
+                        {copyOrAlertDrafts.map((od, odIdx) => (
                           <DraftCard
                             key={`${m.id}-${od.type}-${odIdx}`}
                             draft={od}
+                            role={role}
                             done={m.draftDone}
                             onMarkDone={() =>
                               setMessages((prev) =>
@@ -1640,20 +2213,36 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                     );
                   })()}
 
-                  {/* Footer badge */}
+                  {/* Footer badge + Per-Message Speaker Button */}
                   <div dir="ltr" className="mt-2.5 flex items-center justify-between gap-2 text-[10px] text-zinc-400">
                     <span className="font-code">
                       {m.mode === "llm" ? `${m.provider} · ${m.model}` : "Local Studio Engine"}
                     </span>
-                    {m.setupHint && (
-                      <button
-                        type="button"
-                        onClick={() => setShowSetup(true)}
-                        className="font-semibold text-red-600 hover:underline cursor-pointer"
-                      >
-                        + Connect free LLM key
-                      </button>
-                    )}
+                    <div className="flex items-center gap-2">
+                      {isSpeechSynthesisSupported() && m.provider !== "error" && (
+                        <button
+                          type="button"
+                          onClick={() => speakAssistantMessage(m.id, m.content, false)}
+                          className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-semibold transition-colors cursor-pointer ${
+                            speakingMsgId === m.id
+                              ? "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
+                              : "text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                          }`}
+                          title={speakingMsgId === m.id ? "Stop speaking" : "Listen in voice"}
+                        >
+                          <span>{speakingMsgId === m.id ? "⏹ Stop" : "🔊 Listen"}</span>
+                        </button>
+                      )}
+                      {m.setupHint && (
+                        <button
+                          type="button"
+                          onClick={() => setShowSetup(true)}
+                          className="font-semibold text-red-600 hover:underline cursor-pointer"
+                        >
+                          + Connect free LLM key
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1670,7 +2259,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           )}
         </div>
 
-        {/* Input Composer */}
+        {/* Voice Assistant Toolbar + Input Composer */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -1678,32 +2267,196 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           }}
           className="border-t border-zinc-200/80 bg-white p-3 dark:border-zinc-800 dark:bg-[#0c0c0f]"
         >
-          <div className="flex items-end gap-2 rounded-xl border border-zinc-200 bg-zinc-50 p-1.5 focus-within:border-red-500 dark:border-zinc-700 dark:bg-zinc-900">
+          {/* Voice Controls Bar (Egyptian مصري / Arabic عربي / EN + Whisper + Auto-Speak + Hands-Free) */}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
+            <div className="inline-flex items-center rounded-lg border border-zinc-200 bg-zinc-50 p-0.5 dark:border-zinc-700 dark:bg-zinc-900">
+              {(
+                [
+                  { id: "ar-EG", label: "مصري" },
+                  { id: "ar-SA", label: "عربي" },
+                  { id: "en-US", label: "EN" },
+                ] as const
+              ).map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => setDialect(d.id)}
+                  className={`rounded-md px-2 py-0.5 text-[10.5px] font-bold transition-colors cursor-pointer ${
+                    dialect === d.id
+                      ? "bg-zinc-950 text-white dark:bg-red-600"
+                      : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative" ref={voiceMenuRef}>
+              <button
+                type="button"
+                aria-expanded={voiceMenuOpen}
+                onClick={() => setVoiceMenuOpen((v) => !v)}
+                title="Voice mode settings (Whisper STT, Auto-Speak, Hands-Free)"
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                  handsFree
+                    ? "border-emerald-500 bg-emerald-600 text-white"
+                    : useWhisperMode || autoSpeak
+                      ? "border-sky-400 bg-sky-50 text-sky-700 dark:border-sky-600 dark:bg-sky-950/50 dark:text-sky-300"
+                      : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                }`}
+              >
+                <span>🎙️ Voice</span>
+                {(handsFree || autoSpeak || useWhisperMode) && (
+                  <span className="font-normal opacity-90">
+                    · {handsFree ? "Auto" : useWhisperMode ? "Whisper" : "Speak"}
+                  </span>
+                )}
+                <span className="text-[9px] opacity-70">▾</span>
+              </button>
+
+              {voiceMenuOpen && (
+                <div className="absolute right-0 bottom-full z-40 mb-1.5 w-60 space-y-1.5 rounded-xl border border-zinc-200 bg-white p-2.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+                  <p className="px-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Voice Settings
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setUseWhisperMode((v) => !v)}
+                    title="Use Groq Whisper / Gemini server transcription (best for Egyptian Arabic & iOS Safari)"
+                    className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors cursor-pointer ${
+                      useWhisperMode
+                        ? "border-violet-400 bg-violet-50 text-violet-700 dark:border-violet-600 dark:bg-violet-950/50 dark:text-violet-300"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                    }`}
+                  >
+                    <span>Whisper Server STT</span>
+                    <span className="text-[10px] font-bold">{useWhisperMode ? "ON" : "OFF"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockSpeechSynthesis();
+                      setAutoSpeak((v) => {
+                        if (v) stopSpeaking();
+                        return !v;
+                      });
+                    }}
+                    title="Auto-speak AI replies"
+                    className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors cursor-pointer ${
+                      autoSpeak || handsFree
+                        ? "border-sky-400 bg-sky-50 text-sky-700 dark:border-sky-600 dark:bg-sky-950/50 dark:text-sky-300"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                    }`}
+                  >
+                    <span>🔊 Auto-Speak Replies</span>
+                    <span className="text-[10px] font-bold">{autoSpeak || handsFree ? "ON" : "OFF"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockSpeechSynthesis();
+                      setHandsFree((v) => {
+                        const next = !v;
+                        if (next) setAutoSpeak(true);
+                        else stopAllVoiceActivity();
+                        return next;
+                      });
+                    }}
+                    title="Hands-Free Voice Conversation: Speak → AI replies aloud → re-arms Mic"
+                    className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors cursor-pointer ${
+                      handsFree
+                        ? "border-emerald-500 bg-emerald-600 text-white"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                    }`}
+                  >
+                    <span>🎙️ Hands-Free Auto</span>
+                    <span className="text-[10px] font-bold">{handsFree ? "ON" : "OFF"}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {(listening || transcribing) && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50/90 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-red-600" />
+                <span className="truncate font-medium">
+                  {transcribing
+                    ? dialect === "ar-EG"
+                      ? "جاري تحويل الصوت لنص…"
+                      : "Transcribing audio…"
+                    : interimTranscript || (dialect === "ar-EG" ? "سامعك… اتكلم بالمصري" : "Listening…")}
+                </span>
+              </div>
+              {listening && (
+                <span className="shrink-0 font-code text-[10px] font-bold">
+                  {formatTimer(recordingSec)}
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-end gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 p-1.5 focus-within:border-red-500 dark:border-zinc-700 dark:bg-zinc-900">
+            <button
+              type="button"
+              disabled={sending || transcribing}
+              onClick={() => void startListening()}
+              aria-label={listening ? "Stop voice input" : "Start voice input"}
+              title={listening ? "Tap to stop & send" : `Speak (${dialect === "ar-EG" ? "مصري" : dialect === "ar-SA" ? "عربي" : "English"})`}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-all cursor-pointer disabled:opacity-40 ${
+                listening
+                  ? "animate-pulse border-red-600 bg-red-600 text-white shadow-sm shadow-red-600/40"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:border-red-400 hover:text-red-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+              }`}
+            >
+              {listening ? (
+                <span className="h-2.5 w-2.5 rounded-xs bg-white" />
+              ) : (
+                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z" />
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M19 10v2a7 7 0 01-14 0v-2M12 19v4m-4 0h8" />
+                </svg>
+              )}
+            </button>
             <textarea
               ref={inputRef}
               rows={2}
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                if (speakingMsgId) {
+                  stopSpeaking();
+                  setSpeakingMsgId(null);
+                }
+                setInput(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   void sendMessage();
                 }
               }}
-              dir={isRtl(input) ? "rtl" : "ltr"}
-              placeholder="Ask anything about studio ops, HR, policy, or draft actions… (Enter to send)"
+              dir={isRtl(input) || dialect.startsWith("ar") ? "rtl" : "ltr"}
+              placeholder={
+                dialect === "ar-EG"
+                  ? "اسألني أو اتكلم بالمصري — تقارير، تاسكات، مشاريع، موافقات…"
+                  : dialect === "ar-SA"
+                    ? "اطلب تقريراً، مهمة، مشروعاً أو مراجعة استثناء…"
+                    : "Ask anything or speak — reports, tasks, projects, approvals… (Enter to send)"
+              }
               className="max-h-28 min-h-[42px] flex-1 resize-none bg-transparent px-2 py-1 text-xs text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-white"
             />
             <button
               type="submit"
-              disabled={sending || !input.trim()}
+              disabled={sending || transcribing || !input.trim()}
               className="flex h-9 shrink-0 items-center justify-center rounded-lg bg-red-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-40 cursor-pointer"
             >
               Send
             </button>
           </div>
           <p className="mt-1.5 flex items-center justify-between px-1 font-code text-[10px] text-zinc-400">
-            <span>Shortcut: Ctrl/⌘+J · Esc to close</span>
+            <span>Ctrl/⌘+J · 🎙️ Voice · Memory Saved</span>
             <span>Role-scoped · Confirmed writes only</span>
           </p>
         </form>

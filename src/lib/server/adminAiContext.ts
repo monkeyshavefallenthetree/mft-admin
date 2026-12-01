@@ -95,6 +95,14 @@ export interface OpsSnapshot {
     assignedBy?: string;
     dueDate: string;
   }>;
+  openTasksList?: Array<{
+    id: string;
+    title: string;
+    status: string;
+    assignee: string;
+    assignedBy?: string;
+    project: string;
+  }>;
   inProgressCount: number;
   newSubmissionsCount: number;
   latestSubmissions: Array<{ id: string; name: string; company: string; service: string; status: string }>;
@@ -115,6 +123,7 @@ export interface HrSnapshot {
   pendingExceptionsCount: number;
   pendingExceptions: Array<{
     id: string;
+    workerId: string;
     workerName: string;
     type: string;
     date: string;
@@ -128,6 +137,8 @@ export interface HrSnapshot {
     stage: string;
     amount: number;
   }>;
+  holidaysCount?: number;
+  penaltiesCount?: number;
   hrSettings: {
     standardHours: number;
     shiftStartTime: string;
@@ -141,6 +152,8 @@ export interface HrSnapshot {
 
 export interface AdminAiWorkspaceContext {
   role: AdminRole;
+  actorUid?: string;
+  actorEmail?: string;
   pathname: string;
   todayCairoYmd: string;
   cairoTimeLabel: string;
@@ -204,6 +217,7 @@ function buildPolicySummary(settings: HrSettings): string {
 
 export async function loadAdminAiContext(params: {
   role: AdminRole;
+  actorUid?: string;
   actorEmail?: string;
   pathname?: string;
   idToken?: string;
@@ -215,6 +229,7 @@ export async function loadAdminAiContext(params: {
   const todayCairoYmd = cairoYmd(nowMs);
   const cairoTimeLabel = formatCairoTime(nowMs);
   const pathname = (params.pathname || "/admin").slice(0, 120);
+  const cleanActorUid = (params.actorUid || "").trim() || undefined;
   const cleanActorEmail = (params.actorEmail || "").trim().toLowerCase();
 
   const client =
@@ -223,6 +238,8 @@ export async function loadAdminAiContext(params: {
 
   const ctx: AdminAiWorkspaceContext = {
     role: params.role,
+    ...(cleanActorUid ? { actorUid: cleanActorUid } : {}),
+    ...(cleanActorEmail ? { actorEmail: cleanActorEmail } : {}),
     pathname,
     todayCairoYmd,
     cairoTimeLabel,
@@ -264,6 +281,8 @@ export async function loadAdminAiContext(params: {
     approvedOtRes,
     pendingExceptionsRes,
     reimbursementsRes,
+    holidaysRes,
+    penaltiesRes,
     hrSettingsRes,
     activityRes,
   ] = await Promise.allSettled([
@@ -283,6 +302,8 @@ export async function loadAdminAiContext(params: {
       : Promise.resolve([]),
     canHr ? safeQuery("exceptionRequests", [{ field: "status", op: "EQUAL", value: "pending" }]) : Promise.resolve([]),
     canHr ? safeQuery("reimbursements") : Promise.resolve([]),
+    canHr ? safeQuery("holidays") : Promise.resolve([]),
+    canHr ? safeQuery("penalties") : Promise.resolve([]),
     canHr ? safeDoc("settings/hr") : Promise.resolve(null),
     isSuper ? safeQuery("activityLog") : Promise.resolve([]),
   ]);
@@ -464,16 +485,13 @@ export async function loadAdminAiContext(params: {
 
     const pendingApprovalTasks: OpsSnapshot["pendingApprovalTasks"] = [];
     const overdueTasks: OpsSnapshot["overdueTasks"] = [];
+    const openTasksList: NonNullable<OpsSnapshot["openTasksList"]> = [];
     const assignerCountMap = new Map<string, number>();
     let openTasks = 0;
     let inProgressCount = 0;
 
     for (const t of taskDocs) {
       const status = str(t.data.status, "assigned");
-      if (status !== "completed") {
-        openTasks += 1;
-        if (status === "in-progress") inProgressCount += 1;
-      }
       const title = str(t.data.title, "Untitled Task");
       const assignee =
         str(t.data.assignedWorkerName) ||
@@ -483,6 +501,14 @@ export async function loadAdminAiContext(params: {
         assignerCountMap.set(assignedBy, (assignerCountMap.get(assignedBy) ?? 0) + 1);
       }
       const project = str(t.data.projectName, "General");
+
+      if (status !== "completed") {
+        openTasks += 1;
+        if (status === "in-progress") inProgressCount += 1;
+        if (openTasksList.length < 15) {
+          openTasksList.push({ id: t.id, title, status, assignee, assignedBy, project });
+        }
+      }
 
       if (status === "pending-approval" && pendingApprovalTasks.length < 8) {
         pendingApprovalTasks.push({ id: t.id, title, assignee, assignedBy, project });
@@ -538,6 +564,7 @@ export async function loadAdminAiContext(params: {
       openTasks,
       pendingApprovalTasks,
       overdueTasks,
+      openTasksList,
       inProgressCount,
       newSubmissionsCount: newSubs.length,
       latestSubmissions,
@@ -553,6 +580,8 @@ export async function loadAdminAiContext(params: {
     const approvedOtDocs = approvedOtRes.status === "fulfilled" ? approvedOtRes.value : [];
     const pendingExDocs = pendingExceptionsRes.status === "fulfilled" ? pendingExceptionsRes.value : [];
     const reimbDocs = reimbursementsRes.status === "fulfilled" ? reimbursementsRes.value : [];
+    const holidayDocs = holidaysRes.status === "fulfilled" ? holidaysRes.value : [];
+    const penaltyDocs = penaltiesRes.status === "fulfilled" ? penaltiesRes.value : [];
     const hrSettingsDoc = hrSettingsRes.status === "fulfilled" ? hrSettingsRes.value : null;
 
     const hrSettingsMerged: HrSettings = {
@@ -646,6 +675,7 @@ export async function loadAdminAiContext(params: {
       pendingExceptionsCount: pendingExDocs.length,
       pendingExceptions: pendingExDocs.slice(0, 10).map((e) => ({
         id: e.id,
+        workerId: str(e.data.workerId),
         workerName: str(e.data.workerName) || workerNameById.get(str(e.data.workerId)) || "Worker",
         type: str(e.data.type, "exception"),
         date: str(e.data.exceptionDate || e.data.date, todayCairoYmd),
@@ -659,6 +689,8 @@ export async function loadAdminAiContext(params: {
         stage: str(r.data.stage, "review"),
         amount: num(r.data.amount, 0),
       })),
+      holidaysCount: holidayDocs.length,
+      penaltiesCount: penaltyDocs.length,
       hrSettings: {
         standardHours: stdHours,
         shiftStartTime: policyConfigFromSettings(hrSettingsMerged).shiftStartTime,
@@ -744,7 +776,7 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
       lines.push(
         `Pending-Approval Tasks: ${o.pendingApprovalTasks
           .slice(0, 6)
-          .map((t) => `"${t.title}" -> ${t.assignee}${t.assignedBy ? ` (assigned by ${t.assignedBy})` : ""} (${t.project})`)
+          .map((t) => `"${t.title}" -> ${t.assignee}${t.assignedBy ? ` (assigned by ${t.assignedBy})` : ""} (${t.project}) [id:${t.id}]`)
           .join("; ")}`,
       );
     }
@@ -752,9 +784,23 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
       lines.push(
         `Overdue Tasks: ${o.overdueTasks
           .slice(0, 6)
-          .map((t) => `"${t.title}" (${t.assignee}${t.assignedBy ? `, by ${t.assignedBy}` : ""}, due ${t.dueDate})`)
+          .map((t) => `"${t.title}" (${t.assignee}${t.assignedBy ? `, by ${t.assignedBy}` : ""}, due ${t.dueDate}) [id:${t.id}]`)
           .join("; ")}`,
       );
+    }
+    if (o.openTasksList && o.openTasksList.length > 0) {
+      const seenTaskIds = new Set([
+        ...o.pendingApprovalTasks.map((t) => t.id),
+        ...o.overdueTasks.map((t) => t.id),
+      ]);
+      const extraOpen = o.openTasksList.filter((t) => !seenTaskIds.has(t.id)).slice(0, 6);
+      if (extraOpen.length > 0) {
+        lines.push(
+          `Open Tasks: ${extraOpen
+            .map((t) => `"${t.title}" [${t.status}] (${t.assignee}, ${t.project}) [id:${t.id}]`)
+            .join("; ")}`,
+        );
+      }
     }
     if (o.latestSubmissions.length > 0) {
       lines.push(
@@ -780,7 +826,7 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
   if (ctx.hr) {
     const h = ctx.hr;
     lines.push(
-      `[HR] Workers: ${h.approvedWorkersCount} approved, ${h.pendingWorkersCount} pending. Today sessions: ${h.todaySessionsCount}, live online: ${h.liveOnlineWorkers.length}, idle: ${h.idleTodayWorkers.length}, late: ${h.lateTodayWorkers.length}. Pending exceptions: ${h.pendingExceptionsCount}. Pending reimbursements: ${h.pendingReimbursementsCount}.`,
+      `[HR] Workers: ${h.approvedWorkersCount} approved, ${h.pendingWorkersCount} pending. Today sessions: ${h.todaySessionsCount}, live online: ${h.liveOnlineWorkers.length}, idle: ${h.idleTodayWorkers.length}, late: ${h.lateTodayWorkers.length}. Pending exceptions: ${h.pendingExceptionsCount}. Pending reimbursements: ${h.pendingReimbursementsCount}. Holidays: ${h.holidaysCount ?? 0}. Penalties: ${h.penaltiesCount ?? 0}.`,
     );
     if (h.liveOnlineWorkers.length > 0) {
       lines.push(
@@ -797,14 +843,14 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
     }
     if (h.pendingWorkers.length > 0) {
       lines.push(
-        `Pending Workers: ${h.pendingWorkers.slice(0, 6).map((w) => `${w.name} (${w.department})`).join(", ")}`,
+        `Pending Workers: ${h.pendingWorkers.slice(0, 6).map((w) => `${w.name} (${w.department}) [id:${w.id}]`).join(", ")}`,
       );
     }
     if (h.pendingExceptions.length > 0) {
       lines.push(
         `Pending Exceptions: ${h.pendingExceptions
           .slice(0, 8)
-          .map((e) => `${e.workerName}: ${e.type}${e.minutes ? ` ${e.minutes}m` : ""} on ${e.date}`)
+          .map((e) => `${e.workerName}: ${e.type}${e.minutes ? ` ${e.minutes}m` : ""} on ${e.date} [id:${e.id}, workerId:${e.workerId}]`)
           .join("; ")}`,
       );
     }

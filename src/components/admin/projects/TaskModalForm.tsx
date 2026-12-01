@@ -1,10 +1,26 @@
 "use client";
 
+import { getAuth } from "firebase/auth";
 import { toast } from "@/lib/admin/feedback";
 import { useState } from "react";
-import { Project, TaskRow, Worker, parseDate, getAssigneeIds, SubtaskItem, sanitizeSubtask, sanitizeSubtasks } from "./types";
+import {
+  Project,
+  TaskRow,
+  Worker,
+  STATUS_CONFIG,
+  parseDate,
+  getAssigneeIds,
+  getAllowedTaskStatusesForRole,
+  getTaskBriefItems,
+  sanitizeBriefItem,
+  sanitizeBriefItems,
+  sanitizeHttpUrl,
+  type BriefStrategyItem,
+  type SubtaskItem,
+} from "./types";
 import type { WorkspaceAccount } from "@/lib/admin/workspace";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
+import { resolveAdminRole, type AdminRole } from "@/lib/admin/nav";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import LinkifiedText from "@/components/admin/ui/LinkifiedText";
 import RichDescriptionEditor from "@/components/admin/ui/RichDescriptionEditor";
@@ -13,6 +29,7 @@ interface Props {
   initialTask?: TaskRow | null;
   projectId?: string;
   projectName?: string;
+  callerRole?: AdminRole;
   selectableProjects?: Project[];
   selectableAccounts?: WorkspaceAccount[];
   initialAccountId?: string;
@@ -33,6 +50,7 @@ interface Props {
     photo: string;
     workerIds: string[];
     notificationMessage: string;
+    briefItems?: BriefStrategyItem[];
     subtasks?: SubtaskItem[];
     projectId?: string | null;
     accountId?: string | null;
@@ -43,6 +61,7 @@ export default function TaskModalForm({
   initialTask,
   projectId,
   projectName,
+  callerRole,
   selectableProjects,
   selectableAccounts,
   initialAccountId = "",
@@ -54,6 +73,11 @@ export default function TaskModalForm({
   onClose,
   onSubmit,
 }: Props) {
+  const effectiveRole: AdminRole =
+    callerRole ?? resolveAdminRole(getAuth().currentUser?.email) ?? "ops_admin";
+  const isSuper = effectiveRole === "super_admin";
+  const allowedStatuses = getAllowedTaskStatusesForRole(effectiveRole);
+
   const initialStartDate = initialTask?.startDate
     ? (() => {
         const d = parseDate(initialTask.startDate);
@@ -72,6 +96,9 @@ export default function TaskModalForm({
       })()
     : prefillDueDate;
 
+  const safePrefillStatus =
+    !isSuper && prefillStatus === "completed" ? "assigned" : prefillStatus;
+
   const [title, setTitle] = useState(initialTask?.title || "");
   const [description, setDescription] = useState(initialTask?.description || "");
   const [selectedProjectId, setSelectedProjectId] = useState(
@@ -82,7 +109,7 @@ export default function TaskModalForm({
   );
   const [department, setDepartment] = useState(initialTask?.department || "general");
   const [priority, setPriority] = useState(initialTask?.priority || prefillPriority);
-  const [status, setStatus] = useState(initialTask?.status || prefillStatus);
+  const [status, setStatus] = useState(initialTask?.status || safePrefillStatus);
   const [startDate, setStartDate] = useState(initialStartDate);
   const [dueDate, setDueDate] = useState(initialDueDate);
   const [photo, setPhoto] = useState(initialTask?.photo || "");
@@ -90,34 +117,36 @@ export default function TaskModalForm({
     initialTask ? getAssigneeIds(initialTask.assignedTo) : []
   );
   const [notificationMessage, setNotificationMessage] = useState("");
-  const [subtasks, setSubtasks] = useState<SubtaskItem[]>(initialTask?.subtasks || []);
-  const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
-  const [newSubtaskDesc, setNewSubtaskDesc] = useState("");
-  const [newSubtaskLink, setNewSubtaskLink] = useState("");
+  const [briefItems, setBriefItems] = useState<BriefStrategyItem[]>(
+    initialTask ? getTaskBriefItems(initialTask) : [],
+  );
+  const [newBriefTitle, setNewBriefTitle] = useState("");
+  const [newBriefDesc, setNewBriefDesc] = useState("");
+  const [newBriefLink, setNewBriefLink] = useState("");
   const [saving, setSaving] = useState(false);
 
   const approvedWorkers = workers.filter((w) => w.status === "approved");
 
-  const handleAddSubtask = () => {
-    if (!newSubtaskTitle.trim()) return;
-    const item = sanitizeSubtask({
-      title: newSubtaskTitle,
-      description: newSubtaskDesc,
-      link: newSubtaskLink,
-      completed: false,
+  const handleAddBriefItem = () => {
+    if (!newBriefTitle.trim()) return;
+    if (newBriefLink.trim() && !sanitizeHttpUrl(newBriefLink)) {
+      toast.warning("Invalid link URL", { description: "Links must start with http:// or https://" });
+      return;
+    }
+    const item = sanitizeBriefItem({
+      title: newBriefTitle,
+      description: newBriefDesc,
+      link: newBriefLink,
+      createdAt: new Date().toISOString(),
     });
-    setSubtasks((prev) => [...prev, item]);
-    setNewSubtaskTitle("");
-    setNewSubtaskDesc("");
-    setNewSubtaskLink("");
+    setBriefItems((prev) => [...prev, item]);
+    setNewBriefTitle("");
+    setNewBriefDesc("");
+    setNewBriefLink("");
   };
 
-  const handleToggleSubtask = (id: string) => {
-    setSubtasks((prev) => prev.map((s) => (s.id === id ? { ...s, completed: !s.completed } : s)));
-  };
-
-  const handleRemoveSubtask = (id: string) => {
-    setSubtasks((prev) => prev.filter((s) => s.id !== id));
+  const handleRemoveBriefItem = (id: string) => {
+    setBriefItems((prev) => prev.filter((b) => b.id !== id));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -130,21 +159,26 @@ export default function TaskModalForm({
       toast.warning("Assign at least one worker");
       return;
     }
+    if (!isSuper && status === "completed" && initialTask?.status !== "completed") {
+      toast.warning("Only Sherif can mark a task completed");
+      return;
+    }
 
     setSaving(true);
     try {
+      const cleanBrief = sanitizeBriefItems(briefItems);
       await onSubmit({
         title: title.trim(),
         description: description.trim(),
         department,
         priority,
-        status,
+        status: !isSuper && status === "completed" && !initialTask ? "assigned" : status,
         startDate,
         dueDate,
         photo: photo.trim(),
         workerIds,
         notificationMessage: notificationMessage.trim(),
-        subtasks: sanitizeSubtasks(subtasks),
+        briefItems: cleanBrief,
         ...(selectableProjects !== undefined ? { projectId: selectedProjectId || null } : {}),
         ...(selectableAccounts !== undefined ? { accountId: selectedAccountId || null } : {}),
       });
@@ -313,10 +347,16 @@ export default function TaskModalForm({
                 onChange={(e) => setStatus(e.target.value)}
                 className="w-full px-2.5 py-2 bg-white border border-zinc-300 rounded text-xs text-zinc-950 uppercase cursor-pointer"
               >
-                <option value="assigned">Assigned</option>
-                <option value="in-progress">In Progress</option>
-                <option value="pending-approval">Pending Approval</option>
-                <option value="completed">Completed</option>
+                {allowedStatuses.map((st) => (
+                  <option key={st} value={st}>
+                    {STATUS_CONFIG[st]?.label || st}
+                  </option>
+                ))}
+                {!isSuper && initialTask.status === "completed" && (
+                  <option value="completed" disabled>
+                    COMPLETED (SHERIF ONLY)
+                  </option>
+                )}
               </select>
             </div>
           )}
@@ -475,102 +515,95 @@ export default function TaskModalForm({
             />
           </div>
 
-          {/* Subtasks / Checklist Builder */}
+          {/* Brief & Strategy Builder (Replaces Subtasks) */}
           <div className="border border-zinc-200 rounded-lg p-3 bg-zinc-50 space-y-2.5">
             <div className="flex items-center justify-between">
               <label className="block text-[10px] font-bold uppercase text-zinc-600">
-                Checklist &amp; Subtasks ({subtasks.length})
+                🧭 Brief &amp; Strategy ({briefItems.length})
               </label>
               <span className="text-[10px] font-mono text-zinc-400">
-                Title, description &amp; links
+                Title, link &amp; description
               </span>
             </div>
 
             <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-              {subtasks.map((st) => (
-                <div
-                  key={st.id}
-                  className={`p-2 bg-white border border-zinc-200 rounded text-xs flex items-start justify-between gap-2 ${
-                    st.completed ? "bg-zinc-50 opacity-70" : ""
-                  }`}
-                >
-                  <label className="flex items-start gap-2 flex-1 min-w-0 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={st.completed}
-                      onChange={() => handleToggleSubtask(st.id)}
-                      className="accent-emerald-600 w-3.5 h-3.5 mt-0.5 rounded cursor-pointer shrink-0"
-                    />
+              {briefItems.map((item) => {
+                const safeLink = sanitizeHttpUrl(item.link);
+                return (
+                  <div
+                    key={item.id}
+                    className="p-2 bg-white border border-zinc-200 rounded text-xs flex items-start justify-between gap-2"
+                  >
                     <div className="flex-1 min-w-0">
-                      <span className={`font-semibold block truncate ${st.completed ? "line-through text-zinc-400" : "text-zinc-900"}`}>
-                        {st.title}
+                      <span className="font-semibold block truncate text-zinc-900">
+                        {item.title}
                       </span>
-                      {st.description && (
-                        <p className={`text-[11px] whitespace-pre-wrap ${st.completed ? "line-through text-zinc-400" : "text-zinc-500"}`}>
-                          <LinkifiedText text={st.description} />
+                      {item.description && (
+                        <p className="text-[11px] whitespace-pre-wrap text-zinc-500">
+                          <LinkifiedText text={item.description} />
                         </p>
                       )}
-                      {st.link && (
+                      {safeLink && (
                         <a
-                          href={/^https?:\/\//i.test(st.link.trim()) ? st.link.trim() : `https://${st.link.trim()}`}
+                          href={safeLink}
                           target="_blank"
                           rel="noopener noreferrer"
                           onClick={(e) => e.stopPropagation()}
                           className="inline-flex items-center gap-1 text-[10px] text-blue-600 hover:underline mt-0.5 truncate"
                         >
                           <span>🔗</span>
-                          <span className="truncate">{st.link.replace(/^https?:\/\//i, "")}</span>
+                          <span className="truncate">{safeLink.replace(/^https?:\/\//i, "")}</span>
                         </a>
                       )}
                     </div>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveSubtask(st.id)}
-                    className="text-zinc-400 hover:text-red-600 px-1 cursor-pointer text-sm font-bold shrink-0"
-                    title="Remove item"
-                  >
-                    &times;
-                  </button>
-                </div>
-              ))}
-              {subtasks.length === 0 && (
-                <p className="text-xs text-zinc-400 italic py-0.5">No subtasks added yet.</p>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveBriefItem(item.id)}
+                      className="text-zinc-400 hover:text-red-600 px-1 cursor-pointer text-sm font-bold shrink-0"
+                      title="Remove brief item"
+                    >
+                      &times;
+                    </button>
+                  </div>
+                );
+              })}
+              {briefItems.length === 0 && (
+                <p className="text-xs text-zinc-400 italic py-0.5">No Brief &amp; Strategy items added yet.</p>
               )}
             </div>
 
             <div className="bg-white border border-zinc-200 rounded p-2.5 space-y-2">
               <input
                 type="text"
-                value={newSubtaskTitle}
-                onChange={(e) => setNewSubtaskTitle(e.target.value)}
-                placeholder="+ Subtask title (required)..."
+                value={newBriefTitle}
+                onChange={(e) => setNewBriefTitle(e.target.value)}
+                placeholder="+ Brief / Strategy title (required)..."
                 className="w-full text-xs px-2 py-1.5 border border-zinc-300 rounded focus:border-red-600 focus:outline-none"
               />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input
-                  type="text"
-                  value={newSubtaskDesc}
-                  onChange={(e) => setNewSubtaskDesc(e.target.value)}
-                  placeholder="Description / notes (optional)..."
-                  className="text-[11px] px-2 py-1 border border-zinc-200 rounded focus:border-red-600 focus:outline-none text-zinc-700"
+                  type="url"
+                  value={newBriefLink}
+                  onChange={(e) => setNewBriefLink(e.target.value)}
+                  placeholder="https://... (Figma, Drive, Doc link)"
+                  className="text-[11px] px-2 py-1 border border-zinc-200 rounded focus:border-red-600 focus:outline-none text-blue-700"
                 />
                 <input
                   type="text"
-                  value={newSubtaskLink}
-                  onChange={(e) => setNewSubtaskLink(e.target.value)}
-                  placeholder="Link URL (e.g. figma.com/..., optional)"
+                  value={newBriefDesc}
+                  onChange={(e) => setNewBriefDesc(e.target.value)}
+                  placeholder="Description / creative direction..."
                   className="text-[11px] px-2 py-1 border border-zinc-200 rounded focus:border-red-600 focus:outline-none text-zinc-700"
                 />
               </div>
               <div className="flex justify-end pt-0.5">
                 <button
                   type="button"
-                  onClick={handleAddSubtask}
-                  disabled={!newSubtaskTitle.trim()}
+                  onClick={handleAddBriefItem}
+                  disabled={!newBriefTitle.trim()}
                   className="px-2.5 py-1 bg-zinc-900 hover:bg-black text-white text-[11px] font-bold uppercase rounded disabled:opacity-40 cursor-pointer transition-colors"
                 >
-                  + Add Subtask
+                  + Add Brief Item
                 </button>
               </div>
             </div>

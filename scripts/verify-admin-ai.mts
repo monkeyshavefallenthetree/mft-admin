@@ -47,6 +47,9 @@ const adminAiAuth = await import("../src/lib/server/adminAiAuth.ts");
 const adminAiContext = await import("../src/lib/server/adminAiContext.ts");
 const adminAiLocal = await import("../src/lib/server/adminAiLocal.ts");
 const adminAiHandler = await import("../src/lib/server/adminAiHandler.ts");
+const audioTranscribe = await import("../src/lib/server/audioTranscribe.ts");
+const voiceSpeech = await import("../src/lib/admin/voiceSpeech.ts");
+const csvMod = await import("../src/lib/admin/csv.ts");
 const cairoTime = await import("../src/lib/admin/cairoTime.ts");
 const navMod = await import("../src/lib/admin/nav.ts");
 
@@ -1174,6 +1177,498 @@ await test("AdminAiDrawer.tsx supports 1-click single & batch task creation, rea
   const execFnMatch = drawerSrc.match(/async function executeCreateTaskFromDraft[\s\S]*?\n\}/);
   assert.ok(execFnMatch, "executeCreateTaskFromDraft function must exist");
   assert.doesNotMatch(execFnMatch![0], /confirmDialog/, "Task creation must execute in 1 click without double confirm popup");
+});
+
+console.log("\n[7] Round-14 Complete Agent Actions, RBAC, Reports Engine, Egyptian Arabic & Voice STT/TTS");
+
+await test("All 9 agent draft types enforce strict RBAC across super_admin, hr_admin (incl. self-approval block), and ops_admin", async () => {
+  const docsWithSelfHrEx: Record<string, Record<string, unknown>> = {
+    ...SAMPLE_DOCS,
+    "exceptionRequests/ex_hr_self": {
+      workerId: "uid_hr",
+      workerName: "HR Admin",
+      type: "overtime",
+      status: "pending",
+      exceptionDate: "2026-11-26",
+      lateMinutes: 60,
+    },
+  };
+  const mockDb = createMockFirestore(docsWithSelfHrEx);
+
+  const superCtx = await adminAiContext.loadAdminAiContext({
+    role: "super_admin",
+    actorUid: "uid_super",
+    actorEmail: "admin@mft.com",
+    pathname: "/admin",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+  const hrCtx = await adminAiContext.loadAdminAiContext({
+    role: "hr_admin",
+    actorUid: "uid_hr",
+    actorEmail: "hr@mft.com",
+    pathname: "/admin/hr",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+  const doaaCtx = await adminAiContext.loadAdminAiContext({
+    role: "ops_admin",
+    actorUid: "uid_ops_doaa",
+    actorEmail: "doaa@mft.com",
+    pathname: "/admin/workspace",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+
+  // Super Admin gets ALL 9 executable/interactive drafts
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "update_task", action: "approve", taskId: "t1" }, "super_admin", superCtx));
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "create_project", name: "Nile Launch", accountManagerEmails: ["doaa@mft.com", "gloria@mft.com"] }, "super_admin", superCtx));
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "create_workspace_account", name: "Nile Co", ownerEmail: "gloria@mft.com" }, "super_admin", superCtx));
+  const assignAm = adminAiLocal.sanitizeAdminAiDraft({ type: "assign_project_am", projectId: "p1", accountManagerEmails: ["Doaa", "Gloria"] }, "super_admin", superCtx);
+  assert.ok(assignAm && assignAm.type === "assign_project_am");
+  assert.deepEqual(assignAm.accountManagerEmails, ["doaa@mft.com", "gloria@mft.com"]);
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "review_exception", exceptionId: "ex_hr_self", decision: "approved" }, "super_admin", superCtx));
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "review_worker", workerId: "w3", decision: "approved" }, "super_admin", superCtx));
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "generate_report", reportType: "payroll", period: "cycle" }, "super_admin", superCtx));
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "generate_report", reportType: "am_workload" }, "super_admin", superCtx));
+
+  // HR Admin: allowed review_exception on OTHER worker (ex1), STRICTLY BLOCKED on OWN exception (ex_hr_self)!
+  const hrOtherEx = adminAiLocal.sanitizeAdminAiDraft({ type: "review_exception", exceptionId: "ex1", decision: "approved" }, "hr_admin", hrCtx);
+  assert.ok(hrOtherEx && hrOtherEx.type === "review_exception");
+  const hrSelfEx = adminAiLocal.sanitizeAdminAiDraft({ type: "review_exception", exceptionId: "ex_hr_self", decision: "approved" }, "hr_admin", hrCtx);
+  assert.equal(hrSelfEx, null, "hr_admin MUST NEVER self-approve own exception request");
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "review_worker", workerId: "w3", decision: "approved" }, "hr_admin", hrCtx));
+  assert.ok(adminAiLocal.sanitizeAdminAiDraft({ type: "generate_report", reportType: "attendance", period: "month" }, "hr_admin", hrCtx));
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "generate_report", reportType: "projects_tasks" }, "hr_admin", hrCtx), null);
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "create_project", name: "No" }, "hr_admin", hrCtx), null);
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "assign_project_am", projectId: "p1", accountManagerEmails: ["doaa@mft.com"] }, "hr_admin", hrCtx), null);
+
+  // Ops Admin (Doaa): own tasks/projects/accounts locked to doaa@mft.com, foreign task/account/HR reports blocked!
+  // Round-15 Sherif-Only Completion Lock: ops_admin MUST NEVER approve or mark tasks completed!
+  assert.equal(
+    adminAiLocal.sanitizeAdminAiDraft({ type: "update_task", action: "approve", taskId: "t1" }, "ops_admin", doaaCtx),
+    null,
+    "ops_admin MUST be blocked from approving/completing tasks (Sherif-only lock)",
+  );
+  assert.equal(
+    adminAiLocal.sanitizeAdminAiDraft({ type: "update_task", action: "status", status: "completed", taskId: "t1" }, "ops_admin", doaaCtx),
+    null,
+    "ops_admin MUST be blocked from setting status='completed' (Sherif-only lock)",
+  );
+  // ops_admin CAN move own task t1 to 'edit' (AM Edit) or 'pending-approval' (Review by Sherif), NEVER foreign task t3
+  const doaaSendSherif = adminAiLocal.sanitizeAdminAiDraft(
+    { type: "update_task", action: "status", status: "pending-approval", taskId: "t1" },
+    "ops_admin",
+    doaaCtx,
+  );
+  assert.ok(doaaSendSherif && doaaSendSherif.type === "update_task" && doaaSendSherif.status === "pending-approval");
+  const doaaMoveEdit = adminAiLocal.sanitizeAdminAiDraft(
+    { type: "update_task", action: "status", status: "edit", taskId: "t1" },
+    "ops_admin",
+    doaaCtx,
+  );
+  assert.ok(doaaMoveEdit && doaaMoveEdit.type === "update_task" && doaaMoveEdit.status === "edit");
+  assert.equal(
+    adminAiLocal.sanitizeAdminAiDraft({ type: "update_task", action: "status", status: "pending-approval", taskId: "t3" }, "ops_admin", doaaCtx),
+    null,
+    "Doaa must NOT update Gloria's task t3",
+  );
+
+  const doaaProj = adminAiLocal.sanitizeAdminAiDraft({ type: "create_project", name: "Doaa Campaign", accountId: "acc2", accountManagerEmails: ["gloria@mft.com"] }, "ops_admin", doaaCtx);
+  assert.ok(doaaProj && doaaProj.type === "create_project");
+  assert.equal(doaaProj.accountId, undefined, "Foreign accountId acc2 must be stripped for Doaa");
+  assert.deepEqual(doaaProj.accountManagerEmails, ["doaa@mft.com"], "ops_admin project AM must be locked to own email");
+
+  const doaaAcc = adminAiLocal.sanitizeAdminAiDraft({ type: "create_workspace_account", name: "New Client", ownerEmail: "gloria@mft.com" }, "ops_admin", doaaCtx);
+  assert.ok(doaaAcc && doaaAcc.type === "create_workspace_account");
+  assert.equal(doaaAcc.ownerEmail, "doaa@mft.com", "ops_admin workspace account owner MUST be locked to own email");
+
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "assign_project_am", projectId: "p1", accountManagerEmails: ["doaa@mft.com"] }, "ops_admin", doaaCtx), null);
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "review_exception", exceptionId: "ex1", decision: "approved" }, "ops_admin", doaaCtx), null);
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "review_worker", workerId: "w3", decision: "approved" }, "ops_admin", doaaCtx), null);
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "generate_report", reportType: "payroll" }, "ops_admin", doaaCtx), null);
+  assert.equal(adminAiLocal.sanitizeAdminAiDraft({ type: "generate_report", reportType: "attendance" }, "ops_admin", doaaCtx), null);
+
+  const doaaRep = adminAiLocal.sanitizeAdminAiDraft({ type: "generate_report", reportType: "am_workload", filterAmEmail: "gloria@mft.com" }, "ops_admin", doaaCtx);
+  assert.ok(doaaRep && doaaRep.type === "generate_report");
+  assert.equal(doaaRep.filterAmEmail, "doaa@mft.com", "ops_admin report filterAmEmail must lock to own email");
+
+  // ops_admin team reminder: allowed ONLY for individual approved workers with non-penalty type
+  const doaaReminder = adminAiLocal.sanitizeAdminAiDraft(
+    { type: "send_hr_alert", title: "Follow up", message: "Please upload reel", alertType: "schedule", priority: "medium", recipient: "individual", workerIds: ["w1"] },
+    "ops_admin",
+    doaaCtx,
+  );
+  assert.ok(doaaReminder && doaaReminder.type === "send_hr_alert");
+  assert.equal(doaaReminder.recipient, "individual");
+  assert.equal(doaaReminder.alertType, "schedule");
+});
+
+await test("Egyptian Arabic (مصري), Arabic, & English intent parsing covers reports, projects, accounts, AM assignment, approvals & compound plans", async () => {
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const superCtx = await adminAiContext.loadAdminAiContext({
+    role: "super_admin",
+    actorUid: "uid_super",
+    actorEmail: "admin@mft.com",
+    pathname: "/admin",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+
+  // Egyptian Arabic reports
+  const rPayroll = adminAiLocal.runAdminAiLocal("طلعلي تقرير المرتبات للشهر ده", superCtx, { dialect: "ar-EG" });
+  assert.equal(rPayroll.draft?.type, "generate_report");
+  if (rPayroll.draft?.type === "generate_report") {
+    assert.equal(rPayroll.draft.reportType, "payroll");
+    assert.equal(rPayroll.draft.period, "month");
+  }
+
+  const rProj = adminAiLocal.runAdminAiLocal("طلعلي تقرير المشاريع والتاسكات", superCtx, { dialect: "ar-EG" });
+  assert.equal(rProj.draft?.type, "generate_report");
+  if (rProj.draft?.type === "generate_report") assert.equal(rProj.draft.reportType, "projects_tasks");
+
+  const rAm = adminAiLocal.runAdminAiLocal("طلعلي تقرير الاكونت مانجرز", superCtx, { dialect: "ar-EG" });
+  assert.equal(rAm.draft?.type, "generate_report");
+  if (rAm.draft?.type === "generate_report") assert.equal(rAm.draft.reportType, "am_workload");
+
+  // Create project in Egyptian Arabic
+  const cProj = adminAiLocal.runAdminAiLocal("اعملي مشروع جديد باسم Nile Rebrand للعميل Nile Co", superCtx, { dialect: "ar-EG" });
+  assert.equal(cProj.draft?.type, "create_project");
+  if (cProj.draft?.type === "create_project") {
+    assert.equal(cProj.draft.name, "Nile Rebrand");
+  }
+
+  // Create workspace account in Egyptian Arabic
+  const cAcc = adminAiLocal.runAdminAiLocal("ضيف اكونت جديد لـ Solar Egypt بأولوية عالية لدعاء", superCtx, { dialect: "ar-EG" });
+  assert.equal(cAcc.draft?.type, "create_workspace_account");
+  if (cAcc.draft?.type === "create_workspace_account") {
+    assert.equal(cAcc.draft.name, "Solar Egypt");
+    assert.equal(cAcc.draft.priority, "high");
+    assert.equal(cAcc.draft.ownerEmail, "doaa@mft.com");
+  }
+
+  // Assign both AMs to project in Egyptian Arabic
+  const assignBoth = adminAiLocal.runAdminAiLocal("اسند مشروع ARC Launch لدعاء وجلوريا", superCtx, { dialect: "ar-EG" });
+  assert.equal(assignBoth.draft?.type, "assign_project_am");
+  if (assignBoth.draft?.type === "assign_project_am") {
+    assert.equal(assignBoth.draft.projectId, "p1");
+    assert.deepEqual(assignBoth.draft.accountManagerEmails, ["doaa@mft.com", "gloria@mft.com"]);
+  }
+
+  // Approve pending exception, pending worker, & pending task
+  const exApprove = adminAiLocal.runAdminAiLocal("وافق على طلب أوفرتايم Ahmed Ali", superCtx, { dialect: "ar-EG" });
+  assert.equal(exApprove.draft?.type, "review_exception");
+  if (exApprove.draft?.type === "review_exception") {
+    assert.equal(exApprove.draft.exceptionId, "ex1");
+    assert.equal(exApprove.draft.decision, "approved");
+  }
+
+  const wApprove = adminAiLocal.runAdminAiLocal("وافق على الموظف الجديد New Applicant", superCtx, { dialect: "ar-EG" });
+  assert.equal(wApprove.draft?.type, "review_worker");
+  if (wApprove.draft?.type === "review_worker") {
+    assert.equal(wApprove.draft.workerId, "w3");
+    assert.equal(wApprove.draft.decision, "approved");
+  }
+
+  const tApprove = adminAiLocal.runAdminAiLocal("وافق على تاسك Finalize landing page", superCtx, { dialect: "ar-EG" });
+  assert.equal(tApprove.draft?.type, "update_task");
+  if (tApprove.draft?.type === "update_task") {
+    assert.equal(tApprove.draft.taskId, "t1");
+    assert.equal(tApprove.draft.action, "approve");
+  }
+
+  // Compound multi-step prompt: Create Project + 2 Tasks
+  const compound = adminAiLocal.runAdminAiLocal(
+    "Create project Nile Rebrand for Nile Co and create 2 tasks:\n1. Design logo for Mona\n2. Build site for Ahmed",
+    superCtx,
+  );
+  assert.equal(compound.drafts.length, 3, `Expected 3 compound drafts (project + 2 tasks), got ${compound.drafts.length}`);
+  assert.equal(compound.drafts[0].type, "create_project");
+  assert.equal(compound.drafts[1].type, "create_task");
+  assert.equal(compound.drafts[2].type, "create_task");
+
+  // External LLM handler passes dialect="ar-EG" & voiceMode=true into system prompt AND synthesizes report card if LLM forgets JSON
+  const authMock = createAuthMockFetch(ACCOUNTS);
+  let capturedSysPrompt = "";
+  const combinedFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("identitytoolkit.googleapis.com")) return authMock(input, init);
+    if (url.includes("generativelanguage.googleapis.com")) {
+      const body = JSON.parse(String(init?.body || "{}")) as {
+        systemInstruction?: { parts?: Array<{ text?: string }> };
+      };
+      capturedSysPrompt = body.systemInstruction?.parts?.[0]?.text ?? "";
+      return makeJsonResponse(200, {
+        candidates: [{ content: { parts: [{ text: "حاضر! جهزتلك تقرير الحضور تحت." }] } }],
+      });
+    }
+    return makeJsonResponse(500, {});
+  };
+  const handlerRes = await adminAiHandler.handleAdminAiPost(
+    `Bearer ${TOKEN_HR}`,
+    { message: "طلعلي تقرير الحضور للشهر ده", pathname: "/admin/hr", dialect: "ar-EG", voiceMode: true },
+    {
+      fetchImpl: combinedFetch,
+      firestore: mockDb.client,
+      env: { GEMINI_API_KEY: "AIzaSyMockVoiceKey12345" },
+      rateLimiter: new adminAiHandler.AdminAiRateLimiter(),
+      nowMs: NOW_MS,
+    },
+  );
+  assert.equal(handlerRes.status, 200);
+  assert.match(capturedSysPrompt, /Egyptian Arabic/);
+  assert.match(capturedSysPrompt, /VOICE MODE ACTIVE/);
+  const respDraft = handlerRes.body.draft as { type?: string; reportType?: string } | null;
+  assert.equal(respDraft?.type, "generate_report");
+  assert.equal(respDraft?.reportType, "attendance");
+});
+
+await test("audioTranscribe.ts validates MIME/size, shapes Groq Whisper Egyptian prompt, and falls back to Gemini Audio (AIza & AQ.)", async () => {
+  // Validation checks
+  const okWebm = audioTranscribe.validateAudioUpload({ mimeType: "audio/webm;codecs=opus", sizeBytes: 12_000 });
+  assert.equal(okWebm.ok, true);
+  if (okWebm.ok) {
+    assert.equal(okWebm.cleanMime, "audio/webm");
+    assert.equal(okWebm.extension, "webm");
+  }
+  const badMime = audioTranscribe.validateAudioUpload({ mimeType: "image/png", sizeBytes: 5_000 });
+  assert.equal(badMime.ok, false);
+  if (!badMime.ok) assert.equal(badMime.status, 400);
+
+  const tooBig = audioTranscribe.validateAudioUpload({ mimeType: "audio/webm", sizeBytes: 7 * 1024 * 1024 });
+  assert.equal(tooBig.ok, false);
+  if (!tooBig.ok) assert.equal(tooBig.status, 413);
+
+  const emptyBuf = audioTranscribe.validateAudioUpload({ mimeType: "audio/mp4", sizeBytes: 0 });
+  assert.equal(emptyBuf.ok, false);
+
+  // Groq Whisper primary call
+  let sawGroqModel = "";
+  let sawGroqLang = "";
+  let sawGroqPrompt = "";
+  const sampleAudio = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const groqRes = await audioTranscribe.transcribeAudioBuffer(
+    { buffer: sampleAudio, mimeType: "audio/webm;codecs=opus", dialect: "ar-EG" },
+    {
+      env: { GROQ_API_KEY: "gsk_voice_test" },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        assert.equal(url, "https://api.groq.com/openai/v1/audio/transcriptions");
+        const fd = init?.body as FormData;
+        sawGroqModel = String(fd.get("model") || "");
+        sawGroqLang = String(fd.get("language") || "");
+        sawGroqPrompt = String(fd.get("prompt") || "");
+        return makeJsonResponse(200, { text: "عايز اطلع تقرير المرتبات" });
+      },
+    },
+  );
+  assert.equal(groqRes.ok, true);
+  assert.equal(groqRes.provider, "groq");
+  assert.equal(sawGroqModel, "whisper-large-v3-turbo");
+  assert.equal(sawGroqLang, "ar");
+  assert.match(sawGroqPrompt, /تاسك/);
+  assert.equal(groqRes.text, "عايز اطلع تقرير المرتبات");
+
+  // Groq fails (503) -> automatic fallback to Gemini Vertex Express (AQ.) with inlineData
+  let geminiFallbackUrl = "";
+  let geminiInlineMime = "";
+  const fallbackRes = await audioTranscribe.transcribeAudioBuffer(
+    { buffer: sampleAudio, mimeType: "audio/mp4", dialect: "ar-EG" },
+    {
+      env: { GROQ_API_KEY: "gsk_down", GEMINI_API_KEY: "AQ.MockVertexVoiceKey12345" },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("api.groq.com")) return makeJsonResponse(503, { error: "down" });
+        geminiFallbackUrl = url;
+        const parsed = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> }>;
+        };
+        geminiInlineMime = parsed.contents?.[0]?.parts?.[1]?.inlineData?.mimeType ?? "";
+        return makeJsonResponse(200, {
+          candidates: [{ content: { parts: [{ text: "اعملي تاسك جديد لأحمد بكرة" }] } }],
+        });
+      },
+    },
+  );
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.provider, "gemini");
+  assert.ok(geminiFallbackUrl.startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"));
+  assert.equal(geminiInlineMime, "audio/mp4");
+  assert.equal(fallbackRes.text, "اعملي تاسك جديد لأحمد بكرة");
+});
+
+await test("voiceSpeech.ts (sanitizeTextForSpeech, pickBestVoice ar-EG priority, detectDialectFromText), UTF-8 BOM CSV & UI/API wiring", () => {
+  const dirtyMd =
+    "**تمام!** جهزتلك التاسك [id:t123] على [ARC](https://example.com) 🎉\n```mft-actions\n{\"draft\":null}\n```\n- خطوة `1` مهمة";
+  const cleanSpeech = voiceSpeech.sanitizeTextForSpeech(dirtyMd);
+  assert.equal(cleanSpeech.includes("mft-actions"), false);
+  assert.equal(cleanSpeech.includes("https://"), false);
+  assert.equal(cleanSpeech.includes("[id:t123]"), false);
+  assert.equal(cleanSpeech.includes("**"), false);
+  assert.match(cleanSpeech, /تمام/);
+  assert.match(cleanSpeech, /ARC/);
+
+  const voices = [
+    { name: "Google US English", lang: "en-US" },
+    { name: "Microsoft Hamed Online", lang: "ar-SA" },
+    { name: "Microsoft Salma Online (Natural) - Arabic (Egypt)", lang: "ar-EG" },
+  ];
+  assert.equal(voiceSpeech.pickBestVoice(voices, "ar-EG")?.lang, "ar-EG");
+  assert.equal(voiceSpeech.pickBestVoice(voices, "ar-SA")?.lang, "ar-SA");
+  assert.equal(voiceSpeech.pickBestVoice(voices, "en-US")?.lang, "en-US");
+  // Fallback to any ar-* when ar-EG voice is unavailable
+  assert.equal(
+    voiceSpeech.pickBestVoice(voices.filter((v) => v.lang !== "ar-EG"), "ar-EG")?.lang,
+    "ar-SA",
+  );
+
+  assert.equal(voiceSpeech.detectDialectFromText("عايز اطلع تقرير المرتبات بكرة"), "ar-EG");
+  assert.equal(voiceSpeech.detectDialectFromText("يرجى مراجعة جدول الأعمال اليوم"), "ar-SA");
+  assert.equal(voiceSpeech.detectDialectFromText("Generate monthly attendance report"), "en-US");
+
+  // UTF-8 BOM CSV check for Arabic Excel compatibility
+  const csvStr = csvMod.buildCsvContent([
+    ["الاسم", "الساعات"],
+    ["أحمد علي", 40],
+  ]);
+  assert.equal(csvStr.charCodeAt(0), 0xfeff, "CSV MUST start with UTF-8 BOM for Arabic Excel");
+  assert.match(csvStr, /"أحمد علي","40"/);
+
+  // Transcribe API route + AdminAiDrawer + layout + AiActionCards security hygiene checks
+  const transcribeRoute = fs.readFileSync(
+    path.join(rootDir, "src/app/api/ai/admin/transcribe/route.ts"),
+    "utf8",
+  );
+  assert.match(transcribeRoute, /verifyAdminAiRequest/);
+  assert.match(transcribeRoute, /defaultAdminAiRateLimiter/);
+  assert.match(transcribeRoute, /transcribeAudioBuffer/);
+  const preValidateIdx = transcribeRoute.indexOf("validateAudioUpload(");
+  const arrayBufferIdx = transcribeRoute.indexOf("audioField.arrayBuffer()");
+  assert.ok(
+    preValidateIdx > 0 && arrayBufferIdx > 0 && preValidateIdx < arrayBufferIdx,
+    "transcribe route must call validateAudioUpload() before buffering audioField.arrayBuffer()",
+  );
+
+  const drawerSrc = fs.readFileSync(
+    path.join(rootDir, "src/components/admin/AdminAiDrawer.tsx"),
+    "utf8",
+  );
+  assert.doesNotMatch(drawerSrc, /const adminEmail\s*=/, "send_hr_alert must use canonical resolveTaskActor, not raw adminEmail");
+  assert.match(drawerSrc, /mft_admin_ai_v1_/);
+  assert.match(drawerSrc, /export function clearAdminAiHistory/);
+  assert.match(drawerSrc, /AiReportCard/);
+  assert.match(drawerSrc, /AiActionCard/);
+  assert.match(drawerSrc, /\/api\/ai\/admin\/transcribe/);
+  assert.match(drawerSrc, /مصري/);
+  const sendAlertBlock = drawerSrc.slice(
+    drawerSrc.indexOf("const handleConfirmSendAlert"),
+    drawerSrc.indexOf("toast.success(`Alert sent"),
+  );
+  assert.match(
+    sendAlertBlock,
+    /\.\.\.\(isOpsTeamReminder\s*\?\s*\{\s*assignedByName:/,
+    "handleConfirmSendAlert must only stamp assignedByName on ops team reminders, not HR broadcasts",
+  );
+
+  const layoutSrc = fs.readFileSync(
+    path.join(rootDir, "src/app/admin/layout.tsx"),
+    "utf8",
+  );
+  assert.match(layoutSrc, /clearAdminAiHistory/);
+  assert.ok(
+    (layoutSrc.match(/clearAdminAiHistory\(/g) || []).length >= 3,
+    "layout.tsx must call clearAdminAiHistory() across sign-out and unauthorized fallback paths",
+  );
+
+  const actionCardsSrc = fs.readFileSync(
+    path.join(rootDir, "src/components/admin/AiActionCards.tsx"),
+    "utf8",
+  );
+  assert.match(actionCardsSrc, /if\s*\(!canOps\)/, "executeAgentActionDraft must guard ops actions against hr_admin");
+  assert.match(actionCardsSrc, /if\s*\(!canHr\)/, "executeAgentActionDraft must guard HR actions against ops_admin");
+  assert.match(actionCardsSrc, /if\s*\(!isSuper\)/, "executeAgentActionDraft must guard assign_project_am for super_admin");
+  assert.match(actionCardsSrc, /Only Sherif \(Super Admin\) can (?:approve and complete tasks|mark a task completed)\./);
+  assert.match(actionCardsSrc, /approveTaskBySherif/);
+  assert.match(actionCardsSrc, /sendTaskToSherifReview/);
+  assert.match(actionCardsSrc, /returnTaskWithFileEdits/);
+});
+
+console.log("\n[8] Round-15 5-Stage Sherif Workflow AI Alignment (Sherif Lock, AM Edit, Send to Sherif, Brief & Strategy)");
+
+await test("Round-15 AI local parser & sanitizer enforce Sherif-only completion lock, AM Edit / Review by Sherif intents, and XSS-safe briefItems", async () => {
+  const mockDb = createMockFirestore(SAMPLE_DOCS);
+  const doaaCtx = await adminAiContext.loadAdminAiContext({
+    role: "ops_admin",
+    actorUid: "uid_ops_doaa",
+    actorEmail: "doaa@mft.com",
+    pathname: "/admin/workspace",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+  const superCtx = await adminAiContext.loadAdminAiContext({
+    role: "super_admin",
+    actorUid: "uid_super",
+    actorEmail: "admin@mft.com",
+    pathname: "/admin/tasks",
+    firestore: mockDb.client,
+    nowMs: NOW_MS,
+  });
+
+  // (a) ops_admin asking to send task to Sherif -> status: "pending-approval"
+  const sendSherif = adminAiLocal.runAdminAiLocal("Send Finalize landing page to Sherif for review", doaaCtx);
+  assert.ok(sendSherif.draft && sendSherif.draft.type === "update_task");
+  if (sendSherif.draft?.type === "update_task") {
+    assert.equal(sendSherif.draft.taskId, "t1");
+    assert.equal(sendSherif.draft.status, "pending-approval");
+  }
+
+  // (b) ops_admin asking to move task to AM edit -> status: "edit"
+  const moveEdit = adminAiLocal.runAdminAiLocal("Move Finalize landing page to AM edit", doaaCtx);
+  assert.ok(moveEdit.draft && moveEdit.draft.type === "update_task");
+  if (moveEdit.draft?.type === "update_task") {
+    assert.equal(moveEdit.draft.taskId, "t1");
+    assert.equal(moveEdit.draft.status, "edit");
+  }
+
+  // (c) ops_admin asking to approve/complete task -> blocked with clear Sherif explanation (draft === null)
+  const opsTryApprove = adminAiLocal.runAdminAiLocal("Approve task Finalize landing page", doaaCtx);
+  assert.equal(opsTryApprove.draft, null, "ops_admin must NOT get an approve draft from local parser");
+  assert.match(opsTryApprove.reply, /Sherif/i);
+
+  // (d) Sherif rejecting/requesting edits -> targets status: "edit"
+  const sherifReject = adminAiLocal.runAdminAiLocal("Request edits on Finalize landing page", superCtx);
+  assert.ok(sherifReject.draft && sherifReject.draft.type === "update_task");
+  if (sherifReject.draft?.type === "update_task") {
+    assert.equal(sherifReject.draft.action, "reject");
+    assert.equal(sherifReject.draft.status, "edit");
+  }
+
+  // (e) create_task briefItems sanitizes XSS links while preserving safe https links
+  const briefTask = adminAiLocal.sanitizeAdminAiDraft(
+    {
+      type: "create_task",
+      title: "Launch Reels",
+      briefItems: [
+        { title: "Creative Deck", link: "https://figma.com/file/xyz", description: "Brand tone" },
+        { title: "Bad Link", link: "javascript:alert(1)", description: "Unsafe" },
+      ],
+    },
+    "super_admin",
+    superCtx,
+  );
+  assert.ok(briefTask && briefTask.type === "create_task");
+  assert.equal(briefTask.briefItems?.length, 2);
+  assert.equal(briefTask.briefItems![0].link, "https://figma.com/file/xyz");
+  assert.equal(briefTask.briefItems![1].link, undefined, "Unsafe javascript: URL MUST be stripped from briefItems");
+
+  // (f) AdminAiDrawer persists both briefItems & legacy subtasks compatibility + taskStage: "assigned"
+  const drawerSrc = fs.readFileSync(
+    path.join(rootDir, "src/components/admin/AdminAiDrawer.tsx"),
+    "utf8",
+  );
+  assert.match(drawerSrc, /briefItems:\s*cleanBriefItems/);
+  assert.match(drawerSrc, /Brief &amp; Strategy/);
+  assert.match(drawerSrc, /taskStage:\s*"assigned"/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

@@ -128,7 +128,10 @@ export type TaskAlertAction =
   | "updated"
   | "status"
   | "approved"
-  | "rejected";
+  | "rejected"
+  | "submitted_to_edit"
+  | "sent_to_sherif"
+  | "edits_by_sherif";
 
 export interface FormatTaskAssignAlertCopyInput {
   actorName: string;
@@ -147,7 +150,7 @@ export interface TaskAssignAlertCopy {
 
 /**
  * Formats worker in-app alert & Expo/Web Push titles + bodies so the assigning
- * Account Manager / Admin name (`Doaa`, `Gloria`, `Super Admin`) is ALWAYS explicitly visible,
+ * Account Manager / Admin name (`Doaa`, `Gloria`, `Sherif`) is ALWAYS explicitly visible,
  * even when a custom notification message is provided.
  */
 export function formatTaskAssignAlertCopy(
@@ -204,10 +207,43 @@ export function formatTaskAssignAlertCopy(
         pushBody: body,
       };
     }
+    case "submitted_to_edit": {
+      const body = custom
+        ? `${actor} submitted "${title}"${projSuffix} for AM Edit — ${custom}`
+        : `${actor} submitted "${title}"${projSuffix} for AM Edit`;
+      return {
+        alertTitle: `Submitted for AM Edit · ${actor}`,
+        alertMessage: body,
+        pushTitle: `Submitted for AM Edit · ${actor}`,
+        pushBody: body,
+      };
+    }
+    case "sent_to_sherif": {
+      const body = custom
+        ? `${actor} sent "${title}"${projSuffix} to Review by Sherif — ${custom}`
+        : `${actor} sent "${title}"${projSuffix} to Review by Sherif`;
+      return {
+        alertTitle: `Review by Sherif · Sent by ${actor}`,
+        alertMessage: body,
+        pushTitle: `Review by Sherif · Sent by ${actor}`,
+        pushBody: body,
+      };
+    }
+    case "edits_by_sherif": {
+      const body = custom
+        ? `${actor} returned "${title}"${projSuffix} to Edit: ${custom}`
+        : `${actor} returned "${title}"${projSuffix} to Edit with requested changes`;
+      return {
+        alertTitle: `Edits by ${actor}`,
+        alertMessage: body,
+        pushTitle: `Edits by ${actor}`,
+        pushBody: body,
+      };
+    }
     case "approved": {
       const body = custom
-        ? `${actor} approved "${title}"${projSuffix} — ${custom}`
-        : `${actor} approved your task "${title}"${projSuffix}`;
+        ? `${actor} approved & completed "${title}"${projSuffix} — ${custom}`
+        : `${actor} approved & completed "${title}"${projSuffix}`;
       return {
         alertTitle: `Task Approved by ${actor}`,
         alertMessage: body,
@@ -217,12 +253,12 @@ export function formatTaskAssignAlertCopy(
     }
     case "rejected": {
       const body = custom
-        ? `${actor} requested changes on "${title}"${projSuffix}: ${custom}`
-        : `${actor} requested changes on "${title}"${projSuffix}`;
+        ? `${actor} requested edits on "${title}"${projSuffix}: ${custom}`
+        : `${actor} requested edits on "${title}"${projSuffix}`;
       return {
-        alertTitle: `Changes Requested by ${actor}`,
+        alertTitle: `Edits Requested by ${actor}`,
         alertMessage: body,
-        pushTitle: `Changes Requested by ${actor}`,
+        pushTitle: `Edits Requested by ${actor}`,
         pushBody: body,
       };
     }
@@ -345,6 +381,7 @@ function buildCanonicalAdminMaps() {
   }
   const superEntry = byEmail.get("admin@mft.com");
   if (superEntry) {
+    byName.set("sherif", superEntry);
     byName.set("admin", superEntry);
     byName.set("super admin", superEntry);
     byName.set("mft admin", superEntry);

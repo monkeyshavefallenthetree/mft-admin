@@ -29,6 +29,7 @@ interface Props {
   onReleaseProject?: (project: Project) => void;
   onSelectProject: (projectId: string) => void;
   onOpenProjectChat?: (project: Project) => void;
+  onOpenVaultSearch?: () => void;
   onOpenCreateProject: () => void;
   onOpenEditProject: (project: Project) => void;
   onDeleteProject: (projectId: string) => void;
@@ -54,6 +55,7 @@ export default function ProjectsHubView({
   onReleaseProject,
   onSelectProject,
   onOpenProjectChat,
+  onOpenVaultSearch,
   onOpenCreateProject,
   onOpenEditProject,
   onDeleteProject,
@@ -68,7 +70,7 @@ export default function ProjectsHubView({
   const [filterTab, setFilterTab] = useState<"all" | "active" | "needs-approval" | "completed" | "unread">("all");
   const [sortField, setSortField] = useState<SortField>("updated");
   const [sortDir, setSortDir] = useState<"ascending" | "descending">("descending");
-  const [showAnalytics, setShowAnalytics] = useState(true);
+  const [showAnalytics, setShowAnalytics] = useState(false);
 
   const amDirectory = useMemo(() => getAccountManagerDirectory({ includeSuperAdmin: true }), []);
   const cleanCurrentEmail = (currentEmail || "").trim().toLowerCase();
@@ -156,7 +158,7 @@ export default function ProjectsHubView({
       .map((p) => {
         const pTasks = tasks.filter((t) => t.projectId === p.id);
         const completed = pTasks.filter((t) => t.status === "completed").length;
-        const active = pTasks.filter((t) => ["assigned", "in-progress"].includes(t.status)).length;
+        const active = pTasks.filter((t) => ["assigned", "in-progress", "edit"].includes(t.status)).length;
         const review = pTasks.filter((t) => t.status === "pending-approval").length;
         return {
           project: p.name.length > 16 ? p.name.slice(0, 15) + "…" : p.name,
@@ -174,13 +176,15 @@ export default function ProjectsHubView({
   const portfolioStatusSlices: DonutSlice[] = useMemo(() => {
     const completed = tasks.filter((t) => t.status === "completed").length;
     const inProgress = tasks.filter((t) => t.status === "in-progress").length;
+    const edit = tasks.filter((t) => t.status === "edit").length;
     const assigned = tasks.filter((t) => t.status === "assigned").length;
     const review = tasks.filter((t) => t.status === "pending-approval").length;
     return [
       { key: "completed", label: "Completed", value: completed, color: "#10b981" },
-      { key: "in-progress", label: "In Progress", value: inProgress, color: "#3b82f6" },
-      { key: "assigned", label: "Assigned", value: assigned, color: "#6366f1" },
-      { key: "needs-review", label: "Needs Review", value: review, color: "#f59e0b" },
+      { key: "in-progress", label: "In Progress", value: inProgress, color: "#0ea5e9" },
+      { key: "edit", label: "AM Edit", value: edit, color: "#8b5cf6" },
+      { key: "assigned", label: "Assigned", value: assigned, color: "#3b82f6" },
+      { key: "needs-review", label: "Review by Sherif", value: review, color: "#f59e0b" },
     ];
   }, [tasks]);
 
@@ -279,15 +283,11 @@ export default function ProjectsHubView({
       {/* Studio Executive Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-[11px] font-semibold tracking-wide text-zinc-600 shadow-2xs mb-2">
-            <span className="h-1.5 w-1.5 rounded-full bg-red-600" />
-            <span>STUDIO WORKSPACE · PORTFOLIO OPERATIONS</span>
-          </div>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-zinc-950">
             Project Command Center
           </h1>
-          <p className="mt-1 text-xs sm:text-sm text-zinc-500">
-            Manage client rollouts, field operations, directive reviews, and real-time project channels.
+          <p className="mt-0.5 text-xs sm:text-sm text-zinc-500">
+            Client rollouts, directives, real-time channels &amp; Client Data Vault.
           </p>
         </div>
 
@@ -303,6 +303,19 @@ export default function ProjectsHubView({
               <span className="rounded-full bg-amber-600 px-1.5 py-[1px] font-code text-[10px] font-bold text-white">
                 {unassignedProjectsCount} available
               </span>
+            </button>
+          )}
+          {onOpenVaultSearch && (
+            <button
+              type="button"
+              id="btn-smart-vault-search"
+              onClick={onOpenVaultSearch}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-300 bg-cyan-50 px-3.5 py-2.5 text-xs font-semibold text-cyan-900 shadow-2xs transition-colors hover:bg-cyan-100"
+            >
+              <svg className="h-3.5 w-3.5 text-cyan-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+              </svg>
+              <span>Smart Vault Search</span>
             </button>
           )}
           <button
@@ -772,7 +785,7 @@ export default function ProjectsHubView({
             const pTaskCount = pTasks.length;
             const completedCount = pTasks.filter((t) => t.status === "completed").length;
             const pendingApprovalCount = pTasks.filter((t) => t.status === "pending-approval").length;
-            const inProgressCount = pTasks.filter((t) => ["assigned", "in-progress"].includes(t.status)).length;
+            const inProgressCount = pTasks.filter((t) => ["assigned", "in-progress", "edit"].includes(t.status)).length;
             const progressPercent = pTaskCount > 0 ? Math.round((completedCount / pTaskCount) * 100) : 0;
             const unreadCount = unreadByProject.get(p.id) ?? 0;
 

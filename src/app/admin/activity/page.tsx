@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { collection, limit, onSnapshot, orderBy, query, type Timestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { ACTIVITY_COLLECTION, type ActivityAction, type ActivityEntity } from "@/lib/admin/activity";
@@ -149,9 +149,23 @@ export default function ActivityPage() {
   };
 
   const hasFilters = !!(search || entity || actor || range !== "30");
+  const secondaryFilterCount = (entity ? 1 : 0) + (actor ? 1 : 0);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (filtersRef.current && !filtersRef.current.contains(e.target as Node)) {
+        setFiltersOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [filtersOpen]);
 
   return (
-    <div>
+    <div className="space-y-4">
       <PageHeader
         title="Activity log"
         description="A complete audit trail of what admins changed, approved and deleted."
@@ -165,7 +179,7 @@ export default function ActivityPage() {
         }
       />
 
-      <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {[
           ["Actions today", stats.today],
           ["Approvals", stats.approvals],
@@ -179,36 +193,74 @@ export default function ActivityPage() {
         ))}
       </div>
 
-      <div className="ui-card mb-5 flex flex-col gap-3 p-3 md:flex-row md:items-center">
-        <div className="relative flex-1">
+      <div className="ui-card flex flex-wrap items-center gap-2.5 p-3">
+        <div className="relative flex-1 min-w-[200px]">
           <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
             <path strokeLinecap="round" strokeLinejoin="round" d={STATE_ICONS.search} />
           </svg>
           <input id="activity-search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search actions, items, admins…" className="brutal-input pl-9" />
         </div>
-        <select id="activity-entity" value={entity} onChange={(e) => setEntity(e.target.value)} className="brutal-input md:w-44">
-          <option value="">All areas</option>
-          {Object.entries(ENTITY_META).map(([k, m]) => (
-            <option key={k} value={k}>
-              {m.label}
-            </option>
-          ))}
-        </select>
-        <select id="activity-actor" value={actor} onChange={(e) => setActor(e.target.value)} className="brutal-input md:w-52">
-          <option value="">All admins</option>
-          {actors.map((a) => (
-            <option key={a} value={a}>
-              {a}
-            </option>
-          ))}
-        </select>
-        <select id="activity-range" value={range} onChange={(e) => setRange(e.target.value)} className="brutal-input md:w-40">
+        <select id="activity-range" value={range} onChange={(e) => setRange(e.target.value)} className="brutal-input w-40">
           <option value="1">Last 24 hours</option>
           <option value="7">Last 7 days</option>
           <option value="30">Last 30 days</option>
           <option value="90">Last 90 days</option>
           <option value="all">All time</option>
         </select>
+        <div className="relative" ref={filtersRef}>
+          <button
+            type="button"
+            aria-expanded={filtersOpen}
+            onClick={() => setFiltersOpen((v) => !v)}
+            className={`brutal-btn-outline ${secondaryFilterCount > 0 ? "!border-zinc-900 !text-zinc-900" : ""}`}
+          >
+            <span>Filters</span>
+            {secondaryFilterCount > 0 && (
+              <span className="rounded-full bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                {secondaryFilterCount}
+              </span>
+            )}
+            <span className="text-[10px] opacity-60">▾</span>
+          </button>
+          {filtersOpen && (
+            <div className="absolute right-0 top-full z-40 mt-1.5 w-64 space-y-3 rounded-xl border border-zinc-200 bg-white p-3.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Area</label>
+                <select id="activity-entity" value={entity} onChange={(e) => setEntity(e.target.value)} className="brutal-input w-full text-xs">
+                  <option value="">All areas</option>
+                  {Object.entries(ENTITY_META).map(([k, m]) => (
+                    <option key={k} value={k}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Admin</label>
+                <select id="activity-actor" value={actor} onChange={(e) => setActor(e.target.value)} className="brutal-input w-full text-xs">
+                  <option value="">All admins</option>
+                  {actors.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {secondaryFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEntity("");
+                    setActor("");
+                  }}
+                  className="w-full rounded-lg border border-zinc-200 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
+        </div>
         {hasFilters && (
           <button
             type="button"
@@ -218,7 +270,7 @@ export default function ActivityPage() {
               setActor("");
               setRange("30");
             }}
-            className="text-xs font-medium text-zinc-500 hover:text-zinc-900 cursor-pointer"
+            className="text-xs font-semibold text-red-600 hover:underline cursor-pointer"
           >
             Reset
           </button>

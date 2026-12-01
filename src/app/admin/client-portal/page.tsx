@@ -80,33 +80,36 @@ function DonutChart({
   const total = Math.max(1, segments.reduce((acc, s) => acc + s.value, 0));
   const r = 46;
   const circ = 2 * Math.PI * r;
-  let offsetAcc = 0;
+  const arcs = segments.reduce<Array<{ label: string; color: string; dash: number; dashOffset: number }>>(
+    (acc, seg) => {
+      if (seg.value <= 0) return acc;
+      const priorSum = acc.reduce((sum, item) => sum + item.dash, 0);
+      const dash = (seg.value / total) * circ;
+      acc.push({ label: seg.label, color: seg.color, dash, dashOffset: -priorSum });
+      return acc;
+    },
+    [],
+  );
 
   return (
     <div className="flex flex-col sm:flex-row items-center gap-6">
       <div className="relative h-32 w-32 shrink-0">
         <svg viewBox="0 0 112 112" className="h-32 w-32 -rotate-90">
           <circle cx="56" cy="56" r={r} fill="none" stroke="currentColor" strokeWidth="11" className="text-zinc-100" />
-          {segments.map((seg) => {
-            if (seg.value <= 0) return null;
-            const dash = (seg.value / total) * circ;
-            const dashOffset = -(offsetAcc / total) * circ;
-            offsetAcc += seg.value;
-            return (
-              <circle
-                key={seg.label}
-                cx="56"
-                cy="56"
-                r={r}
-                fill="none"
-                stroke={seg.color}
-                strokeWidth="11"
-                strokeDasharray={`${dash} ${circ - dash}`}
-                strokeDashoffset={dashOffset}
-                className="transition-all duration-700"
-              />
-            );
-          })}
+          {arcs.map((arc) => (
+            <circle
+              key={arc.label}
+              cx="56"
+              cy="56"
+              r={r}
+              fill="none"
+              stroke={arc.color}
+              strokeWidth="11"
+              strokeDasharray={`${arc.dash} ${circ - arc.dash}`}
+              strokeDashoffset={arc.dashOffset}
+              className="transition-all duration-700"
+            />
+          ))}
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center">
           <span className="text-xl font-bold tabular-nums text-zinc-900">{centerValue}</span>
@@ -160,6 +163,7 @@ export default function AdminClientPortalPage() {
   const [feedViewMode, setFeedViewMode] = useState<"kanban" | "cards">("kanban");
   const [storyWeekIdx, setStoryWeekIdx] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState("");
+  const [configOpen, setConfigOpen] = useState(false);
 
   // Native <dialog> refs for Post & Milestone Inspector Modals
   const postDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -484,9 +488,10 @@ export default function AdminClientPortalPage() {
               href={`/client?code=${encodeURIComponent(draft.clientCode)}&pin=${encodeURIComponent(draft.accessPin)}`}
               target="_blank"
               rel="noreferrer"
+              title="Open Live Client View"
               className="brutal-btn-outline"
             >
-              معاينة بوابة العميل ↗
+              Client View · معاينة البوابة ↗
             </a>
 
             <button
@@ -631,95 +636,118 @@ export default function AdminClientPortalPage() {
             </div>
           </section>
 
-          <section className="ui-card p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-sm font-semibold text-zinc-900">إعدادات العميل والربط مع Google Sheets</h2>
-                <p className="text-xs text-zinc-500">تحكم في بيانات الدخول أو اسحب أحدث الجداول من Google Sheet</p>
+          <section className="space-y-2.5">
+            <button
+              type="button"
+              aria-expanded={configOpen}
+              onClick={() => setConfigOpen((v) => !v)}
+              className="mft-archive-bar"
+            >
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  إعدادات العميل والربط مع Google Sheets
+                </span>
+                <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-code text-[10px] font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300" dir="ltr">
+                  {draft.clientCode} · PIN {draft.accessPin}
+                </span>
               </div>
-              {draft.id !== "arc" && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const ok = await confirmDialog({
-                      title: `حذف بوابة ${draft.clientName}؟`,
-                      message: "سيتم حذف إعدادات بوابة هذا العميل.",
-                      confirmLabel: "حذف",
-                      tone: "danger",
-                    });
-                    if (!ok) return;
-                    await deleteClientPortalFromFirestore(draft.id, adminEmail);
-                    setSelectedPortalId("arc");
-                  }}
-                  className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 cursor-pointer"
-                >
-                  حذف العميل
-                </button>
-              )}
-            </div>
+              <span className="text-[11px] font-semibold text-zinc-500 shrink-0">
+                {configOpen ? "إخفاء الإعدادات ▴" : "تعديل البيانات والمزامنة ▾"}
+              </span>
+            </button>
 
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-zinc-700 mb-1">اسم العميل</label>
-                <input
-                  type="text"
-                  value={draft.clientName}
-                  onChange={(e) => updateDraft((p) => ({ ...p, clientName: e.target.value }))}
-                  className="brutal-input text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700 mb-1">كود الدخول (Client Code)</label>
-                <input
-                  type="text"
-                  value={draft.clientCode}
-                  onChange={(e) => updateDraft((p) => ({ ...p, clientCode: e.target.value.toUpperCase() }))}
-                  dir="ltr"
-                  className="brutal-input text-xs font-code font-semibold uppercase"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700 mb-1">الرقم السري (PIN)</label>
-                <input
-                  type="text"
-                  value={draft.accessPin}
-                  onChange={(e) => updateDraft((p) => ({ ...p, accessPin: e.target.value }))}
-                  dir="ltr"
-                  className="brutal-input text-xs font-code font-semibold"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700 mb-1">عنوان المشروع</label>
-                <input
-                  type="text"
-                  value={draft.projectTitle}
-                  onChange={(e) => updateDraft((p) => ({ ...p, projectTitle: e.target.value }))}
-                  className="brutal-input text-xs"
-                />
-              </div>
-            </div>
+            {configOpen && (
+              <div className="ui-card p-5 space-y-4 animate-fade-in">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-sm font-semibold text-zinc-900">إعدادات العميل والربط مع Google Sheets</h2>
+                    <p className="text-xs text-zinc-500">تحكم في بيانات الدخول أو اسحب أحدث الجداول من Google Sheet</p>
+                  </div>
+                  {draft.id !== "arc" && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await confirmDialog({
+                          title: `حذف بوابة ${draft.clientName}؟`,
+                          message: "سيتم حذف إعدادات بوابة هذا العميل.",
+                          confirmLabel: "حذف",
+                          tone: "danger",
+                        });
+                        if (!ok) return;
+                        await deleteClientPortalFromFirestore(draft.id, adminEmail);
+                        setSelectedPortalId("arc");
+                      }}
+                      className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 cursor-pointer"
+                    >
+                      حذف العميل
+                    </button>
+                  )}
+                </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-end pt-1">
-              <div className="lg:col-span-2">
-                <label className="block text-xs font-medium text-zinc-700 mb-1">رابط Google Sheet</label>
-                <input
-                  type="url"
-                  value={draft.googleSheetUrl || ""}
-                  onChange={(e) => updateDraft((p) => ({ ...p, googleSheetUrl: e.target.value }))}
-                  placeholder="https://docs.google.com/spreadsheets/d/..."
-                  dir="ltr"
-                  className="brutal-input text-xs font-code"
-                />
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">اسم العميل</label>
+                    <input
+                      type="text"
+                      value={draft.clientName}
+                      onChange={(e) => updateDraft((p) => ({ ...p, clientName: e.target.value }))}
+                      className="brutal-input text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">كود الدخول (Client Code)</label>
+                    <input
+                      type="text"
+                      value={draft.clientCode}
+                      onChange={(e) => updateDraft((p) => ({ ...p, clientCode: e.target.value.toUpperCase() }))}
+                      dir="ltr"
+                      className="brutal-input text-xs font-code font-semibold uppercase"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">الرقم السري (PIN)</label>
+                    <input
+                      type="text"
+                      value={draft.accessPin}
+                      onChange={(e) => updateDraft((p) => ({ ...p, accessPin: e.target.value }))}
+                      dir="ltr"
+                      className="brutal-input text-xs font-code font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">عنوان المشروع</label>
+                    <input
+                      type="text"
+                      value={draft.projectTitle}
+                      onChange={(e) => updateDraft((p) => ({ ...p, projectTitle: e.target.value }))}
+                      className="brutal-input text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-end pt-1">
+                  <div className="lg:col-span-2">
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">رابط Google Sheet</label>
+                    <input
+                      type="url"
+                      value={draft.googleSheetUrl || ""}
+                      onChange={(e) => updateDraft((p) => ({ ...p, googleSheetUrl: e.target.value }))}
+                      placeholder="https://docs.google.com/spreadsheets/d/..."
+                      dir="ltr"
+                      className="brutal-input text-xs font-code"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleImportGoogleSheet()}
+                    disabled={importingSheet}
+                    className="brutal-btn h-10 text-xs"
+                  >
+                    {importingSheet ? "جاري سحب الجداول…" : "سحب ومزامنة من Google Sheet"}
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleImportGoogleSheet()}
-                disabled={importingSheet}
-                className="brutal-btn h-10 text-xs"
-              >
-                {importingSheet ? "جاري سحب الجداول…" : "سحب ومزامنة من Google Sheet"}
-              </button>
-            </div>
+            )}
           </section>
         </div>
       )}

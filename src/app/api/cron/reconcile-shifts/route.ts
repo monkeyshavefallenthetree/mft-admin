@@ -5,6 +5,7 @@ import {
   verifyAdminFirebaseIdToken,
 } from "@/lib/server/firestoreRest";
 import { reconcileActiveShifts } from "@/lib/server/reconcileShifts";
+import { reconcileSherifTaskReminders } from "@/lib/server/taskReviewReminders";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -78,8 +79,26 @@ async function handleReconcile(req: NextRequest) {
     }
 
     const firestore = createFirestoreRestClient(tokenInfo.token);
-    const summary = await reconcileActiveShifts({ firestore });
-    return NextResponse.json({ ...summary, authMode: tokenInfo.authMode });
+    const [summary, taskReviewReminders] = await Promise.all([
+      reconcileActiveShifts({ firestore }),
+      reconcileSherifTaskReminders({ firestore }).catch((err) => ({
+        ok: false,
+        nowMs: Date.now(),
+        scanned: 0,
+        remindersSent: 0,
+        skippedTooRecent: 0,
+        skippedAlreadyDeduped: 0,
+        pushSent: 0,
+        pushFailed: 0,
+        details: [],
+        errors: [err instanceof Error ? err.message : String(err)],
+      })),
+    ]);
+    return NextResponse.json({
+      ...summary,
+      taskReviewReminders,
+      authMode: tokenInfo.authMode,
+    });
   } catch (err) {
     console.error("[cron/reconcile-shifts] error:", err);
     return NextResponse.json(

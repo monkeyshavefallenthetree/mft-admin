@@ -1,14 +1,21 @@
 "use client";
 
 import { useState } from "react";
+import { getAuth } from "firebase/auth";
+import { resolveAdminRole, type AdminRole } from "@/lib/admin/nav";
 import {
   TaskRow,
   Worker,
   STATUS_CONFIG,
   PRIORITY_CONFIG,
+  getAllowedTaskStatusesForRole,
   getAssigneeIds,
+  getTaskBriefItems,
+  getUnresolvedSherifEdits,
+  hasPendingSherifEdits,
   formatSmartDate,
   parseDate,
+  sanitizeSubmissions,
 } from "./types";
 import { stripRichHtml } from "@/components/admin/ui/LinkifiedText";
 import { getTaskAssignerLabel } from "@/lib/admin/taskAttribution";
@@ -18,6 +25,7 @@ interface Props {
   workers: Worker[];
   groupBy: "status" | "priority" | "none";
   unreadTaskIdSet: Set<string>;
+  callerRole?: AdminRole;
   onSelectTask: (task: TaskRow) => void;
   onOpenEditTask: (task: TaskRow) => void;
   onDeleteTask: (taskId: string) => void;
@@ -33,17 +41,22 @@ export default function ProjectListView({
   workers,
   groupBy,
   unreadTaskIdSet,
+  callerRole,
   onSelectTask,
   onOpenEditTask,
   onDeleteTask,
   onApproveTask,
-  onRejectTask,
   onQuickUpdateStatus,
   onQuickUpdatePriority,
   onQuickAddTask,
 }: Props) {
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({ completed: true });
   const [activeDropdown, setActiveDropdown] = useState<{ id: string; type: "status" | "priority" } | null>(null);
+
+  const effectiveRole: AdminRole =
+    callerRole ?? resolveAdminRole(getAuth().currentUser?.email) ?? "ops_admin";
+  const isSuper = effectiveRole === "super_admin";
+  const allowedStatuses = getAllowedTaskStatusesForRole(effectiveRole);
 
   const toggleGroup = (groupKey: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
@@ -55,7 +68,7 @@ export default function ProjectListView({
   const groups: Array<{ key: string; label: string; dot: string; tasks: TaskRow[]; badgeStyle?: string }> = [];
 
   if (groupBy === "status") {
-    const statusKeys = ["assigned", "in-progress", "pending-approval", "completed"];
+    const statusKeys = ["assigned", "in-progress", "edit", "pending-approval", "completed"];
     statusKeys.forEach((k) => {
       const cfg = STATUS_CONFIG[k] || { label: k.toUpperCase(), dot: "#6b7280" };
       const groupTasks = tasks.filter((t) => t.status === k);
@@ -150,18 +163,20 @@ export default function ProjectListView({
 
                 {grp.key === "pending-approval" && grp.tasks.length > 0 && (
                   <span className="px-2 py-0.5 bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-semibold rounded-full">
-                    ⚠️ Needs Review
+                    ⚠️ Review by Sherif
                   </span>
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => onQuickAddTask(groupBy === "status" ? { status: grp.key } : { priority: grp.key })}
-                className="text-xs font-semibold text-zinc-500 hover:text-red-600 transition-colors cursor-pointer flex items-center gap-1"
-              >
-                <span>+ Add Task</span>
-              </button>
+              {!(groupBy === "status" && grp.key === "completed" && !isSuper) && (
+                <button
+                  type="button"
+                  onClick={() => onQuickAddTask(groupBy === "status" ? { status: grp.key } : { priority: grp.key })}
+                  className="text-xs font-semibold text-zinc-500 hover:text-red-600 transition-colors cursor-pointer flex items-center gap-1"
+                >
+                  <span>+ Add Task</span>
+                </button>
+              )}
             </div>
 
             {/* Tasks List */}
@@ -186,6 +201,11 @@ export default function ProjectListView({
                     const smartDate = formatSmartDate(task.dueDate);
                     const hasUnread = unreadTaskIdSet.has(task.id);
                     const isPending = task.status === "pending-approval";
+                    const isEditStage = task.status === "edit";
+                    const hasSherifEdits = hasPendingSherifEdits(task);
+                    const sherifEditsCount = getUnresolvedSherifEdits(task).length;
+                    const briefItemsCount = getTaskBriefItems(task).length;
+                    const submissionsCount = sanitizeSubmissions(task.submissions).length;
                     const isStatusMenuOpen = activeDropdown?.id === task.id && activeDropdown.type === "status";
                     const isPriorityMenuOpen = activeDropdown?.id === task.id && activeDropdown.type === "priority";
 
@@ -194,31 +214,39 @@ export default function ProjectListView({
                         key={task.id}
                         onClick={() => onSelectTask(task)}
                         className={`grid grid-cols-12 gap-3 px-4 py-3 items-center hover:bg-zinc-50/80 transition-colors cursor-pointer group ${
-                          isPending ? "bg-amber-50/25" : ""
+                          hasSherifEdits ? "bg-red-50/25" : isPending ? "bg-amber-50/25" : ""
                         }`}
                       >
                         {/* Task Title & Tags */}
                         <div className="col-span-12 sm:col-span-5 flex items-start gap-2.5 min-w-0">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const nextStatus = task.status === "completed" ? "in-progress" : "completed";
-                              onQuickUpdateStatus(task.id, nextStatus);
-                            }}
-                            title={task.status === "completed" ? "Mark incomplete" : "Mark completed"}
-                            className={`mt-0.5 w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-all cursor-pointer ${
-                              task.status === "completed"
-                                ? "bg-emerald-600 border-emerald-600 text-white"
-                                : "border-zinc-300 hover:border-emerald-600 bg-white"
-                            }`}
-                          >
-                            {task.status === "completed" && (
-                              <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                                <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                              </svg>
-                            )}
-                          </button>
+                          {isSuper ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const nextStatus = task.status === "completed" ? "in-progress" : "completed";
+                                onQuickUpdateStatus(task.id, nextStatus);
+                              }}
+                              title={task.status === "completed" ? "Mark incomplete" : "Approve & mark completed (Sherif)"}
+                              className={`mt-0.5 w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-all cursor-pointer ${
+                                task.status === "completed"
+                                  ? "bg-emerald-600 border-emerald-600 text-white"
+                                  : "border-zinc-300 hover:border-emerald-600 bg-white"
+                              }`}
+                            >
+                              {task.status === "completed" && (
+                                <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                                </svg>
+                              )}
+                            </button>
+                          ) : (
+                            <span
+                              title="Only Sherif can mark a task completed"
+                              className="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: STATUS_CONFIG[task.status]?.dot || "#6b7280" }}
+                            />
+                          )}
 
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-1.5 flex-wrap">
@@ -231,6 +259,12 @@ export default function ProjectListView({
                               >
                                 {task.title}
                               </span>
+
+                              {hasSherifEdits && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.2 bg-red-50 border border-red-300 text-red-700 rounded-md">
+                                  ✏️ Edits by Sherif{sherifEditsCount > 0 ? ` (${sherifEditsCount})` : ""}
+                                </span>
+                              )}
 
                               {task.department && (
                                 <span className="text-[10px] font-medium capitalize px-1.5 py-0.2 bg-zinc-100 border border-zinc-200/80 text-zinc-600 rounded-md">
@@ -253,16 +287,21 @@ export default function ProjectListView({
                                 </span>
                               )}
 
-                              {Array.isArray(task.subtasks) && task.subtasks.length > 0 && (
+                              {briefItemsCount > 0 && (
                                 <span
-                                  title="Checklist / Subtasks progress"
-                                  className={`font-code text-[10px] px-1.5 py-0.2 rounded-md border font-semibold ${
-                                    task.subtasks.every((s) => Boolean(s?.completed))
-                                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                                      : "bg-zinc-100 text-zinc-700 border-zinc-200"
-                                  }`}
+                                  title="Brief & Strategy items"
+                                  className="font-code text-[10px] px-1.5 py-0.2 rounded-md border font-semibold bg-zinc-100 text-zinc-700 border-zinc-200"
                                 >
-                                  ☑ {task.subtasks.filter((s) => Boolean(s?.completed)).length}/{task.subtasks.length}
+                                  🧭 {briefItemsCount}
+                                </span>
+                              )}
+
+                              {submissionsCount > 0 && (
+                                <span
+                                  title="Submitted deliverables"
+                                  className="font-code text-[10px] px-1.5 py-0.2 rounded-md border font-semibold bg-sky-50 text-sky-700 border-sky-200"
+                                >
+                                  📦 {submissionsCount}
                                 </span>
                               )}
 
@@ -379,7 +418,7 @@ export default function ProjectListView({
 
                         {/* Status / Quick Actions */}
                         <div className="col-span-8 sm:col-span-2 flex items-center justify-end gap-1.5 relative">
-                          {isPending ? (
+                          {isPending && isSuper ? (
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"
@@ -387,25 +426,42 @@ export default function ProjectListView({
                                   e.stopPropagation();
                                   onApproveTask(task);
                                 }}
-                                title="Approve Directive"
+                                title="Approve & mark completed (Sherif)"
                                 className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold rounded-lg cursor-pointer shadow-2xs"
                               >
-                                ✓ Approve
+                                ✓ Complete
                               </button>
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  onRejectTask(task);
+                                  onSelectTask(task);
                                 }}
-                                title="Reject with feedback"
+                                title="Open task to return with Edits by Sherif"
                                 className="px-2 py-1 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 text-[10px] font-semibold rounded-lg cursor-pointer"
                               >
-                                ✕
+                                ✏️
                               </button>
                             </div>
+                          ) : isPending && !isSuper ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                              ⏳ Sherif Review
+                            </span>
                           ) : (
-                            <div className="relative">
+                            <div className="flex items-center gap-1 relative">
+                              {isEditStage && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onQuickUpdateStatus(task.id, "pending-approval");
+                                  }}
+                                  title="Send to Review by Sherif"
+                                  className="px-2 py-0.5 bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-semibold rounded-md cursor-pointer"
+                                >
+                                  → Sherif
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -422,8 +478,8 @@ export default function ProjectListView({
                               </button>
 
                               {isStatusMenuOpen && (
-                                <div className="absolute right-0 top-7 z-50 bg-white border border-zinc-200 shadow-lg rounded-xl py-1 w-40 text-left animate-scale-in">
-                                  {["assigned", "in-progress", "pending-approval", "completed"].map((st) => (
+                                <div className="absolute right-0 top-7 z-50 bg-white border border-zinc-200 shadow-lg rounded-xl py-1 w-44 text-left animate-scale-in">
+                                  {allowedStatuses.map((st) => (
                                     <button
                                       key={st}
                                       type="button"
@@ -482,16 +538,18 @@ export default function ProjectListView({
                 )}
 
                 {/* Inline Quick Add Button Row */}
-                <div className="px-4 py-2.5 bg-zinc-50/40 hover:bg-zinc-50 border-t border-zinc-100 rounded-b-2xl transition-colors">
-                  <button
-                    type="button"
-                    onClick={() => onQuickAddTask(groupBy === "status" ? { status: grp.key } : { priority: grp.key })}
-                    className="w-full text-left text-xs text-zinc-500 hover:text-red-600 font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <span>+</span>
-                    <span>Add directive to {grp.label}...</span>
-                  </button>
-                </div>
+                {!(groupBy === "status" && grp.key === "completed" && !isSuper) && (
+                  <div className="px-4 py-2.5 bg-zinc-50/40 hover:bg-zinc-50 border-t border-zinc-100 rounded-b-2xl transition-colors">
+                    <button
+                      type="button"
+                      onClick={() => onQuickAddTask(groupBy === "status" ? { status: grp.key } : { priority: grp.key })}
+                      className="w-full text-left text-xs text-zinc-500 hover:text-red-600 font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>+</span>
+                      <span>Add directive to {grp.label}...</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

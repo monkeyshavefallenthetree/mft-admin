@@ -334,7 +334,7 @@ export async function callAiGateway(
   const env = deps.env ?? process.env;
   const fetchImpl = deps.fetchImpl ?? fetch;
   const timeoutMs = deps.timeoutMs ?? 14_000;
-  const maxTokens = Math.min(1_100, Math.max(128, input.maxTokens ?? 1_050));
+  const maxTokens = Math.min(1_600, Math.max(128, input.maxTokens ?? 1_200));
   const temperature =
     typeof input.temperature === "number" && input.temperature > 0 && input.temperature <= 1.2
       ? input.temperature

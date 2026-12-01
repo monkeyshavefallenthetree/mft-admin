@@ -474,12 +474,12 @@ service cloud.firestore {
         );
       }
 
-      // Workers may move tasks across assigned / in-progress / pending-approval, but only
-      // Work/Super admins can mark a task "completed" (unless it was already completed).
+      // Workers may move tasks across assigned / in-progress / edit / pending-approval,
+      // while ONLY Sherif (Super Admin) can transition any task to "completed".
       function validWorkerTaskStatus() {
         let nextStatus = request.resource.data.get('status', '');
         let prevStatus = resource.data.get('status', '');
-        return nextStatus in ['assigned', 'in-progress', 'pending-approval']
+        return nextStatus in ['assigned', 'in-progress', 'edit', 'pending-approval']
           || nextStatus == prevStatus;
       }
 
@@ -487,6 +487,7 @@ service cloud.firestore {
       allow create: if isSuperAdmin()
         || (
           isOpsAdmin()
+          && request.resource.data.get('status', 'assigned') in ['assigned', 'in-progress', 'edit', 'pending-approval']
           && request.resource.data.get('createdBy', '') == request.auth.uid
           && lowerStr(request.resource.data, 'createdByEmail') == authEmail()
           && request.resource.data.get('assignedBy', '') == request.auth.uid
@@ -515,6 +516,10 @@ service cloud.firestore {
       allow update: if isSuperAdmin()
         || (
           isOpsAdmin()
+          && (
+            request.resource.data.get('status', '') in ['assigned', 'in-progress', 'edit', 'pending-approval']
+            || request.resource.data.get('status', '') == resource.data.get('status', '')
+          )
           && lowerStr(request.resource.data, 'createdByEmail') == lowerStr(resource.data, 'createdByEmail')
           && (
             request.resource.data.get('accountId', null) == resource.data.get('accountId', null)
@@ -548,9 +553,10 @@ service cloud.firestore {
                'assignedTo', 'assignedWorkerName', 'assignedWorkerIds',
                'assignedBy', 'assignedByEmail', 'assignedByName', 'assignedByRole',
                'assignedAt', 'assignmentHistory',
-               'startDate', 'dueDate', 'photo', 'subtasks', 'projectId', 'projectName',
-               'accountId', 'accountName',
-               'startedAt', 'submittedForApprovalAt', 'updatedAt'
+               'startDate', 'dueDate', 'photo', 'subtasks', 'briefItems', 'submissions', 'edits',
+               'projectId', 'projectName', 'accountId', 'accountName',
+               'startedAt', 'finishedAt', 'finishedByName', 'finishedByUid',
+               'submittedForEditAt', 'submittedForApprovalAt', 'updatedAt'
              ])
           && (
             !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -665,6 +671,44 @@ service cloud.firestore {
         allow update, delete: if isSuperAdmin()
           || (isOpsAdmin() && exists(/databases/$(database)/documents/projects/$(id)) && isOwnedProject(get(/databases/$(database)/documents/projects/$(id)).data));
       }
+
+      match /vaultItems/{itemId} {
+        function isVaultWriter() {
+          return isAdmin() || (
+            isSignedIn()
+            && exists(/databases/$(database)/documents/workers/$(request.auth.uid))
+            && get(/databases/$(database)/documents/workers/$(request.auth.uid)).data.get('status', '') == 'approved'
+          );
+        }
+
+        allow read: if isSignedIn();
+        allow create: if isVaultWriter()
+          && nonEmptyString(request.resource.data, 'title')
+          && nonEmptyString(request.resource.data, 'url')
+          && request.resource.data.get('url', '').matches('^https?://.*')
+          && request.resource.data.get('projectId', '') == id
+          && request.resource.data.get('createdByUid', '') == request.auth.uid
+          && lowerStr(request.resource.data, 'createdByEmail') == authEmail()
+          && request.resource.data.get('updatedByUid', '') == request.auth.uid
+          && lowerStr(request.resource.data, 'updatedByEmail') == authEmail();
+        allow update: if isVaultWriter()
+          && nonEmptyString(request.resource.data, 'title')
+          && nonEmptyString(request.resource.data, 'url')
+          && request.resource.data.get('url', '').matches('^https?://.*')
+          && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
+          && request.resource.data.get('createdByUid', '') == resource.data.get('createdByUid', '')
+          && lowerStr(request.resource.data, 'createdByEmail') == lowerStr(resource.data, 'createdByEmail')
+          && request.resource.data.get('updatedByUid', '') == request.auth.uid
+          && lowerStr(request.resource.data, 'updatedByEmail') == authEmail();
+        allow delete: if isSuperAdmin()
+          || isOpsAdmin()
+          || (isVaultWriter() && resource.data.get('createdByUid', '') == request.auth.uid);
+      }
+    }
+
+    // Collection-group read for global Smart Vault Search (`collectionGroup(db, "vaultItems")`)
+    match /{path=**}/vaultItems/{itemId} {
+      allow read: if isSignedIn();
     }
 
     // ── Account Manager Workspaces (Work & Clients) ─────────────────────────

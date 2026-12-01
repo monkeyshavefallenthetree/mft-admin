@@ -1,6 +1,8 @@
 "use client";
 
 import { useMemo } from "react";
+import { getAuth } from "firebase/auth";
+import { resolveAdminRole, type AdminRole } from "@/lib/admin/nav";
 import {
   Project,
   TaskRow,
@@ -15,6 +17,7 @@ interface Props {
   project: Project;
   tasks: TaskRow[];
   workers: Worker[];
+  callerRole?: AdminRole;
   onSelectTask: (task: TaskRow) => void;
   onApproveTask: (task: TaskRow) => void;
   onRejectTask: (task: TaskRow) => void;
@@ -24,11 +27,15 @@ interface Props {
 export default function ProjectOverviewView({
   tasks,
   workers,
+  callerRole,
   onSelectTask,
   onApproveTask,
-  onRejectTask,
   onOpenCreateTask,
 }: Props) {
+  const effectiveRole: AdminRole =
+    callerRole ?? resolveAdminRole(getAuth().currentUser?.email) ?? "ops_admin";
+  const isSuper = effectiveRole === "super_admin";
+
   const workerMap = useMemo(() => {
     const map = new Map<string, Worker>();
     workers.forEach((w) => map.set(w.id, w));
@@ -37,7 +44,7 @@ export default function ProjectOverviewView({
 
   const totalTasks = tasks.length;
   const completedTasks = tasks.filter((t) => t.status === "completed");
-  const inProgressTasks = tasks.filter((t) => ["assigned", "in-progress"].includes(t.status));
+  const inProgressTasks = tasks.filter((t) => ["assigned", "in-progress", "edit"].includes(t.status));
   const pendingTasks = tasks.filter((t) => t.status === "pending-approval");
 
   const progressPercent = totalTasks > 0 ? Math.round((completedTasks.length / totalTasks) * 100) : 0;
@@ -83,9 +90,10 @@ export default function ProjectOverviewView({
   const statusSlices = useMemo(
     () => [
       { key: "completed", label: "Completed", value: completedTasks.length, color: "#10b981" },
-      { key: "in-progress", label: "In Progress", value: tasks.filter((t) => t.status === "in-progress").length, color: "#3b82f6" },
-      { key: "assigned", label: "Assigned", value: tasks.filter((t) => t.status === "assigned").length, color: "#6366f1" },
-      { key: "review", label: "Needs Review", value: pendingTasks.length, color: "#f59e0b" },
+      { key: "in-progress", label: "In Progress", value: tasks.filter((t) => t.status === "in-progress").length, color: "#0ea5e9" },
+      { key: "edit", label: "AM Edit", value: tasks.filter((t) => t.status === "edit").length, color: "#8b5cf6" },
+      { key: "assigned", label: "Assigned", value: tasks.filter((t) => t.status === "assigned").length, color: "#3b82f6" },
+      { key: "review", label: "Review by Sherif", value: pendingTasks.length, color: "#f59e0b" },
     ],
     [tasks, completedTasks.length, pendingTasks.length]
   );
@@ -207,10 +215,12 @@ export default function ProjectOverviewView({
               </span>
               <div>
                 <h3 className="text-sm font-bold text-amber-950">
-                  Pending Approval Directives ({pendingTasks.length})
+                  Review by Sherif ({pendingTasks.length})
                 </h3>
                 <p className="text-xs text-amber-800/80">
-                  Workers submitted completion proof awaiting your sign-off
+                  {isSuper
+                    ? "Tasks awaiting Sherif's final approval or file-specific edits"
+                    : "Tasks submitted to Sherif for final approval"}
                 </p>
               </div>
             </div>
@@ -251,26 +261,34 @@ export default function ProjectOverviewView({
                   </div>
 
                   <div className="mt-3.5 pt-2.5 border-t border-zinc-100 flex items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onApproveTask(t);
-                      }}
-                      className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
-                    >
-                      ✓ Approve
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRejectTask(t);
-                      }}
-                      className="px-3 py-1 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 text-xs font-semibold rounded-lg cursor-pointer transition-colors"
-                    >
-                      ✕ Request Changes
-                    </button>
+                    {isSuper ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onApproveTask(t);
+                          }}
+                          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
+                        >
+                          ✓ Accept &amp; Complete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectTask(t);
+                          }}
+                          className="px-3 py-1 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 text-xs font-semibold rounded-lg cursor-pointer transition-colors"
+                        >
+                          ✏️ Edits by Sherif
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-[11px] font-semibold text-amber-800">
+                        ⏳ Waiting for Sherif&apos;s Review
+                      </span>
+                    )}
                   </div>
                 </div>
               );

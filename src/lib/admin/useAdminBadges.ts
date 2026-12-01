@@ -541,7 +541,7 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
       for (const t of latestTasksSnapDocs) {
         if (taskOwnedByAm(t)) {
           ownedTaskIds.add(t.id);
-          if (t.status === "pending-approval") {
+          if (t.status === "edit") {
             pendingApprovalsCount += 1;
             if (pendingSummary.length < 5) {
               pendingSummary.push({

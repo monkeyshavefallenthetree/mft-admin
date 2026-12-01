@@ -297,7 +297,7 @@ export default function AdminSubmissionsPage() {
   const tabs = [{ key: "", label: "All", count: counts.all }, ...STATUSES.map((s) => ({ key: s.key, label: s.label, count: counts[s.key] ?? 0 }))];
 
   return (
-    <div className="pb-24">
+    <div className="space-y-4 pb-24">
       <PageHeader
         title="Client submissions"
         description="Inbound leads and meeting requests from the website."
@@ -311,17 +311,18 @@ export default function AdminSubmissionsPage() {
       <div className="grid gap-4 lg:grid-cols-[minmax(0,420px)_minmax(0,1fr)]">
         {/* ── Inbox list ── */}
         <section className={`ui-card flex flex-col overflow-hidden lg:max-h-[calc(100vh-11rem)] ${active ? "hidden lg:flex" : "flex"}`}>
-          <div className="flex gap-1 overflow-x-auto border-b border-zinc-100 px-2 pt-2">
+          <div role="tablist" aria-label="Submission status filter" className="flex gap-1 overflow-x-auto border-b border-zinc-100 px-2 pt-2">
             {tabs.map((t) => (
               <button
                 key={t.key || "all"}
                 type="button"
+                role="tab"
+                aria-selected={statusFilter === t.key}
                 onClick={() => setStatusFilter(t.key)}
-                className={`relative flex shrink-0 items-center gap-1.5 px-2.5 pb-2.5 pt-1.5 text-xs font-medium transition-colors cursor-pointer ${statusFilter === t.key ? "text-zinc-900" : "text-zinc-500 hover:text-zinc-800"}`}
+                className={`mft-tab-btn relative flex shrink-0 items-center gap-1.5 px-2.5 pb-2.5 pt-1.5 text-xs font-medium transition-colors cursor-pointer ${statusFilter === t.key ? "text-zinc-900" : "text-zinc-500 hover:text-zinc-800"}`}
               >
                 {t.label}
                 <span className={`rounded-full px-1.5 text-[10px] font-semibold ${statusFilter === t.key ? "bg-zinc-900 text-white" : "bg-zinc-100 text-zinc-500"}`}>{t.count}</span>
-                {statusFilter === t.key && <span className="absolute inset-x-1.5 -bottom-px h-0.5 rounded-full bg-red-600" />}
               </button>
             ))}
           </div>

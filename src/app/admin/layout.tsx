@@ -6,7 +6,7 @@ import { auth } from "@/lib/firebase";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import CommandPalette from "@/components/admin/CommandPalette";
-import AdminAiDrawer from "@/components/admin/AdminAiDrawer";
+import AdminAiDrawer, { clearAdminAiHistory } from "@/components/admin/AdminAiDrawer";
 import NotificationCenter, {
   type NotificationAlertRow,
 } from "@/components/admin/NotificationCenter";
@@ -17,6 +17,7 @@ import {
   FILTERED_LINKS,
   NAVIGATE_EVENT,
   findNavItem,
+  formatAdminDisplayName,
   getAdminRoleMeta,
   getNavGroupsForRole,
   isPathAllowedForRole,
@@ -36,7 +37,7 @@ import { isSoundEnabled, playAdminSound, setSoundEnabled } from "@/lib/admin/sou
 import { FeedbackHost, confirmDialog, toast } from "@/lib/admin/feedback";
 import { useTheme, type ThemePref } from "@/lib/admin/theme";
 import { logActivity } from "@/lib/admin/activity";
-import { URL_SYNC_EVENT } from "@/lib/admin/useUrlState";
+import { dispatchUrlSync } from "@/lib/admin/useUrlState";
 
 function Icon({ d, className = "h-[18px] w-[18px]" }: { d: string; className?: string }) {
   return (
@@ -86,13 +87,28 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   const [desktopOn, setDesktopOn] = useState(false);
   const [soundOn, setSoundOn] = useState(true);
   const [iosNeedsInstall, setIosNeedsInstall] = useState(false);
-  const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(true);
+
+  const dismissPushBanner = () => {
+    setPushBannerDismissed(true);
+    try {
+      localStorage.setItem("mft.admin.pushBannerSnoozeUntil", String(Date.now() + 7 * 86_400_000));
+    } catch {
+      /* ignore storage errors */
+    }
+  };
 
   useEffect(() => {
     const id = window.setTimeout(() => {
       setDesktopOn(desktopNotifyEnabled());
       setSoundOn(isSoundEnabled());
       setCollapsed(localStorage.getItem("mft.sidebar.collapsed") === "1");
+      try {
+        const snoozeUntil = Number(localStorage.getItem("mft.admin.pushBannerSnoozeUntil") || "0");
+        setPushBannerDismissed(Number.isFinite(snoozeUntil) && snoozeUntil > Date.now());
+      } catch {
+        setPushBannerDismissed(false);
+      }
       const ua = window.navigator.userAgent || "";
       const isIOS =
         /iPad|iPhone|iPod/.test(ua) ||
@@ -112,6 +128,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     let active = true;
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       if (!firebaseUser) {
+        clearAdminAiHistory();
         if (active) {
           setUser(null);
           setLoading(false);
@@ -125,6 +142,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           const resolvedRole = resolveAdminRole(firebaseUser.email, tokenResult.claims);
           if (!active) return;
           if (!resolvedRole) {
+            clearAdminAiHistory();
             await signOut(auth).catch(() => {});
             if (!active) return;
             setUser(null);
@@ -140,6 +158,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           });
           setLoading(false);
         } catch {
+          clearAdminAiHistory();
           await signOut(auth).catch(() => {});
           if (!active) return;
           setUser(null);
@@ -201,8 +220,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       return;
     }
     const samePage = target.pathname === window.location.pathname;
+    if (samePage) {
+      window.history.replaceState(window.history.state, "", target.pathname + target.search + target.hash);
+      dispatchUrlSync(target.search);
+    }
     router.push(resolved);
-    if (samePage) window.setTimeout(() => window.dispatchEvent(new Event(URL_SYNC_EVENT)), 60);
+    if (samePage) {
+      window.setTimeout(() => dispatchUrlSync(target.search), 80);
+      window.setTimeout(() => dispatchUrlSync(target.search), 220);
+    }
   };
 
   useEffect(() => {
@@ -217,8 +243,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         return;
       }
       const samePage = target.pathname === window.location.pathname;
+      if (samePage) {
+        window.history.replaceState(window.history.state, "", target.pathname + target.search + target.hash);
+        dispatchUrlSync(target.search);
+      }
       router.push(resolved);
-      if (samePage) window.setTimeout(() => window.dispatchEvent(new Event(URL_SYNC_EVENT)), 60);
+      if (samePage) {
+        window.setTimeout(() => dispatchUrlSync(target.search), 80);
+        window.setTimeout(() => dispatchUrlSync(target.search), 220);
+      }
     };
     window.addEventListener(NAVIGATE_EVENT, onNav);
     return () => window.removeEventListener(NAVIGATE_EVENT, onNav);
@@ -299,6 +332,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     });
     if (ok) {
       await logActivity({ action: "signed-out", entity: "auth", label: user?.email ?? "admin" });
+      clearAdminAiHistory();
       await signOut(auth);
       router.replace("/admin/login");
     }
@@ -343,10 +377,10 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       {
         key: "approvals",
         count: badges.pendingApprovals,
-        label: "Task approvals waiting",
+        label: role === "ops_admin" ? "Tasks in AM Edit" : "Review by Sherif waiting",
         href:
           role === "ops_admin"
-            ? "/admin/workspace?tab=tasks&status=pending-approval"
+            ? "/admin/workspace?tab=tasks&status=edit"
             : FILTERED_LINKS.pendingApprovals,
         tone: "amber",
         icon: "M5 13l4 4L19 7",
@@ -444,7 +478,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     );
   };
 
-  const initials = (user?.email || "A").slice(0, 2).toUpperCase();
+  const adminDisplayName = formatAdminDisplayName(user?.email, user?.displayName);
+  const initials = adminDisplayName.slice(0, 2).toUpperCase();
 
   return (
     /* ── Linear / Attio Obsidian App Frame ── */
@@ -653,35 +688,6 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             </div>
           </div>
 
-          {/* Quick Studio Shortcuts (Super Admin only) */}
-          {role === "super_admin" && (
-            <div className="hidden items-center gap-1.5 lg:flex">
-              <Link
-                href="/admin/client-portal"
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all ${
-                  pathname.startsWith("/admin/client-portal")
-                    ? "border-red-200 bg-red-50 text-red-700"
-                    : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50"
-                }`}
-              >
-                <Icon d={ICONS.clientPortal} className="h-3.5 w-3.5 text-red-600" />
-                <span>Client Rollout Studio</span>
-              </Link>
-              <Link
-                href="/client"
-                target="_blank"
-                className="inline-flex items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-semibold text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-                title="Open external Client Portal view"
-              >
-                <span>Client View</span>
-                <Icon
-                  d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"
-                  className="h-3 w-3"
-                />
-              </Link>
-            </div>
-          )}
-
           {/* Persistent Staff Shift Timer — STRICTLY gated to HR Admin & Account Managers (NEVER Super Admin) */}
           {user && (user.role === "hr_admin" || user.role === "ops_admin") && user.email && (
             <StaffShiftManager
@@ -710,31 +716,22 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             </kbd>
           </button>
 
-          {/* Live Sync Status Pill */}
-          <span
-            className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 font-code text-[10px] font-semibold uppercase tracking-wider sm:flex ${
-              online
-                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                : "border-amber-200 bg-amber-50 text-amber-700"
-            }`}
-            title={
-              online
-                ? "Receiving real-time Firestore telemetry"
-                : "You're offline — changes will sync when reconnected"
-            }
-          >
-            <span className="relative flex h-2 w-2">
-              {online && (
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-              )}
-              <span
-                className={`relative inline-flex h-2 w-2 rounded-full ${
-                  online ? "bg-emerald-500" : "bg-amber-500"
-                }`}
-              />
+          {/* Quiet Live Sync Indicator (expands to warning pill only when offline) */}
+          {online ? (
+            <span
+              className="hidden h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/20 sm:inline-block"
+              title="Connected · Receiving real-time Firestore updates"
+              aria-label="Online"
+            />
+          ) : (
+            <span
+              className="hidden items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 font-code text-[10px] font-semibold uppercase tracking-wider text-amber-700 sm:flex"
+              title="You're offline — changes will sync when reconnected"
+            >
+              <span className="h-2 w-2 rounded-full bg-amber-500" />
+              Offline
             </span>
-            {online ? "Live" : "Offline"}
-          </span>
+          )}
 
           <button
             type="button"
@@ -778,27 +775,6 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             }}
           />
 
-          {/* Quick Theme Toggle */}
-          <button
-            type="button"
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-            className="rounded-xl border border-zinc-200/80 bg-white p-2 text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 cursor-pointer"
-            title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-            aria-label="Toggle theme"
-          >
-            {theme === "dark" ? (
-              <Icon
-                d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"
-                className="h-4.5 w-4.5"
-              />
-            ) : (
-              <Icon
-                d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"
-                className="h-4.5 w-4.5"
-              />
-            )}
-          </button>
-
           {/* User Profile Menu */}
           <div className="relative" ref={userRef}>
             <button
@@ -811,7 +787,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                 {initials}
               </span>
               <span className="hidden max-w-[110px] truncate text-xs font-semibold text-zinc-700 sm:block">
-                {user?.email?.split("@")[0] ?? "Admin"}
+                {adminDisplayName}
               </span>
               <Icon d="M19 9l-7 7-7-7" className="hidden h-3.5 w-3.5 text-zinc-400 sm:block" />
             </button>
@@ -899,79 +875,48 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         </header>
 
         {!pushBannerDismissed && (iosNeedsInstall || !desktopOn) && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-red-200 bg-gradient-to-r from-red-50 via-white to-red-50 px-4 py-2.5 text-xs text-zinc-800 md:px-6">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-red-600 text-xs text-white shadow-xs">
-                <Icon
-                  d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
-                  className="h-3.5 w-3.5"
-                />
-              </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-zinc-50/90 px-4 py-1.5 text-[11.5px] text-zinc-700 md:px-6 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-300">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-red-500" />
               {iosNeedsInstall ? (
-                <p className="font-medium leading-snug text-zinc-800">
-                  <strong className="font-bold text-red-700">iPhone / iPad Lock-Screen Push:</strong>{" "}
-                  Tap <strong className="font-semibold">Share</strong> →{" "}
-                  <strong className="font-semibold">Add to Home Screen</strong>, then open MFT Admin
-                  from your Home Screen to enable lock-screen alerts.
+                <p className="truncate">
+                  <strong className="font-semibold text-zinc-900 dark:text-white">iOS Push:</strong>{" "}
+                  Tap <strong>Share</strong> → <strong>Add to Home Screen</strong> to receive lock-screen alerts.
                 </p>
               ) : (
-                <p className="font-medium leading-snug text-zinc-800">
-                  <strong className="font-bold text-red-700">
-                    Lock-Screen &amp; Background Alerts:
-                  </strong>{" "}
-                  Enable push notifications on this device to receive real-time alerts for{" "}
-                  {roleMeta.label} even when your phone screen is locked.
+                <p className="truncate">
+                  <strong className="font-semibold text-zinc-900 dark:text-white">Background Push:</strong>{" "}
+                  Enable device notifications for real-time {roleMeta.label} alerts.
                 </p>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center gap-1.5">
               {!iosNeedsInstall && (
-                <>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const next = await setDesktopNotify(true);
-                      setDesktopOn(next);
-                      if (next) {
-                        toast.success("Lock-Screen Push Enabled!", {
-                          description:
-                            "You will now receive background & lock-screen notifications on this device.",
-                        });
-                      } else {
-                        toast.error("Permission denied", {
-                          description: "Please allow notifications in your browser/phone settings.",
-                        });
-                      }
-                    }}
-                    className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white shadow-xs transition-colors hover:bg-red-700 cursor-pointer"
-                  >
-                    Enable Lock-Screen Push
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      toast.info("Lock your phone screen now", {
-                        description: "Sending test lock-screen push alert in 4 seconds...",
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const next = await setDesktopNotify(true);
+                    setDesktopOn(next);
+                    if (next) {
+                      dismissPushBanner();
+                      toast.success("Lock-Screen Push Enabled!");
+                    } else {
+                      toast.error("Permission denied", {
+                        description: "Please allow notifications in your browser/phone settings.",
                       });
-                      const ok = await testAdminLockScreenPush();
-                      setDesktopOn(desktopNotifyEnabled());
-                      if (!ok) {
-                        toast.warning("Enable push alerts first", {
-                          description: "Allow notifications in your browser/phone settings.",
-                        });
-                      }
-                    }}
-                    className="rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-100 cursor-pointer"
-                  >
-                    Test (4s)
-                  </button>
-                </>
+                    }
+                  }}
+                  className="rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-600 cursor-pointer dark:bg-zinc-100 dark:text-zinc-950"
+                >
+                  Enable Push
+                </button>
               )}
               <button
                 type="button"
-                onClick={() => setPushBannerDismissed(true)}
-                aria-label="Dismiss banner"
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 cursor-pointer"
+                onClick={dismissPushBanner}
+                aria-label="Snooze push notice for 7 days"
+                title="Dismiss for 7 days"
+                className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-zinc-200/70 hover:text-zinc-700 cursor-pointer"
               >
                 ✕
               </button>
@@ -1013,25 +958,6 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         onToggleSidebar={toggleCollapsed}
         onOpenAi={() => setAiOpen(true)}
       />
-      {!aiOpen && (
-        <button
-          type="button"
-          id="floating-super-ai"
-          onClick={() => setAiOpen(true)}
-          aria-label="Open MFT Super AI Assistant"
-          title="Open MFT Super AI Assistant (Ctrl/Cmd+J)"
-          className="mft-no-print fixed bottom-5 right-5 z-30 inline-flex items-center gap-2 rounded-full border border-red-500/40 bg-zinc-950/95 px-4 py-2.5 text-xs font-bold text-white shadow-xl shadow-zinc-950/30 ring-1 ring-white/10 backdrop-blur-md transition-all hover:scale-[1.03] hover:border-red-500 hover:bg-red-600 cursor-pointer"
-        >
-          <Icon
-            d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z"
-            className="h-4 w-4 text-red-400"
-          />
-          <span>Super AI</span>
-          <kbd className="hidden rounded bg-white/15 px-1.5 py-0.5 font-code text-[9px] font-semibold text-zinc-200 sm:inline">
-            ⌘J
-          </kbd>
-        </button>
-      )}
 
       <AdminAiDrawer
         open={aiOpen}

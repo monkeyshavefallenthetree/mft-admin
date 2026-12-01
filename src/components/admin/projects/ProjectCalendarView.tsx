@@ -170,6 +170,7 @@ export default function ProjectCalendarView({
               new Date().getDate() === cell.date.getDate();
 
             const hasPending = cell.dayTasks.some((t) => t.status === "pending-approval");
+            const hasEdit = cell.dayTasks.some((t) => t.status === "edit");
             const hasUrgent = cell.dayTasks.some((t) => t.priority === "urgent");
 
             return (
@@ -206,6 +207,8 @@ export default function ProjectCalendarView({
                           ? "bg-red-600 text-white"
                           : hasPending
                           ? "bg-amber-500 text-white"
+                          : hasEdit
+                          ? "bg-violet-500 text-white"
                           : "bg-zinc-100 text-zinc-700"
                       }`}
                     >
@@ -227,6 +230,8 @@ export default function ProjectCalendarView({
                           ? "bg-emerald-50 text-emerald-700 border-emerald-200 line-through"
                           : t.status === "pending-approval"
                           ? "bg-amber-50 text-amber-800 border-amber-200"
+                          : t.status === "edit"
+                          ? "bg-violet-50 text-violet-800 border-violet-200"
                           : t.priority === "urgent"
                           ? "bg-red-50 text-red-800 border-red-200"
                           : "bg-zinc-100/80 text-zinc-800 border-zinc-200/80"

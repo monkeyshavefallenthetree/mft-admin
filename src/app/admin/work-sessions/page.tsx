@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { collection, onSnapshot, Timestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { downloadCsv } from "@/lib/admin/csv";
@@ -358,7 +358,20 @@ export default function AdminWorkSessionsPage() {
     toast.success(`Exported ${filtered.length} sessions`);
   };
 
-  const [showAnalytics, setShowAnalytics] = useState(true);
+  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (filtersRef.current && !filtersRef.current.contains(e.target as Node)) {
+        setFiltersOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [filtersOpen]);
 
   const dailyHoursTrend = useMemo(() => {
     const map = new Map<string, { date: string; Hours: number; Overtime: number }>();
@@ -399,10 +412,15 @@ export default function AdminWorkSessionsPage() {
   }, [filtered, hrSettings]);
 
   const hasFilters = !!(workerFilter || departmentFilter || dateFrom || dateTo || statusFilter);
+  const activeFilterCount =
+    (workerFilter ? 1 : 0) +
+    (departmentFilter ? 1 : 0) +
+    (statusFilter ? 1 : 0) +
+    (dateFrom || dateTo ? 1 : 0);
   const pageItems = filtered.slice(0, effectivePage * PAGE_SIZE);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <PageHeader
         title="Work Sessions & Shift Telemetry"
         description="Real-time clock-in / clock-out logs, 2-hour station verification, overtime, and punctuality analytics."
@@ -497,82 +515,132 @@ export default function AdminWorkSessionsPage() {
         </div>
       )}
 
-      {/* Filters */}
-      <div className="ui-card space-y-3 p-3.5">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
-          <div className="flex flex-wrap gap-1 rounded-xl border border-zinc-200 bg-zinc-100/80 p-0.5">
-            {QUICK.map((q) => (
-              <button
-                key={q.key || "all"}
-                type="button"
-                onClick={() => applyQuick(q.key)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${activeQuick === q.key ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-500 hover:text-zinc-800"}`}
-              >
-                {q.label}
-              </button>
-            ))}
-          </div>
-          <div className="flex items-center gap-2">
-            <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="brutal-input w-40 font-code text-xs" aria-label="From date" />
-            <span className="text-xs text-zinc-400">to</span>
-            <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="brutal-input w-40 font-code text-xs" aria-label="To date" />
-          </div>
-          <div className="flex gap-1 rounded-xl border border-zinc-200 bg-zinc-100/80 p-0.5 lg:ml-auto">
-            {[
-              ["sessions", "Sessions Log"],
-              ["totals", "Per Worker Totals"],
-            ].map(([k, l]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setViewType(k)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${viewType === k ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-500 hover:text-zinc-800"}`}
-              >
-                {l}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className="flex flex-col gap-2 md:flex-row md:items-center">
-          <select value={workerFilter} onChange={(e) => setWorkerFilter(e.target.value)} aria-label="Filter by worker" className="brutal-input md:w-56 text-xs">
-            <option value="">All workers &amp; staff</option>
-            {workerFilterOptions.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <select value={departmentFilter} onChange={(e) => setDepartmentFilter(e.target.value)} aria-label="Filter by department" className="brutal-input md:w-44 text-xs">
-            <option value="">All departments</option>
-            {DEPARTMENTS.map((d) => (
-              <option key={d.value} value={d.value}>
-                {d.label}
-              </option>
-            ))}
-          </select>
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by session status" className="brutal-input md:w-48 text-xs">
-            <option value="">Any status</option>
-            <option value="active">Active (2h Verified)</option>
-            <option value="idle">Idle / Missed Check-in</option>
-            <option value="late">Late arrivals</option>
-            <option value="overtime">Overtime (&gt;8h)</option>
-          </select>
-          {hasFilters && (
+      {/* Single-Row Executive Filter Bar */}
+      <div className="ui-card flex flex-wrap items-center gap-2.5 p-3">
+        <div className="flex flex-wrap gap-1 rounded-xl border border-zinc-200 bg-zinc-100/80 p-0.5">
+          {QUICK.map((q) => (
             <button
+              key={q.key || "all"}
               type="button"
-              onClick={() => {
-                setWorkerFilter("");
-                setDepartmentFilter("");
-                setDateFrom("");
-                setDateTo("");
-                setStatusFilter("");
-              }}
-              className="px-2 text-xs font-semibold text-red-600 hover:underline cursor-pointer"
+              onClick={() => applyQuick(q.key)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${activeQuick === q.key ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-500 hover:text-zinc-800"}`}
             >
-              Reset filters
+              {q.label}
             </button>
+          ))}
+        </div>
+
+        <div className="relative" ref={filtersRef}>
+          <button
+            type="button"
+            aria-expanded={filtersOpen}
+            onClick={() => setFiltersOpen((v) => !v)}
+            className={`brutal-btn-outline ${activeFilterCount > 0 ? "!border-zinc-900 !text-zinc-900" : ""}`}
+          >
+            <span>Filters</span>
+            {activeFilterCount > 0 && (
+              <span className="rounded-full bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                {activeFilterCount}
+              </span>
+            )}
+            <span className="text-[10px] opacity-60">▾</span>
+          </button>
+          {filtersOpen && (
+            <div className="absolute left-0 top-full z-40 mt-1.5 w-80 space-y-3 rounded-xl border border-zinc-200 bg-white p-3.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Custom Date Range</label>
+                <div className="flex items-center gap-1.5">
+                  <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="brutal-input flex-1 font-code text-xs" aria-label="From date" />
+                  <span className="text-[11px] text-zinc-400">–</span>
+                  <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="brutal-input flex-1 font-code text-xs" aria-label="To date" />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Worker &amp; Staff</label>
+                <select value={workerFilter} onChange={(e) => setWorkerFilter(e.target.value)} aria-label="Filter by worker" className="brutal-input w-full text-xs">
+                  <option value="">All workers &amp; staff</option>
+                  {workerFilterOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Department</label>
+                  <select value={departmentFilter} onChange={(e) => setDepartmentFilter(e.target.value)} aria-label="Filter by department" className="brutal-input w-full text-xs">
+                    <option value="">All</option>
+                    {DEPARTMENTS.map((d) => (
+                      <option key={d.value} value={d.value}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-zinc-500">Status</label>
+                  <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by session status" className="brutal-input w-full text-xs">
+                    <option value="">Any status</option>
+                    <option value="active">Active (2h OK)</option>
+                    <option value="idle">Idle / Missed</option>
+                    <option value="late">Late arrivals</option>
+                    <option value="overtime">Overtime (&gt;8h)</option>
+                  </select>
+                </div>
+              </div>
+              <p className="border-t border-zinc-100 pt-2 text-[10.5px] leading-relaxed text-zinc-400 dark:border-zinc-800">
+                Work starts 10:00 · Late 11:00–12:00 (−0.25d) · Very late 12:00+ (−0.5d) · OT &gt; 8h
+              </p>
+              {hasFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkerFilter("");
+                    setDepartmentFilter("");
+                    setDateFrom("");
+                    setDateTo("");
+                    setStatusFilter("");
+                  }}
+                  className="w-full rounded-lg border border-zinc-200 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                >
+                  Reset all filters
+                </button>
+              )}
+            </div>
           )}
-          <p className="text-[11px] text-zinc-400 md:ml-auto">Work starts 10:00 · Late 11:00–12:00 (−0.25 day) · Very late 12:00+ (−0.5 day) · OT over 8h</p>
+        </div>
+
+        {hasFilters && (
+          <button
+            type="button"
+            onClick={() => {
+              setWorkerFilter("");
+              setDepartmentFilter("");
+              setDateFrom("");
+              setDateTo("");
+              setStatusFilter("");
+            }}
+            className="px-2 text-xs font-semibold text-red-600 hover:underline cursor-pointer"
+          >
+            Reset
+          </button>
+        )}
+
+        <div className="flex gap-1 rounded-xl border border-zinc-200 bg-zinc-100/80 p-0.5 ml-auto">
+          {[
+            ["sessions", "Sessions Log"],
+            ["totals", "Per Worker Totals"],
+          ].map(([k, l]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setViewType(k)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${viewType === k ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-500 hover:text-zinc-800"}`}
+            >
+              {l}
+            </button>
+          ))}
         </div>
       </div>
 
