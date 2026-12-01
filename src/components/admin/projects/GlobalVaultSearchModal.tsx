@@ -137,7 +137,16 @@ export default function GlobalVaultSearchModal({
 
   return (
     <ModalPortal onClose={onClose}>
-      <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Global Smart Vault Search"
+        className="fixed inset-0 z-[120] flex items-center justify-center overflow-y-auto bg-zinc-950/55 p-4 backdrop-blur-xs animate-fade-in"
+        onMouseDown={(ev) => {
+          if (ev.target === ev.currentTarget) onClose();
+        }}
+      >
+        <div className="my-auto flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl animate-scale-in dark:border-zinc-800 dark:bg-zinc-950">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-4 dark:border-zinc-800">
           <div>
@@ -455,6 +464,7 @@ export default function GlobalVaultSearchModal({
             )}
           </div>
         )}
+        </div>
       </div>
     </ModalPortal>
   );

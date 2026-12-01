@@ -1820,6 +1820,47 @@ await test("firestore.rules enforces vaultItems collection-group read, isVaultWr
   assert.match(fs.readFileSync(path.join(rootDir, "src/components/admin/CommandPalette.tsx"), "utf8"), /Search Client Vault/);
 });
 
+await test("All <ModalPortal> wrappers in projects/ & workspace/ supply a viewport fixed inset-0 overlay (prevents off-screen modals)", () => {
+  const dirs = [
+    path.join(rootDir, "src/components/admin/projects"),
+    path.join(rootDir, "src/components/admin/workspace"),
+  ];
+  const checked: string[] = [];
+  for (const dir of dirs) {
+    for (const entry of fs.readdirSync(dir)) {
+      if (!entry.endsWith(".tsx")) continue;
+      const fullPath = path.join(dir, entry);
+      const src = fs.readFileSync(fullPath, "utf8");
+      const portalMatches = [...src.matchAll(/<ModalPortal\b[^>]*>([\s\S]{0,600})/g)];
+      for (const m of portalMatches) {
+        checked.push(entry);
+        const snippet = m[1];
+        assert.match(
+          snippet,
+          /\bfixed\s+inset-0\b/,
+          `${entry} renders <ModalPortal> without a "fixed inset-0" viewport overlay — modal would mount off-screen below document.body`,
+        );
+      }
+    }
+  }
+  assert.ok(checked.includes("ProjectClientVaultView.tsx"), "ProjectClientVaultView.tsx must be checked");
+  assert.ok(checked.includes("GlobalVaultSearchModal.tsx"), "GlobalVaultSearchModal.tsx must be checked");
+  assert.ok(checked.length >= 8, `Expected at least 8 ModalPortal usages across projects/ & workspace/, found ${checked.length}`);
+
+  // Vault modals specifically enforce dialog ARIA semantics and backdrop dismissal
+  for (const rel of [
+    "src/components/admin/projects/ProjectClientVaultView.tsx",
+    "src/components/admin/projects/GlobalVaultSearchModal.tsx",
+  ]) {
+    const src = fs.readFileSync(path.join(rootDir, rel), "utf8");
+    const portalBlock = src.match(/<ModalPortal\b[^>]*>([\s\S]{0,600})/);
+    assert.ok(portalBlock, `${rel} must use <ModalPortal>`);
+    assert.match(portalBlock![1], /role="dialog"/, `${rel} modal backdrop must declare role="dialog"`);
+    assert.match(portalBlock![1], /aria-modal="true"/, `${rel} modal backdrop must declare aria-modal="true"`);
+    assert.match(portalBlock![1], /onMouseDown=/, `${rel} modal backdrop must support click-outside dismissal`);
+  }
+});
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   console.log("Failed:\n - " + failures.join("\n - "));

@@ -975,7 +975,16 @@ export default function ProjectClientVaultView({
       {/* Add / Edit Link Modal */}
       {modalOpen && (
         <ModalPortal onClose={() => !saving && setModalOpen(false)}>
-          <div className="w-full max-w-lg rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-950">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingItem ? "Edit Client Data Link" : "Add Client Data Link"}
+            className="fixed inset-0 z-[120] flex items-center justify-center overflow-y-auto bg-zinc-950/55 p-4 backdrop-blur-xs animate-fade-in"
+            onMouseDown={(ev) => {
+              if (ev.target === ev.currentTarget && !saving) setModalOpen(false);
+            }}
+          >
+            <div className="my-auto w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl animate-scale-in dark:border-zinc-800 dark:bg-zinc-950">
             <div className="flex items-center justify-between gap-2 border-b border-zinc-100 pb-3 dark:border-zinc-800">
               <div>
                 <h3 className="text-base font-bold text-zinc-950 dark:text-white">
@@ -1182,6 +1191,7 @@ export default function ProjectClientVaultView({
                 </button>
               </div>
             </form>
+            </div>
           </div>
         </ModalPortal>
       )}
