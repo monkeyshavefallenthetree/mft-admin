@@ -11,7 +11,7 @@ import type {
   AdminAiStatusResponse,
 } from "@/lib/admin/adminAiTypes";
 import {
-  callAiGateway,
+  callAiGatewayWithTools,
   extractMftActionsBlock,
   getActiveProviderHint,
   getConfiguredAiProviders,
@@ -23,13 +23,20 @@ import {
   type AdminAiWorkspaceContext,
 } from "@/lib/server/adminAiContext";
 import {
+  createAdminAiToolExecutor,
+  getAdminAiToolDefinitions,
+} from "@/lib/server/adminAiTools";
+import {
   buildAdminSystemPrompt,
   parseAgentDraftsFromPrompt,
   runAdminAiLocal,
   sanitizeAdminAiActions,
   sanitizeAdminAiDrafts,
 } from "@/lib/server/adminAiLocal";
-import type { ServerFirestoreClient } from "@/lib/server/firestoreRest";
+import {
+  createFirestoreRestClient,
+  type ServerFirestoreClient,
+} from "@/lib/server/firestoreRest";
 
 const MAX_MESSAGE_CHARS = 2_000;
 const MAX_HISTORY_TURNS = 12;
@@ -192,29 +199,39 @@ export async function handleAdminAiPost(
       : undefined;
   const voiceMode = bodyObj.voiceMode === true;
 
+  const firestoreClient =
+    deps.firestore ??
+    (authRes.idToken ? createFirestoreRestClient(authRes.idToken, deps.fetchImpl ?? fetch) : null);
+
   const ctx: AdminAiWorkspaceContext = await loadAdminAiContext({
     role: authRes.role,
     actorUid: authRes.uid,
     actorEmail: authRes.email,
     pathname,
     idToken: authRes.idToken,
-    firestore: deps.firestore,
+    firestore: firestoreClient ?? undefined,
     nowMs,
     fetchImpl: deps.fetchImpl,
   });
 
-  const serializedContext = serializeAdminContext(ctx, 6_200);
+  const serializedContext = serializeAdminContext(ctx, 5_500);
   const systemPrompt = buildAdminSystemPrompt(authRes.role, serializedContext, { dialect, voiceMode });
 
   const providers = getConfiguredAiProviders(deps.env);
   const anyExternalConfigured = providers.some((p) => p.configured);
 
-  const gatewayRes = await callAiGateway(
+  const tools = getAdminAiToolDefinitions(authRes.role);
+  const executeTool = createAdminAiToolExecutor(ctx, firestoreClient);
+
+  const gatewayRes = await callAiGatewayWithTools(
     {
       systemPrompt,
       messages: [...history, { role: "user", content: message }],
-      maxTokens: 1_500,
-      temperature: 0.3,
+      tools,
+      executeTool,
+      maxToolRounds: 3,
+      maxTokens: 2_048,
+      temperature: 0.25,
     },
     {
       fetchImpl: deps.fetchImpl,

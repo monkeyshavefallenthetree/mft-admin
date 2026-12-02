@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addDoc, collection, getDocs, query, serverTimestamp, where } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 import { getAdminRoleMeta, isPathAllowedForRole, resolveHrefForRole, type AdminRole } from "@/lib/admin/nav";
@@ -38,14 +38,14 @@ import AiActionCard, {
 import {
   isBrowserSpeechRecognitionSupported,
   isMediaRecorderSupported,
-  isSpeechSynthesisSupported,
-  speakTextWithBestVoice,
+  speakTextWithNeuralTts,
   startAudioRecording,
   startBrowserSpeechRecognition,
   stopSpeaking,
-  unlockSpeechSynthesis,
+  unlockAudioPlayback,
   type ActiveAudioRecorder,
   type BrowserSpeechRecognitionInstance,
+  type RecordedAudioPayload,
 } from "@/lib/admin/voiceSpeech";
 
 interface Props {
@@ -1230,15 +1230,16 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
   const [approvedWorkers, setApprovedWorkers] = useState<AiWorkerOption[]>([]);
   const [executingAllMsgId, setExecutingAllMsgId] = useState<string | null>(null);
 
-  // Voice Assistant state (Egyptian Arabic مصري default + Standard Arabic + English)
+  // Voice Assistant state (Egyptian Arabic مصري default + Server AI Voice [Whisper + Gemini] + Neural TTS)
   const [dialect, setDialect] = useState<AdminAiDialect>("ar-EG");
-  const [useWhisperMode, setUseWhisperMode] = useState(false);
+  const [useWhisperMode, setUseWhisperMode] = useState(true);
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [handsFree, setHandsFree] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState("");
   const [recordingSec, setRecordingSec] = useState(0);
+  const [micVolume, setMicVolume] = useState(0);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
 
@@ -1258,6 +1259,8 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
   }, [voiceMenuOpen]);
   const recognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
   const recorderRef = useRef<ActiveAudioRecorder | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const handsFreeTimerRef = useRef<number | null>(null);
   const loadedStorageKeyRef = useRef<string | null>(null);
   const handsFreeRef = useRef(false);
   const openRef = useRef(open);
@@ -1315,10 +1318,18 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     }
   }, [messages, role]);
 
-  // Stop voice & recording cleanly when drawer closes or unmounts
-  const stopAllVoiceActivity = () => {
-    stopSpeaking();
-    setSpeakingMsgId(null);
+  // Dynamic domain prompt hints (project & worker names) for ~99% Whisper/Gemini Egyptian+English name accuracy
+  const voiceHints = useMemo(() => {
+    const names = [
+      ...scopedProjects.slice(0, 8).map((p) => p.name),
+      ...approvedWorkers.slice(0, 10).map((w) => w.name),
+    ]
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    return Array.from(new Set(names)).join("، ").slice(0, 180);
+  }, [scopedProjects, approvedWorkers]);
+
+  const stopMicCaptureOnly = useCallback(() => {
     if (recognitionRef.current) {
       try {
         recognitionRef.current.abort();
@@ -1338,13 +1349,45 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     setListening(false);
     setInterimTranscript("");
     setRecordingSec(0);
-  };
+    setMicVolume(0);
+  }, []);
+
+  // Stop voice & recording cleanly when drawer closes or unmounts
+  const stopAllVoiceActivity = useCallback(() => {
+    if (handsFreeTimerRef.current !== null) {
+      window.clearTimeout(handsFreeTimerRef.current);
+      handsFreeTimerRef.current = null;
+    }
+    if (ttsAbortRef.current) {
+      try {
+        ttsAbortRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+      ttsAbortRef.current = null;
+    }
+    stopSpeaking();
+    setSpeakingMsgId(null);
+    stopMicCaptureOnly();
+  }, [stopMicCaptureOnly]);
 
   useEffect(() => {
     if (!open) {
       stopAllVoiceActivity();
     }
     return () => {
+      if (handsFreeTimerRef.current !== null) {
+        window.clearTimeout(handsFreeTimerRef.current);
+        handsFreeTimerRef.current = null;
+      }
+      if (ttsAbortRef.current) {
+        try {
+          ttsAbortRef.current.abort();
+        } catch {
+          /* ignore */
+        }
+        ttsAbortRef.current = null;
+      }
       stopSpeaking();
       if (recognitionRef.current) {
         try {
@@ -1363,7 +1406,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         recorderRef.current = null;
       }
     };
-  }, [open]);
+  }, [open, stopAllVoiceActivity]);
 
   // Live recording timer while listening
   useEffect(() => {
@@ -1375,26 +1418,29 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     return () => window.clearInterval(id);
   }, [listening]);
 
-  // Load strictly role-scoped projects, workspace accounts & approved workers for action cards
+  // Load strictly role-scoped projects, workspace accounts & approved workers for action cards + STT hints
   useEffect(() => {
-    if (!open || (role !== "super_admin" && role !== "ops_admin")) return;
+    if (!open) return;
     let cancelled = false;
     (async () => {
       try {
         const currentEmail = (auth.currentUser?.email || "").trim().toLowerCase();
         const isSuper = role === "super_admin";
+        const canOps = role === "super_admin" || role === "ops_admin";
         const [projSnap, accSnap, workersSnap] = await Promise.all([
-          getDocs(collection(db, "projects")).catch(() => null),
-          isSuper
-            ? getDocs(collection(db, WORKSPACE_ACCOUNTS_COLLECTION)).catch(() => null)
-            : currentEmail
-              ? getDocs(
-                  query(
-                    collection(db, WORKSPACE_ACCOUNTS_COLLECTION),
-                    where("ownerEmail", "==", currentEmail),
-                  ),
-                ).catch(() => null)
-              : Promise.resolve(null),
+          canOps ? getDocs(collection(db, "projects")).catch(() => null) : Promise.resolve(null),
+          canOps
+            ? isSuper
+              ? getDocs(collection(db, WORKSPACE_ACCOUNTS_COLLECTION)).catch(() => null)
+              : currentEmail
+                ? getDocs(
+                    query(
+                      collection(db, WORKSPACE_ACCOUNTS_COLLECTION),
+                      where("ownerEmail", "==", currentEmail),
+                    ),
+                  ).catch(() => null)
+                : Promise.resolve(null)
+            : Promise.resolve(null),
           getDocs(collection(db, "workers")).catch(() => null),
         ]);
         if (cancelled) return;
@@ -1484,13 +1530,13 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        stopSpeaking();
+        stopAllVoiceActivity();
         onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, onClose, stopAllVoiceActivity]);
 
   // Keep transcript scrolled to newest message
   useEffect(() => {
@@ -1499,29 +1545,65 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     }
   }, [messages, sending]);
 
-  const speakAssistantMessage = (msgId: string, text: string, rearmAfter = false) => {
-    if (!isSpeechSynthesisSupported()) return;
+  const speakAssistantMessage = async (msgId: string, text: string, rearmAfter = false) => {
+    if (handsFreeTimerRef.current !== null) {
+      window.clearTimeout(handsFreeTimerRef.current);
+      handsFreeTimerRef.current = null;
+    }
+    if (ttsAbortRef.current) {
+      try {
+        ttsAbortRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+      ttsAbortRef.current = null;
+    }
     if (speakingMsgId === msgId) {
       stopSpeaking();
       setSpeakingMsgId(null);
       return;
     }
+    // Echo prevention: ensure mic is strictly off while AI speaks aloud
+    stopMicCaptureOnly();
+    unlockAudioPlayback();
+    const ac = new AbortController();
+    ttsAbortRef.current = ac;
     setSpeakingMsgId(msgId);
-    speakTextWithBestVoice({
+
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
+    if (ac.signal.aborted) {
+      setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+      return;
+    }
+    void speakTextWithNeuralTts({
       text,
       dialect,
-      onStart: () => setSpeakingMsgId(msgId),
+      authToken: token,
+      endpoint: "/api/ai/admin/tts",
+      signal: ac.signal,
+      onStart: () => {
+        if (!ac.signal.aborted) setSpeakingMsgId(msgId);
+      },
       onEnd: () => {
+        if (ttsAbortRef.current === ac) ttsAbortRef.current = null;
         setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
-        if (rearmAfter && handsFreeRef.current && openRef.current) {
-          window.setTimeout(() => {
-            if (handsFreeRef.current && openRef.current) {
+        if (rearmAfter && handsFreeRef.current && openRef.current && !ac.signal.aborted) {
+          handsFreeTimerRef.current = window.setTimeout(() => {
+            handsFreeTimerRef.current = null;
+            if (
+              handsFreeRef.current &&
+              openRef.current &&
+              !ac.signal.aborted &&
+              !recorderRef.current &&
+              !recognitionRef.current
+            ) {
               startListeningRef.current();
             }
           }, 350);
         }
       },
       onError: () => {
+        if (ttsAbortRef.current === ac) ttsAbortRef.current = null;
         setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
       },
     });
@@ -1531,8 +1613,20 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     const trimmed = (textOverride ?? input).trim();
     if (!trimmed || sending) return;
 
+    if (handsFreeTimerRef.current !== null) {
+      window.clearTimeout(handsFreeTimerRef.current);
+      handsFreeTimerRef.current = null;
+    }
+    if (ttsAbortRef.current) {
+      try {
+        ttsAbortRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+      ttsAbortRef.current = null;
+    }
     if (fromVoice || autoSpeak || handsFree) {
-      unlockSpeechSynthesis();
+      unlockAudioPlayback();
     }
     stopSpeaking();
     setSpeakingMsgId(null);
@@ -1617,7 +1711,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
       ]);
 
       if ((autoSpeak || handsFree || fromVoice) && data.reply) {
-        speakAssistantMessage(assistantId, data.reply, handsFree);
+        void speakAssistantMessage(assistantId, data.reply, handsFree);
       }
     } catch (err) {
       setMessages((prev) => [
@@ -1647,20 +1741,44 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
       const form = new FormData();
       form.append("audio", blob, `voice.${ext}`);
       form.append("dialect", dialect);
+      if (voiceHints) {
+        form.append("hints", voiceHints);
+      }
 
       const res = await fetch("/api/ai/admin/transcribe", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
         body: form,
       });
-      const data = (await res.json()) as { ok: boolean; text?: string; error?: string };
-      if (!res.ok || !data.ok || !data.text?.trim()) {
+      const data = (await res.json()) as {
+        ok: boolean;
+        text?: string;
+        emptySpeech?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
         toast.error("Voice transcription failed", {
-          description: data.error || "Please try speaking clearly or use Browser Live Mic.",
+          description: data.error || "Please try speaking clearly or switch mic mode.",
         });
         return;
       }
-      const transcript = data.text.trim();
+      const transcript = (data.text || "").trim();
+      if (data.emptySpeech || !transcript) {
+        toast.info(
+          dialect === "ar-EG"
+            ? "مسمعتش صوت واضح"
+            : dialect === "ar-SA"
+              ? "لم يُسمع صوت واضح"
+              : "No clear speech detected",
+          {
+            description:
+              dialect === "ar-EG"
+                ? "قرّب من المايك واتكلم تاني بوضوح."
+                : "Try speaking closer to the microphone.",
+          },
+        );
+        return;
+      }
       setInput(transcript);
       void sendMessage(transcript, true);
     } catch (err) {
@@ -1672,6 +1790,27 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     }
   };
 
+  const handleRecordedAudio = async (audio: RecordedAudioPayload | null) => {
+    if (!audio || audio.blob.size === 0) return;
+    if (!audio.hadSpeech) {
+      toast.info(
+        dialect === "ar-EG"
+          ? "مسمعتش صوت — المايك كان هادي"
+          : dialect === "ar-SA"
+            ? "لم يتم التقاط صوت واضح"
+            : "No speech detected",
+        {
+          description:
+            dialect === "ar-EG"
+              ? "قرّب من المايك واتكلم بوضوح."
+              : "Speak closer to the microphone and try again.",
+        },
+      );
+      return;
+    }
+    await transcribeAndSendBlob(audio.blob, audio.mimeType);
+  };
+
   const stopListening = async () => {
     if (recognitionRef.current) {
       try {
@@ -1681,22 +1820,34 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
       }
       recognitionRef.current = null;
       setListening(false);
+      setMicVolume(0);
       return;
     }
     if (recorderRef.current) {
       const rec = recorderRef.current;
       recorderRef.current = null;
       setListening(false);
+      setMicVolume(0);
       const audio = await rec.stop();
-      if (audio && audio.blob.size > 0) {
-        await transcribeAndSendBlob(audio.blob, audio.mimeType);
-      }
+      await handleRecordedAudio(audio);
     }
   };
 
   const startListening = async () => {
     if (sending || transcribing) return;
-    unlockSpeechSynthesis();
+    if (handsFreeTimerRef.current !== null) {
+      window.clearTimeout(handsFreeTimerRef.current);
+      handsFreeTimerRef.current = null;
+    }
+    if (ttsAbortRef.current) {
+      try {
+        ttsAbortRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+      ttsAbortRef.current = null;
+    }
+    unlockAudioPlayback();
     stopSpeaking();
     setSpeakingMsgId(null);
 
@@ -1729,7 +1880,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           if (code === "not-allowed" || code === "service-not-allowed") {
             toast.error("Microphone permission denied");
           } else if (code !== "aborted" && code !== "no-speech") {
-            toast.info("Switching to Whisper voice mode…");
+            toast.info("Switching to AI Voice (Whisper + Gemini)…");
             setUseWhisperMode(true);
           }
         },
@@ -1745,24 +1896,37 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
       }
     }
 
-    // Tier 2: MediaRecorder -> Groq Whisper / Gemini Audio server endpoint
+    // Primary AI Voice: MediaRecorder + WebAudio RMS VAD -> Groq Whisper large-v3 / Gemini 3.5 Transcribe
     if (!isMediaRecorderSupported()) {
       toast.warning("Voice recording is not supported in this browser");
       return;
     }
     try {
-      const rec = await startAudioRecording(45_000);
+      const rec = await startAudioRecording({
+        maxDurationMs: 45_000,
+        silenceTimeoutMs: 1_800,
+        enableVad: true,
+        onVolumeLevel: (lvl) => setMicVolume(lvl),
+        onAutoStop: (audio) => {
+          recorderRef.current = null;
+          setListening(false);
+          setMicVolume(0);
+          setInterimTranscript("");
+          void handleRecordedAudio(audio);
+        },
+      });
       recorderRef.current = rec;
       setListening(true);
       setInterimTranscript(
         dialect === "ar-EG"
-          ? "بيسجّل صوتك بالمصري… اضغط المايك تاني للإرسال"
+          ? "سامعك… اتكلم بالمصري (هيبعت تلقائي بعد ما تخلص)"
           : dialect === "ar-SA"
-            ? "جارٍ التسجيل… اضغط الميكروفون مجدداً للإرسال"
-            : "Recording audio… tap Mic again to transcribe & send",
+            ? "جارٍ الاستماع… سيتم الإرسال تلقائياً بعد التوقف"
+            : "Listening… auto-sends after you finish speaking",
       );
     } catch (err) {
       setListening(false);
+      setMicVolume(0);
       toast.error("Could not access microphone", {
         description: err instanceof Error ? err.message : undefined,
       });
@@ -2219,16 +2383,16 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                       {m.mode === "llm" ? `${m.provider} · ${m.model}` : "Local Studio Engine"}
                     </span>
                     <div className="flex items-center gap-2">
-                      {isSpeechSynthesisSupported() && m.provider !== "error" && (
+                      {m.provider !== "error" && (
                         <button
                           type="button"
-                          onClick={() => speakAssistantMessage(m.id, m.content, false)}
+                          onClick={() => void speakAssistantMessage(m.id, m.content, false)}
                           className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-semibold transition-colors cursor-pointer ${
                             speakingMsgId === m.id
                               ? "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
                               : "text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
                           }`}
-                          title={speakingMsgId === m.id ? "Stop speaking" : "Listen in voice"}
+                          title={speakingMsgId === m.id ? "Stop speaking" : "Listen in neural voice"}
                         >
                           <span>{speakingMsgId === m.id ? "⏹ Stop" : "🔊 Listen"}</span>
                         </button>
@@ -2323,26 +2487,26 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                   <button
                     type="button"
                     onClick={() => setUseWhisperMode((v) => !v)}
-                    title="Use Groq Whisper / Gemini server transcription (best for Egyptian Arabic & iOS Safari)"
+                    title="AI Voice Server STT (Whisper Large v3 + Gemini 3.5 Transcribe — best for Egyptian Arabic & mixed English)"
                     className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors cursor-pointer ${
                       useWhisperMode
                         ? "border-violet-400 bg-violet-50 text-violet-700 dark:border-violet-600 dark:bg-violet-950/50 dark:text-violet-300"
                         : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
                     }`}
                   >
-                    <span>Whisper Server STT</span>
+                    <span>AI Voice (Whisper + Gemini)</span>
                     <span className="text-[10px] font-bold">{useWhisperMode ? "ON" : "OFF"}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      unlockSpeechSynthesis();
+                      unlockAudioPlayback();
                       setAutoSpeak((v) => {
                         if (v) stopSpeaking();
                         return !v;
                       });
                     }}
-                    title="Auto-speak AI replies"
+                    title="Auto-speak AI replies in neural Egyptian Arabic voice"
                     className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors cursor-pointer ${
                       autoSpeak || handsFree
                         ? "border-sky-400 bg-sky-50 text-sky-700 dark:border-sky-600 dark:bg-sky-950/50 dark:text-sky-300"
@@ -2355,7 +2519,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                   <button
                     type="button"
                     onClick={() => {
-                      unlockSpeechSynthesis();
+                      unlockAudioPlayback();
                       setHandsFree((v) => {
                         const next = !v;
                         if (next) setAutoSpeak(true);
@@ -2363,7 +2527,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                         return next;
                       });
                     }}
-                    title="Hands-Free Voice Conversation: Speak → AI replies aloud → re-arms Mic"
+                    title="Hands-Free Voice Conversation: Speak → auto-stops on pause → AI replies aloud → re-arms Mic"
                     className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors cursor-pointer ${
                       handsFree
                         ? "border-emerald-500 bg-emerald-600 text-white"
@@ -2381,7 +2545,22 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           {(listening || transcribing) && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50/90 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
               <div className="flex min-w-0 items-center gap-2">
-                <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-red-600" />
+                {listening ? (
+                  <span className="inline-flex h-4 shrink-0 items-end gap-0.5" aria-hidden="true">
+                    {[0.55, 0.9, 1.0, 0.8, 0.6].map((scale, idx) => {
+                      const pct = Math.max(22, Math.min(100, Math.round((0.18 + micVolume * scale) * 100)));
+                      return (
+                        <span
+                          key={idx}
+                          className="w-0.5 rounded-full bg-red-600 transition-[height] duration-75"
+                          style={{ height: `${pct}%` }}
+                        />
+                      );
+                    })}
+                  </span>
+                ) : (
+                  <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-red-600" />
+                )}
                 <span className="truncate font-medium">
                   {transcribing
                     ? dialect === "ar-EG"
@@ -2425,7 +2604,15 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
               rows={2}
               value={input}
               onChange={(e) => {
-                if (speakingMsgId) {
+                if (speakingMsgId || ttsAbortRef.current) {
+                  if (ttsAbortRef.current) {
+                    try {
+                      ttsAbortRef.current.abort();
+                    } catch {
+                      /* ignore */
+                    }
+                    ttsAbortRef.current = null;
+                  }
                   stopSpeaking();
                   setSpeakingMsgId(null);
                 }

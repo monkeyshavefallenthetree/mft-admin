@@ -9,6 +9,7 @@ import { resolveTaskActor } from "@/lib/admin/taskAttribution";
 import { confirmDialog, toast } from "@/lib/admin/feedback";
 import { formatCairoTime, cairoYmd } from "@/lib/admin/cairoTime";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
+import CanvaImportModal from "./CanvaImportModal";
 import { parseDate, sanitizeHttpUrl, type Project } from "./types";
 import {
   VAULT_CATEGORY_PRESETS,
@@ -93,6 +94,32 @@ export default function ProjectClientVaultView({
   const [formDescription, setFormDescription] = useState("");
   const [formTags, setFormTags] = useState("");
   const [saving, setSaving] = useState(false);
+  const [canvaModalOpen, setCanvaModalOpen] = useState(false);
+  const [canvaInitialError, setCanvaInitialError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const canvaStatus = url.searchParams.get("canva");
+    const canvaError = url.searchParams.get("canva_error");
+    if (!canvaStatus && !canvaError) return;
+
+    url.searchParams.delete("canva");
+    url.searchParams.delete("canva_error");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+
+    queueMicrotask(() => {
+      if (canvaError) {
+        setCanvaInitialError(canvaError);
+        setCanvaModalOpen(true);
+        toast.error("Canva connection error", { description: canvaError });
+      } else if (canvaStatus === "connected") {
+        setCanvaInitialError(null);
+        setCanvaModalOpen(true);
+        toast.success("Canva account connected!");
+      }
+    });
+  }, []);
 
   // Live per-project listener (zero composite indexes; sorted client-side)
   useEffect(() => {
@@ -705,6 +732,17 @@ export default function ProjectClientVaultView({
             )}
             <button
               type="button"
+              onClick={() => {
+                setCanvaInitialError(null);
+                setCanvaModalOpen(true);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-200 bg-cyan-50 px-3.5 py-2 text-xs font-semibold text-cyan-800 shadow-xs transition-colors hover:bg-cyan-100 dark:border-cyan-500/30 dark:bg-cyan-500/15 dark:text-cyan-200 dark:hover:bg-cyan-500/25"
+            >
+              <span>🎨</span>
+              <span>Import from Canva</span>
+            </button>
+            <button
+              type="button"
               onClick={openAddModal}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-red-700"
             >
@@ -930,6 +968,16 @@ export default function ProjectClientVaultView({
                 Reset Filters
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setCanvaInitialError(null);
+                setCanvaModalOpen(true);
+              }}
+              className="cursor-pointer rounded-xl border border-cyan-200 bg-cyan-50 px-3.5 py-2 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 dark:border-cyan-500/30 dark:bg-cyan-500/15 dark:text-cyan-200"
+            >
+              🎨 Import from Canva
+            </button>
             <button
               type="button"
               onClick={openAddModal}
@@ -1194,6 +1242,15 @@ export default function ProjectClientVaultView({
             </div>
           </div>
         </ModalPortal>
+      )}
+      {canvaModalOpen && (
+        <CanvaImportModal
+          project={project}
+          callerRole={callerRole}
+          existingItems={items}
+          initialError={canvaInitialError}
+          onClose={() => setCanvaModalOpen(false)}
+        />
       )}
     </div>
   );

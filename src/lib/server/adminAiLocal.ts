@@ -1269,23 +1269,35 @@ export function hasTaskCreationIntent(message: string): boolean {
   if (!trimmed) return false;
   const q = trimmed.toLowerCase();
 
-  // Exclude pure read/query/reporting questions about existing tasks
+  // Exclude pure read/query/analytical/reporting questions about existing tasks
+  const hasExplicitCreationVerb =
+    /\b(create|make|add|draft|open|schedule|log|set\s*up)\b/i.test(q) ||
+    /\bnew\s+tasks?\b/i.test(q) ||
+    /\bassign\s+(?:a\s+|an\s+|new\s+)?tasks?\b/i.test(q);
   if (
-    /^(show|list|what|which|how many|summarize|summary|status|count|check)\b/i.test(q) &&
-    !/\b(create|make|add|assign|draft|give|new|open|schedule)\b/i.test(q)
+    (/^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:show|list|what|which|how many|summarize|summary|status|count|check|explain|find|search|tell\s+me|give\s+me)\b/i.test(
+      q,
+    ) ||
+      /\b(?:show|list|give|tell|get|fetch)\s+me\b[^.!?\n]{0,50}\b(?:status|breakdown|overview|summary|briefing|list|details|tasks?)\b/i.test(
+        q,
+      )) &&
+    !hasExplicitCreationVerb
   ) {
     return false;
   }
   if (
-    /^(اعرض|عرض|ما هي|ايه|كم|لخص|ملخص|حالة)\b/.test(trimmed) &&
+    /^(اعرض|عرض|ما هي|ايه|إيه|كم|لخص|ملخص|حالة|وريني|شوفلي|قولي)\b/.test(trimmed) &&
     !/(اعمل|أنشئ|انشئ|ضيف|أضف|اضف|كلف|كلّف|ادي|إدي|جهز|إنشاء|انشاء)/.test(trimmed)
   ) {
     return false;
   }
 
-  // English patterns
+  // English patterns (tighten `give` so "give me a full status breakdown of overdue tasks" never matches!)
   if (
-    /\b(create|make|add|draft|assign|give|schedule|open|log|set\s*up)\b[^.!?\n]{0,60}\b(a\s+|an\s+|new\s+|\d+\s+)?tasks?\b/i.test(
+    /\b(create|make|add|draft|assign|schedule|open|log|set\s*up)\b[^.!?\n]{0,60}\b(a\s+|an\s+|new\s+|\d+\s+)?tasks?\b/i.test(
+      q,
+    ) ||
+    /\bgive\s+(?!me\s+(?:a|an|the)?\s*(?:full\s+)?(?:status|breakdown|overview|summary|briefing|list|details|update|report|all|overdue|pending)\b)[a-z0-9_.-]+\s+(?:a\s+|an\s+|new\s+)?tasks?\b/i.test(
       q,
     ) ||
     /\bnew\s+tasks?\b/i.test(q) ||
@@ -1522,10 +1534,12 @@ export function parseAgentDraftsFromPrompt(
 
   // 1. Report generation intent
   const asksReport =
-    /\b(generate|build|create|make|export|prepare|download|give\s+me|show\s+me|pull)\b[^.!?\n]{0,50}\b(report|csv|pdf|sheet|breakdown|ledger)\b/i.test(
+    /\b(generate|build|create|make|export|prepare|download|give\s+me|show\s+me|pull)\b[^.!?\n]{0,50}\b(report|csv|pdf|sheet|ledger)\b/i.test(
       q,
     ) ||
-    /\b(attendance|payroll|projects?|tasks?|workload|exceptions?|reimbursements?)\s+report\b/i.test(q) ||
+    /\b(attendance|payroll|projects?|tasks?|workload|exceptions?|reimbursements?)\s+(?:breakdown\s+)?report\b/i.test(
+      q,
+    ) ||
     /(طلعلي|طلع|اعمللي|اعملي|جهزلي|جهز|صدر|تصدير|عايز|عاوز|هات|اعرض)\s*.{0,35}?(تقرير|شيت|كشف\s*مرتبات|ملف\s*اكسيل|excel|csv|pdf)/i.test(
       trimmed,
     ) ||
@@ -1879,14 +1893,21 @@ export function buildAdminSystemPrompt(
 
   const dialectRule =
     opts?.dialect === "ar-EG"
-      ? "1. Language & Tone: Reply in natural, friendly, crisp Egyptian Arabic (مصري) unless the user clearly writes in English — keep numbers, dates, policy figures, and system terms exact."
+      ? "1. Language & Tone: Reply in natural, friendly, clear Egyptian Arabic (مصري) — unless the user clearly wrote in English, in which case reply STRICTLY in English regardless of Arabic database values. Keep numbers, dates, URLs, policy figures, and system terms exact."
       : opts?.dialect === "ar-SA"
-        ? "1. Language & Tone: Reply in clear, professional Modern Standard Arabic (العربية الفصحى) unless the user clearly writes in English."
-        : "1. Language & Tone: Reply concisely in the SAME language/dialect as the user — if they write or speak Egyptian Arabic (عايز، اعمللي، طلعلي، شوفلي، مين، كام، بكرة، النهارده), reply naturally in crisp Egyptian Arabic (مصري); otherwise match Standard Arabic or English cleanly.";
+        ? "1. Language & Tone: Reply in clear, professional Modern Standard Arabic (العربية الفصحى) — unless the user clearly wrote in English, in which case reply STRICTLY in English regardless of Arabic database values."
+        : opts?.dialect === "en-US"
+          ? "1. Language & Tone: Reply STRICTLY in clear, fluent English. Even if DB fields, task titles, or Sherif edit notes contain Arabic text, explain everything in English and quote/translate Arabic strings inside English prose — NEVER switch the reply into Arabic."
+          : "1. Language & Tone: Reply in the SAME language/dialect as the user — if the user wrote in English, reply STRICTLY in English even if DB fields or tool outputs contain Arabic text; if they write or speak Egyptian Arabic (عايز، اعمللي، طلعلي، شوفلي، مين، كام، بكرة، النهارده), reply naturally in crisp Egyptian Arabic (مصري); otherwise match Standard Arabic cleanly.";
 
   const voiceRule = opts?.voiceMode
-    ? "VOICE MODE ACTIVE: Keep the spoken reply text extra concise (2-4 short natural sentences with zero raw tables/IDs) and put full details, tables, and actions into the interactive `mft-actions` cards."
+    ? "VOICE MODE ACTIVE: Speak in 3-5 warm, natural spoken sentences in clean prose (NO markdown bullets `*`/`-`, NO bold `**`, NO markdown tables, NO raw URLs, and NO `[id:...]` tags; in Egyptian Arabic avoid stiff MSA openings like `أهلاً بك` and speak conversationally). STILL keep EVERY key name, exact number, stage, and fact accurate! Put full tables and clickable links into `mft-actions` cards."
     : "";
+
+  const toolGuidance =
+    role === "hr_admin"
+      ? "2. STRICT GROUNDING & TOOLS: ALWAYS call `get_worker_details` or `get_hr_and_payroll_summary` whenever the user asks about a specific worker, attendance history, pending exceptions/reimbursements, penalties/adjustments, or exact HR-POL-2026 numbers — NEVER rely on truncated snapshot previews or guess!"
+      : `2. STRICT GROUNDING & TOOLS: ALWAYS call the read tools (\`search_tasks\`, \`get_project_details\`, \`search_client_vault\`, \`get_am_workspace_overview\`, \`get_worker_details\`${role === "super_admin" ? ", `get_hr_and_payroll_summary`" : ""}) whenever the user asks about specific tasks, Brief & Strategy, Submissions, Edits by Sherif (تعديلات شريف), a project's full breakdown, Client Data Vault links (Canva/Drive/Figma/Strategy/Calendar/Mood Boards), AM workloads, or worker details — NEVER invent facts, URLs, names, counts, dates, or statuses! If a tool returns no match, explicitly state it was not found.`;
 
   return [
     "You are MFT Super AI, the complete executive operations & HR copilot inside MFT Studio OS.",
@@ -1894,11 +1915,12 @@ export function buildAdminSystemPrompt(
     "RULES:",
     dialectRule,
     ...(voiceRule ? [voiceRule] : []),
-    "2. Base every number, name, and ID STRICTLY on the LIVE WORKSPACE SNAPSHOT below. Never invent workers, tasks, projects, exceptions, or metrics.",
+    toolGuidance,
+    "2b. RESPONSE QUALITY: Give thorough, well-structured, accurate answers using clean bullet points, exact names, stages (Assigned / In Progress / AM Edit / Review by Sherif / Completed), due dates, and clickable Vault links when relevant — never give vague or random replies.",
     "3. Never claim you modified Firestore directly — ALWAYS emit the confirmed action/report card(s) inside `mft-actions` so the admin executes in 1 click.",
     `4. Allowed draft types for this role: [${allowedDraftTypes}].`,
     ...schemaExamples,
-    "LIVE WORKSPACE SNAPSHOT:",
+    "LIVE WORKSPACE SNAPSHOT (Executive Index — use tools for complete details):",
     serializedContext,
   ].join("\n");
 }
@@ -2377,6 +2399,107 @@ export function runAdminAiLocal(
             kind: "filter",
           },
           { label: ar ? "مساحات العمل" : "AM Workspaces", href: "/admin/workspace", kind: "navigate" },
+        ],
+        role,
+      ),
+      draft: null,
+      drafts: [],
+    };
+  }
+
+  // 5c. Ops Client Data Vault local handler
+  if (
+    canOps &&
+    ctx.ops &&
+    (/\b(vault|canva|mood\s*board|brand\s*kit|drive\s*link|figma\s*link|strategy\s*link|client\s*data|client\s*files?)\b/i.test(
+      q,
+    ) ||
+      /(فولت|ملفات\s*(ال)?عميل|بيانات\s*(ال)?عميل|كانفا|درايف|فيجما|مود\s*بورد|براند\s*كيت|لينك\s*(ال)?استراتيجي|لينكات\s*(ال)?عميل)/.test(
+        message,
+      ))
+  ) {
+    const projs = ctx.toolStore?.projects ?? [];
+    const matchedProj = projs.find(
+      (p) => p.name.length >= 3 && q.includes(p.name.toLowerCase()),
+    );
+    const projHref = matchedProj
+      ? `/admin/projects?project=${encodeURIComponent(matchedProj.id)}&view=vault`
+      : "/admin/projects";
+    return {
+      reply: eg
+        ? matchedProj
+          ? `تقدر تفتح **Client Data Vault** لمشروع **${matchedProj.name}** مباشرة من الزرار تحت (فيه كل لينكات Canva و Google Drive و Figma والـ Strategy والـ Calendar والـ Mood Boards)، أو استخدم البحث السريع \`⌘K → Search Client Vault\`.`
+          : "كل ملفات ولينكات العملاء (Canva / Google Drive / Figma / Strategy / Calendars / Mood Boards) موجودة داخل **Client Data Vault** في صفحة المشاريع، أو بالبحث الفوري `⌘K → Search Client Vault`."
+        : ar
+          ? matchedProj
+            ? `يمكنك فتح **خزينة بيانات العميل (Client Data Vault)** لمشروع **${matchedProj.name}** مباشرة من الزر أدناه للوصول لكل روابط Canva و Drive و Figma والاستراتيجية والـ Calendar.`
+            : "يمكنك البحث الفوري عن جميع روابط وملفات العملاء (Canva / Drive / Figma / Strategy / Calendars) عبر **Client Data Vault** في صفحة المشاريع أو عبر `⌘K → Search Client Vault`."
+          : matchedProj
+            ? `Open the **Client Data Vault** for **${matchedProj.name}** directly below to view Canva, Google Drive, Figma, Strategy, Calendar, and Mood Board links, or use \`⌘K → Search Client Vault\`.`
+            : "Open **Projects → Client Data Vault** (or press `⌘K → Search Client Vault`) to search Canva, Google Drive, Figma, Strategy, Calendar, and Mood Board links across all projects.",
+      actions: sanitizeAdminAiActions(
+        [
+          {
+            label: matchedProj
+              ? ar
+                ? `فتح Vault — ${matchedProj.name}`
+                : `Open ${matchedProj.name} Vault`
+              : ar
+                ? "المشاريع و Client Vault"
+                : "Projects & Client Vault",
+            href: projHref,
+            kind: "navigate",
+          },
+        ],
+        role,
+      ),
+      draft: null,
+      drafts: [],
+    };
+  }
+
+  // 5d. Ops "Edits by Sherif" / AM Edit stage local handler (uses full toolStore.tasks!)
+  if (
+    canOps &&
+    ctx.ops &&
+    (/\b(edits?\s+by\s+sherif|sherif\s+edits?|returned\s+by\s+sherif|am\s+edit)\b/i.test(q) ||
+      /(تعديلات\s*شريف|مرتجع\s*من\s*شريف|مرحلة\s*تعديل|تعديلات\s*على\s*التاسك)/.test(message))
+  ) {
+    const allTasks = ctx.toolStore?.tasks ?? [];
+    const sherifEditTasks = allTasks.filter(
+      (t) =>
+        t.status !== "completed" &&
+        (t.returnedBySherif || t.status === "edit" || t.edits.some((e) => !e.resolved)),
+    );
+    const lines =
+      sherifEditTasks.length > 0
+        ? sherifEditTasks
+            .slice(0, 12)
+            .map((t) => {
+              const unresolved = t.edits.filter((e) => !e.resolved);
+              const editNote =
+                unresolved.length > 0
+                  ? ` — ${unresolved.map((e) => `${e.fileName ? `[${e.fileName}] ` : ""}${e.note}`).join(" | ")}`
+                  : t.rejectionReason
+                    ? ` — ${t.rejectionReason}`
+                    : "";
+              return `- **${t.title}** (${t.projectName} · ${t.assignedWorkerNames.join(", ") || "Unassigned"} · \`${t.status}\`)${editNote}`;
+            })
+            .join("\n")
+        : ar
+          ? "- لا توجد حالياً مهام عليها تعديلات مفتوحة من شريف أو في مرحلة AM Edit."
+          : "- There are currently no tasks with open Edits by Sherif or in AM Edit.";
+    return {
+      reply: ar
+        ? `**المهام التي عليها تعديلات من شريف / مرحلة AM Edit (${sherifEditTasks.length}):**\n${lines}`
+        : `**Tasks with Edits by Sherif / AM Edit (${sherifEditTasks.length}):**\n${lines}`,
+      actions: sanitizeAdminAiActions(
+        [
+          {
+            label: ar ? "مهام AM Edit" : "Tasks in AM Edit",
+            href: role === "ops_admin" ? "/admin/workspace?tab=tasks&status=edit" : "/admin/tasks?status=edit",
+            kind: "filter",
+          },
         ],
         role,
       ),

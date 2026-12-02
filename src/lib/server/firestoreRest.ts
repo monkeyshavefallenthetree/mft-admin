@@ -18,6 +18,10 @@ export interface ServerFirestoreClient {
     collectionId: string,
     filters: Array<{ field: string; op: "EQUAL" | "LESS_THAN" | "GREATER_THAN"; value: unknown }>,
   ): Promise<FirestoreDocRecord[]>;
+  queryCollectionGroup?(
+    collectionId: string,
+    filters?: Array<{ field: string; op: "EQUAL" | "LESS_THAN" | "GREATER_THAN"; value: unknown }>,
+  ): Promise<FirestoreDocRecord[]>;
   patchDocument(
     docPath: string,
     fields: Record<string, unknown>,
@@ -378,6 +382,52 @@ export function createFirestoreRestClient(
       if (!res.ok) {
         const txt = await res.text();
         throw new Error(`Firestore runQuery ${collectionId} failed (${res.status}): ${txt.slice(0, 200)}`);
+      }
+
+      const rows = (await res.json()) as Array<{
+        document?: { name?: string; fields?: Record<string, Record<string, unknown>>; updateTime?: string };
+      }>;
+      const out: FirestoreDocRecord[] = [];
+      for (const row of rows) {
+        if (row.document) out.push(decodeFirestoreDoc(row.document));
+      }
+      return out;
+    },
+
+    async queryCollectionGroup(
+      collectionId: string,
+      filters: Array<{ field: string; op: "EQUAL" | "LESS_THAN" | "GREATER_THAN"; value: unknown }> = [],
+    ): Promise<FirestoreDocRecord[]> {
+      const fieldFilters = filters.map((f) => ({
+        fieldFilter: {
+          field: { fieldPath: f.field },
+          op: f.op,
+          value: encodeFirestoreValue(f.value),
+        },
+      }));
+
+      const structuredQuery: Record<string, unknown> = {
+        from: [{ collectionId, allDescendants: true }],
+      };
+      if (fieldFilters.length === 1) {
+        structuredQuery.where = fieldFilters[0];
+      } else if (fieldFilters.length > 1) {
+        structuredQuery.where = {
+          compositeFilter: {
+            op: "AND",
+            filters: fieldFilters,
+          },
+        };
+      }
+
+      const res = await fetchImpl(`${FIRESTORE_BASE}:runQuery`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ structuredQuery }),
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`Firestore runQueryGroup ${collectionId} failed (${res.status}): ${txt.slice(0, 200)}`);
       }
 
       const rows = (await res.json()) as Array<{

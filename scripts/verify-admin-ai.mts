@@ -45,9 +45,11 @@ module.registerHooks({
 const aiGateway = await import("../src/lib/server/aiGateway.ts");
 const adminAiAuth = await import("../src/lib/server/adminAiAuth.ts");
 const adminAiContext = await import("../src/lib/server/adminAiContext.ts");
+const adminAiTools = await import("../src/lib/server/adminAiTools.ts");
 const adminAiLocal = await import("../src/lib/server/adminAiLocal.ts");
 const adminAiHandler = await import("../src/lib/server/adminAiHandler.ts");
 const audioTranscribe = await import("../src/lib/server/audioTranscribe.ts");
+const audioTts = await import("../src/lib/server/audioTts.ts");
 const voiceSpeech = await import("../src/lib/admin/voiceSpeech.ts");
 const csvMod = await import("../src/lib/admin/csv.ts");
 const cairoTime = await import("../src/lib/admin/cairoTime.ts");
@@ -114,6 +116,25 @@ function createMockFirestore(docs: Record<string, Record<string, unknown>>) {
           if (!k.startsWith(`${collectionId}/`)) continue;
           const id = k.slice(collectionId.length + 1);
           if (id.includes("/")) continue;
+          let match = true;
+          for (const f of filters) {
+            if (f.op === "EQUAL" && data[f.field] !== f.value) match = false;
+          }
+          if (match) out.push({ id, path: k, data: structuredClone(data) });
+        }
+        return out;
+      },
+      async queryCollectionGroup(
+        collectionId: string,
+        filters: Array<{ field: string; op: "EQUAL" | "LESS_THAN" | "GREATER_THAN"; value: unknown }> = [],
+      ) {
+        queriedCollections.push(`group:${collectionId}`);
+        queryFilterCounts.push({ collection: `group:${collectionId}`, filterCount: filters.length });
+        const out: Array<{ id: string; path: string; data: Record<string, unknown> }> = [];
+        for (const [k, data] of Object.entries(docs)) {
+          const segments = k.split("/");
+          if (segments.length < 2 || segments[segments.length - 2] !== collectionId) continue;
+          const id = segments[segments.length - 1]!;
           let match = true;
           for (const f of filters) {
             if (f.op === "EQUAL" && data[f.field] !== f.value) match = false;
@@ -651,87 +672,88 @@ await test("super_admin gets full Ops + HR + recentActivity, single-filter OT qu
 
 console.log("\n[3] Multi-provider free AI gateway fallback chain");
 
-await test("Full fallback chain: custom (503) -> opencode (403) -> groq (429) -> gemini (200)", async () => {
-  const calls: string[] = [];
-  const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    calls.push(url);
-    if (url.startsWith("https://custom.local/v1/chat/completions")) {
-      return makeJsonResponse(503, { error: "down" });
-    }
-    if (url.startsWith("https://opencode.ai/zen/v1/chat/completions")) {
-      return makeJsonResponse(403, { error: "FreeTierError" });
-    }
-    if (url.startsWith("https://api.groq.com/openai/v1/chat/completions")) {
-      return makeJsonResponse(429, { error: "rate_limited" });
-    }
-    if (url.includes("generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")) {
-      const body = JSON.parse(String(init?.body || "{}")) as {
-        systemInstruction?: { parts?: Array<{ text?: string }> };
-        contents?: Array<{ role?: string }>;
-      };
-      assert.ok(body.systemInstruction?.parts?.[0]?.text, "Gemini request must include systemInstruction");
-      assert.equal(body.contents?.[0]?.role, "user");
-      return makeJsonResponse(200, {
-        candidates: [{ content: { parts: [{ text: "Studio is healthy.\n```mft-actions\n{\"actions\":[{\"label\":\"HR\",\"href\":\"/admin/hr\"}]}\n```" }] } }],
-      });
-    }
-    return makeJsonResponse(500, { error: "unexpected" });
-  };
+await test("Full fallback chain: custom (503) -> opencode (403) -> gemini (3.1/3.5/latest/3-flash 429) -> groq (200) & default provider order", async () => {
+  assert.deepEqual(
+    aiGateway.resolveProviderOrder({}),
+    ["custom", "opencode", "gemini", "groq", "openrouter"],
+  );
 
-  const res = await aiGateway.callAiGateway(
+  // 1) Default order succeeds on Gemini (`gemini-3.1-flash-lite`) right after custom/opencode fail
+  const geminiFirstCalls: string[] = [];
+  const resGeminiFirst = await aiGateway.callAiGateway(
     {
       systemPrompt: "You are MFT Super AI.",
       messages: [{ role: "user", content: "Briefing?" }],
     },
     {
-      fetchImpl: mockFetch,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        geminiFirstCalls.push(url);
+        if (url.startsWith("https://custom.local/v1/chat/completions")) return makeJsonResponse(503, { error: "down" });
+        if (url.startsWith("https://opencode.ai/zen/v1/chat/completions")) return makeJsonResponse(403, { error: "FreeTierError" });
+        if (url.includes("generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent")) {
+          const body = JSON.parse(String(init?.body || "{}")) as {
+            systemInstruction?: { parts?: Array<{ text?: string }> };
+            contents?: Array<{ role?: string }>;
+          };
+          assert.ok(body.systemInstruction?.parts?.[0]?.text, "Gemini request must include systemInstruction");
+          assert.equal(body.contents?.[0]?.role, "user");
+          return makeJsonResponse(200, {
+            candidates: [{ content: { parts: [{ text: "Studio is healthy.\n```mft-actions\n{\"actions\":[{\"label\":\"HR\",\"href\":\"/admin/hr\"}]}\n```" }] } }],
+          });
+        }
+        return makeJsonResponse(500, { error: "unexpected" });
+      },
       env: {
         AI_BASE_URL: "https://custom.local/v1",
         AI_MODEL: "local-llama",
         OPENCODE_API_KEY: "oc_test",
-        GROQ_API_KEY: "gsk_test",
         GEMINI_API_KEY: "AIza_test",
+        GROQ_API_KEY: "gsk_test",
         OPENROUTER_API_KEY: "sk_or_test",
       },
     },
   );
+  assert.equal(resGeminiFirst.ok, true);
+  assert.equal(resGeminiFirst.provider, "gemini");
+  assert.equal(resGeminiFirst.model, "gemini-3.1-flash-lite");
+  assert.ok(geminiFirstCalls.some((u) => u.includes("custom.local")));
+  assert.ok(geminiFirstCalls.some((u) => u.includes("opencode.ai/zen")));
+  assert.equal(geminiFirstCalls.some((u) => u.includes("api.groq.com")), false, "Should stop once Gemini succeeds");
 
-  assert.equal(res.ok, true);
-  assert.equal(res.provider, "gemini");
-  assert.equal(res.model, "gemini-2.5-flash");
-  assert.ok(calls.some((u) => u.includes("custom.local")));
-  assert.ok(calls.some((u) => u.includes("opencode.ai/zen")));
-  assert.ok(calls.some((u) => u.includes("api.groq.com")));
-  assert.equal(calls.some((u) => u.includes("openrouter.ai")), false, "Should stop once Gemini succeeds");
-
-  const extracted = aiGateway.extractMftActionsBlock(res.text);
+  const extracted = aiGateway.extractMftActionsBlock(resGeminiFirst.text);
   assert.equal(extracted.cleanReply, "Studio is healthy.");
   assert.ok(Array.isArray(extracted.parsed?.actions));
+
+  // 2) If all Gemini models fail (429/503), seamlessly falls over to Groq (`openai/gpt-oss-120b`) with `reasoning_effort: "low"`
+  let groqBody: Record<string, unknown> = {};
+  const resGroqFallback = await aiGateway.callAiGateway(
+    { systemPrompt: "Sys", messages: [{ role: "user", content: "Status?" }] },
+    {
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("generativelanguage.googleapis.com")) return makeJsonResponse(429, { error: "quota" });
+        if (url.startsWith("https://api.groq.com/openai/v1/chat/completions")) {
+          groqBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+          return makeJsonResponse(200, {
+            choices: [{ message: { content: "Groq fallback OK" } }],
+          });
+        }
+        return makeJsonResponse(500, {});
+      },
+      env: { GEMINI_API_KEY: "AQ.Ab8RN6FallbackTest12345", GROQ_API_KEY: "gsk_test" },
+    },
+  );
+  assert.equal(resGroqFallback.ok, true);
+  assert.equal(resGroqFallback.provider, "groq");
+  assert.equal(resGroqFallback.model, "openai/gpt-oss-120b");
+  assert.equal(groqBody.reasoning_effort, "low", "gpt-oss models MUST send reasoning_effort: 'low'");
 });
 
-await test("Gemini auto-detects Vertex AI Express (AQ.) vs AI Studio (AIza...) with x-goog-api-key header & model fallback", async () => {
-  const vertexCalls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
-  const mockVertexFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const headers = (init?.headers ?? {}) as Record<string, string>;
-    const body = JSON.parse(String(init?.body || "{}"));
-    vertexCalls.push({ url, headers, body });
-
-    // Simulate gemini-2.5-flash 404 -> falls back cleanly to gemini-2.5-flash-lite on Vertex Express
-    if (url.includes("/models/gemini-2.5-flash:generateContent")) {
-      return makeJsonResponse(404, { error: "not_found" });
-    }
-    if (url === "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash-lite:generateContent") {
-      return makeJsonResponse(200, {
-        candidates: [{ content: { parts: [{ text: "Vertex Express response OK" }] } }],
-      });
-    }
-    return makeJsonResponse(500, {});
-  };
-
-  const aqKey = "AQ.Ab8RN6MockVertexExpressKey12345";
-  const rVertex = await aiGateway.callAiGateway(
+await test("Gemini routes BOTH AQ. & AIza to generativelanguage.googleapis.com, falls back to Vertex only on AQ. 401/403, & sets thinkingBudget:0 on gemini-3-flash-preview", async () => {
+  const aqCalls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+  const aqKey = "AQ.Ab8RN6MockGenerativelanguageKey12345";
+  const rAq = await aiGateway.callAiGateway(
     {
       systemPrompt: "Sys",
       messages: [
@@ -740,25 +762,67 @@ await test("Gemini auto-detects Vertex AI Express (AQ.) vs AI Studio (AIza...) w
         { role: "user", content: "Briefing" },
       ],
     },
-    { fetchImpl: mockVertexFetch, env: { GEMINI_API_KEY: aqKey } },
+    {
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const body = JSON.parse(String(init?.body || "{}"));
+        aqCalls.push({ url, headers, body });
+
+        // First 3 models fail -> reaches gemini-3-flash-preview (must include thinkingBudget: 0 & maxOutputTokens >= 2048!)
+        if (url.includes("/models/gemini-3-flash-preview:generateContent")) {
+          return makeJsonResponse(200, {
+            candidates: [{ content: { parts: [{ text: "Gemini 3 Flash Preview OK" }] } }],
+          });
+        }
+        return makeJsonResponse(404, { error: "not_found" });
+      },
+      env: { GEMINI_API_KEY: aqKey },
+    },
   );
 
-  assert.equal(rVertex.ok, true);
-  assert.equal(rVertex.provider, "gemini");
-  assert.equal(rVertex.model, "gemini-2.5-flash-lite");
-  assert.equal(rVertex.text, "Vertex Express response OK");
-  assert.equal(vertexCalls.length, 2);
-  for (const c of vertexCalls) {
-    assert.ok(c.url.startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/"));
+  assert.equal(rAq.ok, true);
+  assert.equal(rAq.provider, "gemini");
+  assert.equal(rAq.model, "gemini-3-flash-preview");
+  assert.equal(aqCalls.length, 4);
+  for (const c of aqCalls) {
+    assert.ok(
+      c.url.startsWith("https://generativelanguage.googleapis.com/v1beta/models/"),
+      `Expected generativelanguage.googleapis.com for AQ. key, got ${c.url}`,
+    );
     assert.equal(c.url.includes(aqKey), false, "API key MUST NEVER appear in URL");
     assert.equal(c.headers["x-goog-api-key"], aqKey);
-    const contents = (c.body as { contents?: Array<{ role?: string }> }).contents ?? [];
-    assert.deepEqual(
-      contents.map((x) => x.role),
-      ["user", "model", "user"],
-      "Every contents entry must carry explicit role",
-    );
   }
+  const previewBody = aqCalls[3]!.body as {
+    generationConfig?: { thinkingConfig?: { thinkingBudget?: number }; maxOutputTokens?: number };
+  };
+  assert.equal(previewBody.generationConfig?.thinkingConfig?.thinkingBudget, 0);
+  assert.ok((previewBody.generationConfig?.maxOutputTokens ?? 0) >= 2048);
+
+  // If generativelanguage returns 403 on an AQ. key, gracefully falls back to Vertex AI Express
+  const vertexUrls: string[] = [];
+  const rVertexFallback = await aiGateway.callAiGateway(
+    { systemPrompt: "Sys", messages: [{ role: "user", content: "Hi" }] },
+    {
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        vertexUrls.push(url);
+        if (url.startsWith("https://generativelanguage.googleapis.com/")) {
+          return makeJsonResponse(403, { error: "forbidden" });
+        }
+        if (url.startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent")) {
+          return makeJsonResponse(200, {
+            candidates: [{ content: { parts: [{ text: "Vertex fallback OK" }] } }],
+          });
+        }
+        return makeJsonResponse(500, {});
+      },
+      env: { GEMINI_API_KEY: aqKey },
+    },
+  );
+  assert.equal(rVertexFallback.ok, true);
+  assert.equal(rVertexFallback.text, "Vertex fallback OK");
+  assert.ok(vertexUrls.some((u) => u.startsWith("https://aiplatform.googleapis.com/")));
 
   // Standard AI Studio key (AIza...) routes to generativelanguage.googleapis.com with x-goog-api-key header
   let studioUrl = "";
@@ -778,7 +842,7 @@ await test("Gemini auto-detects Vertex AI Express (AQ.) vs AI Studio (AIza...) w
     },
   );
   assert.equal(rStudio.ok, true);
-  assert.equal(studioUrl, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent");
+  assert.equal(studioUrl, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
   assert.equal(studioUrl.includes(aizaKey), false, "API key MUST NEVER appear in URL");
   assert.equal(studioHeaderKey, aizaKey);
 });
@@ -1442,13 +1506,19 @@ await test("audioTranscribe.ts validates MIME/size, shapes Groq Whisper Egyptian
   const emptyBuf = audioTranscribe.validateAudioUpload({ mimeType: "audio/mp4", sizeBytes: 0 });
   assert.equal(emptyBuf.ok, false);
 
-  // Groq Whisper primary call
+  // Groq Whisper primary call (verbose_json + whisper-large-v3 + sanitized hints)
   let sawGroqModel = "";
   let sawGroqLang = "";
+  let sawGroqFormat = "";
   let sawGroqPrompt = "";
   const sampleAudio = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
   const groqRes = await audioTranscribe.transcribeAudioBuffer(
-    { buffer: sampleAudio, mimeType: "audio/webm;codecs=opus", dialect: "ar-EG" },
+    {
+      buffer: sampleAudio,
+      mimeType: "audio/webm;codecs=opus",
+      dialect: "ar-EG",
+      promptHint: "Silk Meadow, Ahmed Ali",
+    },
     {
       env: { GROQ_API_KEY: "gsk_voice_test" },
       fetchImpl: async (input, init) => {
@@ -1457,29 +1527,38 @@ await test("audioTranscribe.ts validates MIME/size, shapes Groq Whisper Egyptian
         const fd = init?.body as FormData;
         sawGroqModel = String(fd.get("model") || "");
         sawGroqLang = String(fd.get("language") || "");
+        sawGroqFormat = String(fd.get("response_format") || "");
         sawGroqPrompt = String(fd.get("prompt") || "");
-        return makeJsonResponse(200, { text: "عايز اطلع تقرير المرتبات" });
+        return makeJsonResponse(200, {
+          text: "عايز اطلع تقرير المرتبات",
+          segments: [{ text: "عايز اطلع تقرير المرتبات", no_speech_prob: 0.05, avg_logprob: -0.22 }],
+        });
       },
     },
   );
   assert.equal(groqRes.ok, true);
   assert.equal(groqRes.provider, "groq");
-  assert.equal(sawGroqModel, "whisper-large-v3-turbo");
+  assert.equal(sawGroqModel, "whisper-large-v3");
   assert.equal(sawGroqLang, "ar");
+  assert.equal(sawGroqFormat, "verbose_json");
   assert.match(sawGroqPrompt, /تاسك/);
+  assert.match(sawGroqPrompt, /Silk Meadow/);
+  assert.ok(sawGroqPrompt.length <= 220);
   assert.equal(groqRes.text, "عايز اطلع تقرير المرتبات");
 
-  // Groq fails (503) -> automatic fallback to Gemini Vertex Express (AQ.) with inlineData
+  // Groq fails (503) -> automatic fallback to Gemini 3.5 Transcribe on generativelanguage (BOTH AIza & AQ.) with inlineData
   let geminiFallbackUrl = "";
+  let geminiFallbackKeyHeader = "";
   let geminiInlineMime = "";
   const fallbackRes = await audioTranscribe.transcribeAudioBuffer(
     { buffer: sampleAudio, mimeType: "audio/mp4", dialect: "ar-EG" },
     {
-      env: { GROQ_API_KEY: "gsk_down", GEMINI_API_KEY: "AQ.MockVertexVoiceKey12345" },
+      env: { GROQ_API_KEY: "gsk_down", GEMINI_API_KEY: "AQ.MockVoiceKey12345" },
       fetchImpl: async (input, init) => {
         const url = String(input);
         if (url.includes("api.groq.com")) return makeJsonResponse(503, { error: "down" });
         geminiFallbackUrl = url;
+        geminiFallbackKeyHeader = ((init?.headers ?? {}) as Record<string, string>)["x-goog-api-key"] ?? "";
         const parsed = JSON.parse(String(init?.body || "{}")) as {
           contents?: Array<{ parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> }>;
         };
@@ -1492,7 +1571,11 @@ await test("audioTranscribe.ts validates MIME/size, shapes Groq Whisper Egyptian
   );
   assert.equal(fallbackRes.ok, true);
   assert.equal(fallbackRes.provider, "gemini");
-  assert.ok(geminiFallbackUrl.startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"));
+  assert.equal(
+    geminiFallbackUrl,
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent",
+  );
+  assert.equal(geminiFallbackKeyHeader, "AQ.MockVoiceKey12345");
   assert.equal(geminiInlineMime, "audio/mp4");
   assert.equal(fallbackRes.text, "اعملي تاسك جديد لأحمد بكرة");
 });
@@ -1669,6 +1752,796 @@ await test("Round-15 AI local parser & sanitizer enforce Sherif-only completion 
   assert.match(drawerSrc, /briefItems:\s*cleanBriefItems/);
   assert.match(drawerSrc, /Brief &amp; Strategy/);
   assert.match(drawerSrc, /taskStage:\s*"assigned"/);
+});
+
+console.log("\n[9] Round-19 Grounded Tool Calling, RBAC Tool Walls, Anti-Hallucination STT, Neural Arabic TTS & Voice VAD");
+
+await test("callAiGatewayWithTools executes Gemini & Groq native function calls, blocks tools on qwen*, and breaks duplicate tool loops", async () => {
+  // (a) Gemini multi-turn functionCall -> functionResponse -> final answer
+  let geminiTurn = 0;
+  let toolExecCount = 0;
+  const geminiToolRes = await aiGateway.callAiGatewayWithTools(
+    {
+      systemPrompt: "Use tools when asked.",
+      messages: [{ role: "user", content: "فين لينك كانفا سيلك ميدو؟" }],
+      tools: [
+        {
+          name: "search_client_vault",
+          description: "Search client vault",
+          parameters: { type: "object", properties: { query: { type: "string", description: "query" } } },
+        },
+      ],
+      executeTool: async (name, args) => {
+        toolExecCount += 1;
+        assert.equal(name, "search_client_vault");
+        assert.equal(args.query, "silk meadow");
+        return { items: [{ title: "Strategy Silk Meadow Nov", url: "https://www.canva.com/design/abc" }] };
+      },
+    },
+    {
+      env: { GEMINI_API_KEY: "AIzaToolTest" },
+      fetchImpl: async (_input, init) => {
+        geminiTurn += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          tools?: unknown[];
+          contents?: Array<{
+            role?: string;
+            parts?: Array<{
+              functionCall?: { name?: string };
+              thoughtSignature?: string;
+              functionResponse?: unknown;
+            }>;
+          }>;
+        };
+        if (geminiTurn === 1) {
+          assert.ok(Array.isArray(body.tools) && body.tools.length === 1, "Round 1 must attach Gemini functionDeclarations");
+          return makeJsonResponse(200, {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      functionCall: { name: "search_client_vault", args: { query: "silk meadow" } },
+                      thoughtSignature: "sig_gemini3_round1_xyz",
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        const echoedModelFc = body.contents
+          ?.find((c) => c.role === "model")
+          ?.parts?.find((p) => p.functionCall?.name === "search_client_vault");
+        assert.equal(
+          echoedModelFc?.thoughtSignature,
+          "sig_gemini3_round1_xyz",
+          "Round 2 MUST preserve verbatim Gemini 3.x thoughtSignature on echoed functionCall part",
+        );
+        assert.ok(
+          body.contents?.some((c) => c.parts?.some((p) => Boolean(p.functionResponse))),
+          "Round 2 must include Gemini functionResponse",
+        );
+        return makeJsonResponse(200, {
+          candidates: [
+            { content: { parts: [{ text: "لينك Strategy Silk Meadow Nov على Canva: https://www.canva.com/design/abc" }] } },
+          ],
+        });
+      },
+    },
+  );
+  assert.equal(geminiToolRes.ok, true);
+  assert.equal(toolExecCount, 1);
+  assert.equal(geminiToolRes.toolCallsExecuted.length, 1);
+  assert.match(geminiToolRes.text, /Strategy Silk Meadow Nov/);
+
+  // (b) Duplicate-call loop guard: if model repeats identical tool call, executeTool runs ONLY once and synthesis omits tools!
+  let loopCalls = 0;
+  let dupExecCount = 0;
+  let finalSynthesisHadTools = true;
+  const dupRes = await aiGateway.callAiGatewayWithTools(
+    {
+      systemPrompt: "Sys",
+      messages: [{ role: "user", content: "Search vault" }],
+      tools: [
+        {
+          name: "search_client_vault",
+          description: "Search",
+          parameters: { type: "object", properties: { query: { type: "string", description: "q" } } },
+        },
+      ],
+      executeTool: async () => {
+        dupExecCount += 1;
+        return { items: [{ title: "Brand Kit" }] };
+      },
+    },
+    {
+      env: { GROQ_API_KEY: "gsk_dup_test" },
+      fetchImpl: async (_input, init) => {
+        loopCalls += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as { tools?: unknown; model?: string; reasoning_effort?: string };
+        assert.equal(aiGateway.isQwenModel(String(body.model || "")), false, "Groq tool turn MUST NEVER pick a qwen* model");
+        if (loopCalls <= 2) {
+          assert.equal(body.reasoning_effort, "low");
+          return makeJsonResponse(200, {
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    { id: `call_${loopCalls}`, type: "function", function: { name: "search_client_vault", arguments: '{"query":"brand"}' } },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        finalSynthesisHadTools = Boolean(body.tools);
+        return makeJsonResponse(200, {
+          choices: [{ message: { content: "Found Brand Kit safely without looping." } }],
+        });
+      },
+    },
+  );
+  assert.equal(dupRes.ok, true);
+  assert.equal(dupExecCount, 1, "Duplicate tool call MUST execute only once");
+  assert.equal(finalSynthesisHadTools, false, "Forced synthesis turn after duplicate guard MUST omit tools");
+  assert.match(dupRes.text, /Brand Kit/);
+
+  // (c) Qwen no-tools guard: even if GROQ_MODEL is explicitly qwen/qwen3.8-27b, tool turns NEVER pass tools to qwen*!
+  const groqModelsSeenWithTools: string[] = [];
+  await aiGateway.callAiGatewayWithTools(
+    {
+      systemPrompt: "Sys",
+      messages: [{ role: "user", content: "List tasks" }],
+      tools: [
+        {
+          name: "search_tasks",
+          description: "Tasks",
+          parameters: { type: "object", properties: {} },
+        },
+      ],
+      executeTool: async () => ({ tasks: [] }),
+    },
+    {
+      env: { GROQ_API_KEY: "gsk_qwen_guard", GROQ_MODEL: "qwen/qwen3.8-27b" },
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { model?: string; tools?: unknown };
+        if (body.tools) groqModelsSeenWithTools.push(String(body.model || ""));
+        return makeJsonResponse(200, {
+          choices: [{ message: { content: "Safe answer" } }],
+        });
+      },
+    },
+  );
+  assert.ok(groqModelsSeenWithTools.length > 0);
+  assert.equal(
+    groqModelsSeenWithTools.some((m) => aiGateway.isQwenModel(m)),
+    false,
+    "NEVER pass tools to any qwen* model",
+  );
+
+  // (d) End-to-end native Gemini functionCall -> server tool execution -> grounded reply inside adminAiHandler
+  const authMock = createAuthMockFetch(ACCOUNTS);
+  const mockDb = createMockFirestore({
+    ...SAMPLE_DOCS,
+    "projects/p1/vaultItems/v_canva": {
+      projectId: "p1",
+      projectName: "ARC Launch",
+      title: "ARC Canva Deck",
+      url: "https://www.canva.com/design/ARC999/view",
+      platform: "canva",
+      category: "strategy",
+      categoryLabel: "Strategy",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+    },
+  });
+  let handlerTurn = 0;
+  let toolRespDelivered = false;
+  const e2eRes = await adminAiHandler.handleAdminAiPost(
+    `Bearer ${TOKEN_OPS_DOAA}`,
+    { message: "ابعتلي لينك كانفا بتاع مشروع ARC Launch", dialect: "ar-EG" },
+    {
+      firestore: mockDb.client,
+      env: { GEMINI_API_KEY: "AQ.Ab8MockToolKey12345" },
+      rateLimiter: new adminAiHandler.AdminAiRateLimiter(),
+      nowMs: NOW_MS,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("identitytoolkit.googleapis.com")) return authMock(input, init);
+        handlerTurn += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ functionResponse?: { name?: string; response?: { items?: Array<{ url?: string }> } } }> }>;
+        };
+        if (handlerTurn === 1) {
+          return makeJsonResponse(200, {
+            candidates: [
+              {
+                content: {
+                  parts: [{ functionCall: { name: "search_client_vault", args: { projectName: "ARC Launch", platform: "canva" } } }],
+                },
+              },
+            ],
+          });
+        }
+        const respPart = body.contents?.flatMap((c) => c.parts ?? []).find((p) => p.functionResponse);
+        toolRespDelivered = Boolean(
+          respPart?.functionResponse?.name === "search_client_vault" &&
+            respPart.functionResponse.response?.items?.[0]?.url === "https://www.canva.com/design/ARC999/view",
+        );
+        return makeJsonResponse(200, {
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "أهو لينك كانفا لمشروع ARC Launch: https://www.canva.com/design/ARC999/view" }],
+              },
+            },
+          ],
+        });
+      },
+    },
+  );
+  assert.equal(e2eRes.status, 200);
+  assert.equal(toolRespDelivered, true);
+  assert.match(String(e2eRes.body.reply), /https:\/\/www\.canva\.com\/design\/ARC999\/view/);
+
+  // (e) Max 3 tool rounds cap: distinct calls stop after 3 rounds and round 4 forces synthesis without tools
+  let roundCounter = 0;
+  let roundExecCount = 0;
+  let fourthRoundHadTools = true;
+  const maxRoundRes = await aiGateway.callAiGatewayWithTools(
+    {
+      systemPrompt: "Sys",
+      messages: [{ role: "user", content: "Check everything" }],
+      tools: [
+        {
+          name: "search_tasks",
+          description: "Tasks",
+          parameters: { type: "object", properties: { query: { type: "string", description: "q" } } },
+        },
+      ],
+      maxToolRounds: 3,
+      executeTool: async () => {
+        roundExecCount += 1;
+        return { tasks: [] };
+      },
+    },
+    {
+      env: { GEMINI_API_KEY: "AIzaRoundCapTest" },
+      fetchImpl: async (_input, init) => {
+        roundCounter += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as { tools?: unknown };
+        if (roundCounter <= 3) {
+          assert.ok(body.tools, `Round ${roundCounter} should allow tools`);
+          return makeJsonResponse(200, {
+            candidates: [
+              { content: { parts: [{ functionCall: { name: "search_tasks", args: { query: `q_${roundCounter}` } } }] } },
+            ],
+          });
+        }
+        fourthRoundHadTools = Boolean(body.tools);
+        return makeJsonResponse(200, {
+          candidates: [{ content: { parts: [{ text: "Final synthesis after 3 tool rounds." }] } }],
+        });
+      },
+    },
+  );
+  assert.equal(maxRoundRes.ok, true);
+  assert.equal(roundExecCount, 3, "Must stop executing tools after max 3 rounds");
+  assert.equal(fourthRoundHadTools, false, "Final synthesis round after cap MUST omit tools");
+});
+
+await test("All 6 adminAiTools work on full non-truncated toolStore + vaultItems & enforce strict ops_admin/hr_admin RBAC walls", async () => {
+  const richDocs: Record<string, Record<string, unknown>> = {
+    ...SAMPLE_DOCS,
+    "workers/w1": {
+      ...SAMPLE_DOCS["workers/w1"],
+      email: "ahmed@mft.com",
+      hireDate: "2025-05-01",
+      hourlyRate: 150,
+      expectedSalary: 25000,
+    },
+    "workSessions/ws_w1_prev": {
+      workerId: "w1",
+      workerName: "Ahmed Ali",
+      date: "2026-11-25",
+      loginTime: new Date(T10_MS - 86_400_000).toISOString(),
+      logoutTime: new Date(T10_MS - 86_400_000 + 8 * 3_600_000).toISOString(),
+      totalWorkTime: 8 * 3_600_000,
+      isActive: false,
+    },
+    "penalties/pen1": {
+      workerId: "w1",
+      workerName: "Ahmed Ali",
+      type: "late_deduction",
+      amount: 200,
+      date: "2026-11-24",
+      reason: "Uncovered late arrival",
+    },
+    "payrollAdjustments/adj1": {
+      workerId: "w2",
+      workerName: "Mona Hassan",
+      type: "bonus",
+      amount: 1000,
+      date: "2026-11-25",
+      reason: "Campaign launch",
+      status: "applied",
+    },
+    "projects/p1/vaultItems/v1": {
+      projectId: "p1",
+      projectName: "ARC Launch",
+      clientName: "ARC Motors",
+      platform: "canva",
+      category: "strategy",
+      categoryLabel: "Strategy",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+      title: "Strategy Silk Meadow Nov",
+      url: "https://www.canva.com/design/DAGsilk/edit",
+      description: "November social strategy deck",
+      tags: ["strategy", "nov"],
+      createdByUid: "uid_ops_doaa",
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+      createdByRole: "ops_admin",
+      updatedByUid: "uid_super",
+      updatedByEmail: "admin@mft.com",
+      updatedByName: "Sherif",
+      updatedByRole: "super_admin",
+      editHistory: [
+        { action: "created", byName: "Doaa", at: "2026-11-01T10:00:00Z", summary: "Added" },
+        { action: "edited", byName: "Sherif", at: "2026-11-05T10:00:00Z", summary: "Updated link" },
+      ],
+    },
+    "tasks/t_edit_20": {
+      title: "Hero Banner Motion v2",
+      description: "Final reel motion graphics with Arabic captions",
+      status: "edit",
+      priority: "urgent",
+      department: "design",
+      assignedTo: ["w2"],
+      assignedWorkerName: "Mona Hassan",
+      assignedByName: "Doaa",
+      assignedByEmail: "doaa@mft.com",
+      projectId: "p1",
+      projectName: "ARC Launch",
+      accountId: "acc1",
+      dueDate: "2026-11-23",
+      briefItems: [{ title: "Motion Ref", link: "https://drive.google.com/file/d/ref1" }],
+      submissions: [{ title: "Cut v1", fileLink: "https://drive.google.com/file/d/cut1", submittedByName: "Mona Hassan" }],
+      edits: [
+        {
+          id: "ed_sherif_1",
+          fileName: "Cut v1",
+          fileLink: "https://drive.google.com/file/d/cut1",
+          notes: "Change intro font size & logo timing",
+          resolved: false,
+          byName: "Sherif",
+          byRole: "super_admin",
+          createdAt: "2026-11-26T10:00:00Z",
+        },
+      ],
+      returnedBySherif: true,
+    },
+  };
+  // Add 18 extra open tasks to prove toolStore has NO 15-item cap!
+  for (let i = 1; i <= 18; i++) {
+    richDocs[`tasks/t_extra_${i}`] = {
+      title: `Bulk Asset #${i}`,
+      status: "assigned",
+      assignedTo: "w1",
+      assignedWorkerName: "Ahmed Ali",
+      assignedByName: "Doaa",
+      assignedByEmail: "doaa@mft.com",
+      projectId: "p1",
+      projectName: "ARC Launch",
+      accountId: "acc1",
+    };
+  }
+
+  const superDb = createMockFirestore(richDocs);
+  const superCtx = await adminAiContext.loadAdminAiContext({
+    role: "super_admin",
+    actorUid: "uid_super",
+    actorEmail: "admin@mft.com",
+    pathname: "/admin/projects",
+    firestore: superDb.client,
+    nowMs: NOW_MS,
+  });
+
+  // Serialized prompt stays slim <= 5500 chars AND shows 5-stage counts + returnedBySherif
+  const slim = adminAiContext.serializeAdminContext(superCtx, 5_500);
+  assert.ok(slim.length <= 5_500, `Serialized context must be <= 5500 chars, got ${slim.length}`);
+  assert.match(slim, /edit\(AM Edit\):1/);
+  assert.match(slim, /returnedBySherif:1/);
+
+  // Super Admin sees all 6 tools
+  assert.deepEqual(
+    adminAiTools.getAdminAiToolDefinitions("super_admin").map((t) => t.name),
+    [
+      "search_tasks",
+      "get_project_details",
+      "search_client_vault",
+      "get_am_workspace_overview",
+      "get_worker_details",
+      "get_hr_and_payroll_summary",
+    ],
+  );
+
+  const superExec = adminAiTools.createAdminAiToolExecutor(superCtx, superDb.client);
+
+  // 1. search_tasks finds Sherif edit task past the old 15-task cap with full briefItems, submissions & unresolved Edits by Sherif (real `notes` plural schema + fileLink)
+  const editTasksRes = (await superExec("search_tasks", { onlySherifEdits: true })) as {
+    totalMatched: number;
+    tasks: Array<{
+      title: string;
+      briefItemsCount: number;
+      submissionsCount: number;
+      unresolvedSherifEdits: Array<{ note: string; fileName?: string; fileLink?: string }>;
+    }>;
+  };
+  assert.equal(editTasksRes.totalMatched, 1);
+  assert.equal(editTasksRes.tasks[0].title, "Hero Banner Motion v2");
+  assert.equal(editTasksRes.tasks[0].briefItemsCount, 1);
+  assert.equal(editTasksRes.tasks[0].submissionsCount, 1);
+  assert.equal(editTasksRes.tasks[0].unresolvedSherifEdits.length, 1);
+  assert.equal(editTasksRes.tasks[0].unresolvedSherifEdits[0].fileName, "Cut v1");
+  assert.equal(editTasksRes.tasks[0].unresolvedSherifEdits[0].fileLink, "https://drive.google.com/file/d/cut1");
+  assert.match(editTasksRes.tasks[0].unresolvedSherifEdits[0].note, /intro font size/);
+
+  // 2. get_project_details returns 5-stage breakdown + vaultItems
+  const projRes = (await superExec("get_project_details", { projectIdOrName: "ARC Launch" })) as {
+    found: boolean;
+    totalTasks: number;
+    stageCounts: { edit: number; assigned: number };
+    vaultItemsCount: number;
+    vaultItems: Array<{ title: string; url: string; editHistoryCount: number }>;
+  };
+  assert.equal(projRes.found, true);
+  assert.ok(projRes.totalTasks >= 20, "Project details must include ALL tasks beyond old 15-item cap");
+  assert.equal(projRes.stageCounts.edit, 1);
+  assert.equal(projRes.vaultItemsCount, 1);
+  assert.equal(projRes.vaultItems[0].url, "https://www.canva.com/design/DAGsilk/edit");
+  assert.equal(projRes.vaultItems[0].editHistoryCount, 2);
+
+  // 3. search_client_vault typo-tolerant query uses cached vaultItems collectionGroup (queried only ONCE!)
+  const vaultRes = (await superExec("search_client_vault", { query: "stratgey silk medow nov" })) as {
+    totalMatched: number;
+    items: Array<{ title: string; url: string; updatedByName: string }>;
+  };
+  assert.equal(vaultRes.totalMatched, 1);
+  assert.equal(vaultRes.items[0].title, "Strategy Silk Meadow Nov");
+  assert.equal(vaultRes.items[0].updatedByName, "Sherif");
+  assert.equal(
+    superDb.queriedCollections.filter((c) => c === "group:vaultItems").length,
+    1,
+    "vaultItems collectionGroup MUST be cached per request",
+  );
+
+  // 4. get_am_workspace_overview
+  const amRes = (await superExec("get_am_workspace_overview", { amEmailOrName: "Doaa" })) as {
+    accountsCount: number;
+    whoAssignedWhat: Record<string, { total: number }>;
+  };
+  assert.equal(amRes.accountsCount, 1);
+  assert.ok((amRes.whoAssignedWhat.Doaa?.total ?? 0) >= 19);
+
+  // 5. get_worker_details for Super Admin includes hireDate, hourlyRate, and lazy-loaded 7d sessions
+  const wSuperRes = (await superExec("get_worker_details", { workerNameOrId: "Ahmed Ali" })) as {
+    found: boolean;
+    worker: { hireDate: string; hourlyRate: number };
+    recent7dSessions: Array<{ date: string; hours: number }>;
+    penalties: Array<{ amount: number }>;
+  };
+  assert.equal(wSuperRes.found, true);
+  assert.equal(wSuperRes.worker.hireDate, "2025-05-01");
+  assert.equal(wSuperRes.worker.hourlyRate, 150);
+  assert.ok(wSuperRes.recent7dSessions.some((s) => s.date === "2026-11-25" && s.hours === 8));
+  assert.equal(wSuperRes.penalties[0].amount, 200);
+
+  // 6. get_hr_and_payroll_summary
+  const hrPenRes = (await superExec("get_hr_and_payroll_summary", { scope: "penalties_and_adjustments" })) as {
+    penaltiesCount: number;
+    payrollAdjustmentsCount: number;
+  };
+  assert.equal(hrPenRes.penaltiesCount, 1);
+  assert.equal(hrPenRes.payrollAdjustmentsCount, 1);
+
+  // STRICT RBAC WALL: ops_admin NEVER sees get_hr_and_payroll_summary OR sensitive HR fields in get_worker_details!
+  const opsToolNames = adminAiTools.getAdminAiToolDefinitions("ops_admin").map((t) => t.name);
+  assert.equal(opsToolNames.includes("get_hr_and_payroll_summary"), false);
+  const opsDb = createMockFirestore(richDocs);
+  const opsCtx = await adminAiContext.loadAdminAiContext({
+    role: "ops_admin",
+    actorUid: "uid_ops_doaa",
+    actorEmail: "doaa@mft.com",
+    pathname: "/admin/workspace",
+    firestore: opsDb.client,
+    nowMs: NOW_MS,
+  });
+  assert.equal(opsCtx.toolStore?.hrWorkers, undefined, "ops_admin toolStore MUST NEVER populate hrWorkers");
+  const opsExec = adminAiTools.createAdminAiToolExecutor(opsCtx, opsDb.client);
+  const opsDeniedHr = (await opsExec("get_hr_and_payroll_summary", { scope: "today_attendance" })) as { error?: string };
+  assert.match(String(opsDeniedHr.error || ""), /Access denied/i);
+
+  const opsWorkerRes = (await opsExec("get_worker_details", { workerNameOrId: "Ahmed Ali" })) as Record<string, unknown>;
+  assert.equal(opsWorkerRes.found, true);
+  const opsWorkerJson = JSON.stringify(opsWorkerRes);
+  assert.equal(opsWorkerJson.includes("hourlyRate"), false, "ops_admin MUST NEVER receive hourlyRate");
+  assert.equal(opsWorkerJson.includes("25000"), false, "ops_admin MUST NEVER receive expectedSalary");
+  assert.equal(opsWorkerJson.includes("2025-05-01"), false, "ops_admin MUST NEVER receive hireDate");
+  assert.equal(opsWorkerJson.includes("recent7dSessions"), false, "ops_admin MUST NEVER receive workSessions");
+
+  // STRICT RBAC WALL: hr_admin NEVER sees ops/vault tools
+  const hrToolNames = adminAiTools.getAdminAiToolDefinitions("hr_admin").map((t) => t.name);
+  assert.deepEqual(hrToolNames, ["get_worker_details", "get_hr_and_payroll_summary"]);
+  const hrCtx = await adminAiContext.loadAdminAiContext({
+    role: "hr_admin",
+    actorUid: "uid_hr",
+    actorEmail: "hr@mft.com",
+    pathname: "/admin/hr",
+    firestore: superDb.client,
+    nowMs: NOW_MS,
+  });
+  const hrExec = adminAiTools.createAdminAiToolExecutor(hrCtx, superDb.client);
+  const hrDeniedVault = (await hrExec("search_client_vault", { query: "silk" })) as { error?: string };
+  assert.match(String(hrDeniedVault.error || ""), /Access denied/i);
+
+  // Local fallback handles Vault & Edits by Sherif cleanly
+  const localEdits = adminAiLocal.runAdminAiLocal("مين عنده تعديلات شريف؟", superCtx);
+  assert.match(localEdits.reply, /Hero Banner Motion v2/);
+  assert.match(localEdits.reply, /intro font size/);
+  const localVault = adminAiLocal.runAdminAiLocal("فين ملفات العميل لمشروع ARC Launch على كانفا؟", superCtx);
+  assert.match(localVault.reply, /Client Data Vault/);
+  assert.ok(localVault.actions.some((a) => a.href.includes("view=vault")));
+
+  // B13 / B12 fixes: analytical status breakdown produces ZERO false-positive create_task/generate_report drafts,
+  // en-US enforces strict English-only output even with Arabic DB values, and voiceMode forbids bullets/MSA openers
+  const analyticalQuery =
+    "Give me a full status breakdown of all overdue tasks, who assigned each one, and which files have unresolved Sherif edits.";
+  assert.equal(adminAiLocal.hasTaskCreationIntent(analyticalQuery), false);
+  assert.deepEqual(adminAiLocal.parseAgentDraftsFromPrompt(analyticalQuery, superCtx), []);
+  // Genuine creation/report commands still parse accurately
+  assert.equal(adminAiLocal.hasTaskCreationIntent("Give Ahmed a new task: Export campaign brief"), true);
+  assert.equal(adminAiLocal.parseAgentDraftsFromPrompt("Give me an attendance breakdown report", superCtx)[0]?.type, "generate_report");
+
+  const enPrompt = adminAiLocal.buildAdminSystemPrompt("super_admin", "CTX", { dialect: "en-US" });
+  assert.match(enPrompt, /STRICTLY in clear, fluent English/i);
+  assert.match(enPrompt, /NEVER switch the reply into Arabic/i);
+  const voicePrompt = adminAiLocal.buildAdminSystemPrompt("super_admin", "CTX", {
+    dialect: "ar-EG",
+    voiceMode: true,
+  });
+  assert.match(voicePrompt, /NO markdown bullets/i);
+  assert.match(voicePrompt, /أهلاً بك/);
+});
+
+await test("Whisper verbose_json anti-hallucination strips ghost phrases & silence, falls back to gemini-3.5-transcribe, and emits emptySpeech", async () => {
+  // Direct segment & ghost filter tests
+  assert.equal(audioTranscribe.stripWhisperHallucinations("ترجمة نانسي قنقر"), "");
+  assert.equal(audioTranscribe.stripWhisperHallucinations("اشتركوا في القناة شكراً للمشاهدة"), "");
+  assert.equal(audioTranscribe.stripWhisperHallucinations("Thank you for watching. Subtitles by Amara.org"), "");
+  assert.equal(audioTranscribe.stripWhisperHallucinations("لا لا لا لا لا لا لا لا"), "");
+  assert.equal(
+    audioTranscribe.stripWhisperHallucinations("عايز ملخص تاسك في المشروع في المشروع في المشروع"),
+    "عايز ملخص تاسك في المشروع",
+  );
+  assert.equal(
+    audioTranscribe.filterWhisperVerboseTranscript({
+      text: "ترجمة نانسي قنقر",
+      segments: [{ text: "ترجمة نانسي قنقر", no_speech_prob: 0.82, avg_logprob: -1.4 }],
+    }),
+    "",
+  );
+  assert.equal(
+    audioTranscribe.filterWhisperVerboseTranscript({
+      segments: [
+        { text: "ترجمة نانسي قنقر", no_speech_prob: 0.52, avg_logprob: -1.1 },
+        { text: "وريني تاسكات سيلك ميدو", no_speech_prob: 0.12, avg_logprob: -0.22 },
+      ],
+    }),
+    "وريني تاسكات سيلك ميدو",
+  );
+
+  // End-to-end: Groq returns silence ghost -> falls back to gemini-3.5-transcribe -> returns emptySpeech: true cleanly
+  const sampleAudio = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  let hitGeminiTranscribe = false;
+  const silentRes = await audioTranscribe.transcribeAudioBuffer(
+    { buffer: sampleAudio, mimeType: "audio/webm", dialect: "ar-EG" },
+    {
+      env: { GROQ_API_KEY: "gsk_ghost", GEMINI_API_KEY: "AQ.SilentFallbackKey" },
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("api.groq.com")) {
+          return makeJsonResponse(200, {
+            text: "ترجمة نانسي قنقر",
+            segments: [{ text: "ترجمة نانسي قنقر", no_speech_prob: 0.78, avg_logprob: -1.3 }],
+          });
+        }
+        if (url.includes("gemini-3.5-transcribe")) {
+          hitGeminiTranscribe = true;
+          return makeJsonResponse(200, {
+            candidates: [{ content: { parts: [{ text: "" }] } }],
+          });
+        }
+        return makeJsonResponse(500, {});
+      },
+    },
+  );
+  assert.equal(hitGeminiTranscribe, true, "Ghost-rejected Whisper must fall back to gemini-3.5-transcribe");
+  assert.equal(silentRes.ok, true);
+  assert.equal(silentRes.text, "");
+  assert.equal(silentRes.emptySpeech, true);
+});
+
+await test("audioTts.ts builds valid 44-byte RIFF WAV headers, routes Gemini 3.8 -> 3.1 TTS, gates Groq Orpheus, and voiceSpeech chunks <= 180 chars", async () => {
+  // 1. pcm16ToWavBuffer 44-byte RIFF/WAVE header verification
+  const rawPcm = new Uint8Array(480); // 10ms @ 24kHz 16-bit mono
+  rawPcm.fill(0x2a);
+  const wav = audioTts.pcm16ToWavBuffer(rawPcm, 24_000, 1);
+  assert.equal(wav.byteLength, 44 + 480);
+  assert.equal(String.fromCharCode(wav[0], wav[1], wav[2], wav[3]), "RIFF");
+  assert.equal(String.fromCharCode(wav[8], wav[9], wav[10], wav[11]), "WAVE");
+  assert.equal(String.fromCharCode(wav[12], wav[13], wav[14], wav[15]), "fmt ");
+  assert.equal(String.fromCharCode(wav[36], wav[37], wav[38], wav[39]), "data");
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  assert.equal(view.getUint32(4, true), 36 + 480);
+  assert.equal(view.getUint16(20, true), 1); // PCM
+  assert.equal(view.getUint16(22, true), 1); // mono
+  assert.equal(view.getUint32(24, true), 24_000); // sample rate
+  assert.equal(view.getUint16(34, true), 16); // bitsPerSample
+  assert.equal(view.getUint32(40, true), 480); // data bytes
+
+  // 2. Primary gemini-3.8-flash-lite-tts fails 503 -> falls back to gemini-3.1-flash-tts-preview & wraps L16 PCM into WAV
+  const ttsUrls: string[] = [];
+  const ttsRes = await audioTts.synthesizeSpeechBuffer(
+    { text: "تمام يا شريف! عندك 3 مهام بانتظار المراجعة.", dialect: "ar-EG" },
+    {
+      env: { GEMINI_API_KEY: "AQ.TtsKeyTest" },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        ttsUrls.push(url);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        assert.equal(headers["x-goog-api-key"], "AQ.TtsKeyTest");
+        if (url.includes("gemini-3.8-flash-lite-tts")) {
+          return makeJsonResponse(503, { error: "busy" });
+        }
+        return makeJsonResponse(200, {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: "audio/l16; rate=24000; channels=1",
+                      data: Buffer.from(rawPcm).toString("base64"),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      },
+    },
+  );
+  assert.equal(ttsRes.ok, true);
+  assert.equal(ttsRes.provider, "gemini");
+  assert.equal(ttsRes.model, "gemini-3.1-flash-tts-preview");
+  assert.equal(ttsRes.mimeType, "audio/wav");
+  assert.ok(ttsRes.audio && ttsRes.audio.byteLength === 44 + 480);
+  assert.equal(String.fromCharCode(ttsRes.audio![0], ttsRes.audio![1], ttsRes.audio![2], ttsRes.audio![3]), "RIFF");
+  assert.equal(ttsUrls.length, 2);
+
+  // 3. Groq Orpheus is NOT called unless GROQ_ORPHEUS_TTS_ENABLED === "1"
+  let groqSpeechCalled = false;
+  const noOrpheusRes = await audioTts.synthesizeSpeechBuffer(
+    { text: "Hello", dialect: "en-US" },
+    {
+      env: { GROQ_API_KEY: "gsk_no_orpheus" },
+      fetchImpl: async () => {
+        groqSpeechCalled = true;
+        return new Response(new Uint8Array(100), { status: 200 });
+      },
+    },
+  );
+  assert.equal(groqSpeechCalled, false, "Groq Orpheus must stay disabled unless GROQ_ORPHEUS_TTS_ENABLED=1");
+  assert.equal(noOrpheusRes.ok, false);
+  assert.equal(noOrpheusRes.status, 503);
+
+  // 3b. When GROQ_ORPHEUS_TTS_ENABLED === "1", Groq Orpheus fallback activates cleanly
+  audioTts.clearAudioTtsCache();
+  const orpheusRes = await audioTts.synthesizeSpeechBuffer({
+    text: "أهلاً بك",
+    dialect: "ar-EG",
+    env: { GROQ_API_KEY: "gsk_orpheus", GROQ_ORPHEUS_TTS_ENABLED: "1" },
+    fetchImpl: async (input) => {
+      assert.equal(String(input), "https://api.groq.com/openai/v1/audio/speech");
+      return new Response(wav, { status: 200, headers: { "Content-Type": "audio/wav" } });
+    },
+  });
+  assert.equal(orpheusRes.ok, true);
+  assert.equal(orpheusRes.provider, "groq");
+  assert.equal(orpheusRes.model, "canopylabs/orpheus-arabic-saudi");
+
+  // 3c. FIFO in-memory TTS cache (max 24 entries): repeat ${dialect}:${text} hits cache w/ cloned Uint8Array & evicts oldest past 24
+  audioTts.clearAudioTtsCache();
+  let cacheFetchCount = 0;
+  const cachedFetch = async () => {
+    cacheFetchCount += 1;
+    return makeJsonResponse(200, {
+      candidates: [
+        {
+          content: {
+            parts: [{ inlineData: { mimeType: "audio/wav", data: Buffer.from(wav).toString("base64") } }],
+          },
+        },
+      ],
+    });
+  };
+  const c1 = await audioTts.synthesizeSpeechBuffer(
+    { text: "كاش اختبار رقم 0", dialect: "ar-EG" },
+    { env: { GEMINI_API_KEY: "AQ.CacheKey" }, fetchImpl: cachedFetch },
+  );
+  const c2 = await audioTts.synthesizeSpeechBuffer(
+    { text: "كاش اختبار رقم 0", dialect: "ar-EG" },
+    { env: { GEMINI_API_KEY: "AQ.CacheKey" }, fetchImpl: cachedFetch },
+  );
+  assert.equal(c1.ok, true);
+  assert.equal(c2.ok, true);
+  assert.equal(cacheFetchCount, 1, "Identical repeat TTS request MUST be served from in-memory cache");
+  assert.notEqual(c1.audio, c2.audio, "Cached TTS response MUST return a cloned Uint8Array");
+  for (let i = 1; i <= 24; i++) {
+    await audioTts.synthesizeSpeechBuffer(
+      { text: `كاش اختبار رقم ${i}`, dialect: "ar-EG" },
+      { env: { GEMINI_API_KEY: "AQ.CacheKey" }, fetchImpl: cachedFetch },
+    );
+  }
+  assert.equal(cacheFetchCount, 25);
+  await audioTts.synthesizeSpeechBuffer(
+    { text: "كاش اختبار رقم 0", dialect: "ar-EG" },
+    { env: { GEMINI_API_KEY: "AQ.CacheKey" }, fetchImpl: cachedFetch },
+  );
+  assert.equal(cacheFetchCount, 26, "Oldest entry (0) MUST evict under 24-entry FIFO cap");
+  audioTts.clearAudioTtsCache();
+
+  // 4. voiceSpeech.chunkTextForSpeech splits long Arabic/English text into <= 180 char chunks
+  const longArabic =
+    "تمام يا شريف! عندك دلوقتي 4 مهام مفتوحة على مشروع سيلك ميدو. المهمة الأولى هي مراجعة كالندر نوفمبر، والمهمة التانية هي تعديل الريلز الجديدة حسب ملاحظاتك الأخيرة. كمان فيه لينك استراتيجية نوفمبر على كانفا ومود بورد جديد على جوجل درايف تقدر تفتحه فوراً من الفولت. هل تحب أجهزلك تقرير كامل بالمهام المتأخرة؟";
+  const chunks = voiceSpeech.chunkTextForSpeech(longArabic, 180);
+  assert.ok(chunks.length >= 2, "Long Arabic text must split into multiple chunks");
+  for (const ch of chunks) {
+    assert.ok(ch.length <= 180, `Chunk exceeded 180 chars: ${ch.length}`);
+  }
+
+  // 5. Route & Drawer wiring audit for TTS + VAD + default Whisper + hints + emptySpeech
+  const ttsRoute = fs.readFileSync(path.join(rootDir, "src/app/api/ai/admin/tts/route.ts"), "utf8");
+  assert.match(ttsRoute, /verifyAdminAiRequest/);
+  assert.match(ttsRoute, /defaultAdminAiRateLimiter/);
+  assert.match(ttsRoute, /Cache-Control":\s*"no-store"/);
+  assert.match(ttsRoute, /fallback:\s*"browser"/);
+
+  const drawerSrc = fs.readFileSync(path.join(rootDir, "src/components/admin/AdminAiDrawer.tsx"), "utf8");
+  assert.match(drawerSrc, /useState\(true\)/, "useWhisperMode should default to true");
+  assert.match(drawerSrc, /\/api\/ai\/admin\/tts/);
+  assert.match(drawerSrc, /form\.append\("hints"/);
+  assert.match(drawerSrc, /emptySpeech/);
+  assert.match(drawerSrc, /onVolumeLevel/);
+  assert.match(drawerSrc, /onAutoStop/);
+  assert.match(drawerSrc, /silenceTimeoutMs:\s*1_800/);
+  assert.match(drawerSrc, /350/);
+
+  const voiceSrc = fs.readFileSync(path.join(rootDir, "src/lib/admin/voiceSpeech.ts"), "utf8");
+  assert.match(voiceSrc, /lastInterim/);
+  assert.match(voiceSrc, /echoCancellation:\s*true/);
+  assert.match(voiceSrc, /noiseSuppression:\s*true/);
+  assert.match(voiceSrc, /autoGainControl:\s*true/);
+  assert.match(voiceSrc, /createAnalyser/);
+  assert.match(voiceSrc, /unlockAudioPlayback/);
+  assert.match(voiceSrc, /speakTextWithNeuralTts/);
+  assert.match(voiceSrc, /60\)/);
+  assert.match(voiceSrc, /hasArabic\s*&&\s*!picked/);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

@@ -81,6 +81,12 @@ export interface OpsSnapshot {
   taskAssignerCounts: Array<{ assigner: string; count: number }>;
   tasksTotal: number;
   openTasks: number;
+  assignedCount?: number;
+  editCount?: number;
+  pendingApprovalCount?: number;
+  overdueCount?: number;
+  completedCount?: number;
+  returnedBySherifCount?: number;
   pendingApprovalTasks: Array<{
     id: string;
     title: string;
@@ -150,6 +156,174 @@ export interface HrSnapshot {
   policySummary: string;
 }
 
+export interface AdminToolTaskBriefItem {
+  title: string;
+  link?: string;
+  description?: string;
+}
+
+export interface AdminToolTaskSubmission {
+  title: string;
+  fileLink?: string;
+  note?: string;
+  submittedByName?: string;
+  submittedAt?: string;
+}
+
+export interface AdminToolTaskEdit {
+  fileName?: string;
+  fileLink?: string;
+  note: string;
+  resolved: boolean;
+  byName?: string;
+  at?: string;
+}
+
+export interface AdminToolTaskRecord {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  priority: string;
+  department: string;
+  dueDate: string | null;
+  assignedTo: string[];
+  assignedWorkerNames: string[];
+  assignedByName?: string;
+  assignedByEmail?: string;
+  projectId?: string;
+  projectName: string;
+  accountId?: string;
+  briefItems: AdminToolTaskBriefItem[];
+  submissions: AdminToolTaskSubmission[];
+  edits: AdminToolTaskEdit[];
+  returnedBySherif: boolean;
+  rejectionReason?: string;
+}
+
+export interface AdminToolProjectRecord {
+  id: string;
+  name: string;
+  clientName: string;
+  status: string;
+  description: string;
+  accountIds: string[];
+  accountManagerEmails: string[];
+  accountManagerNames: string[];
+  inMyWorkspace?: boolean;
+}
+
+export interface AdminToolAccountRecord {
+  id: string;
+  name: string;
+  industry: string;
+  status: string;
+  priority: string;
+  ownerName: string;
+  ownerEmail: string;
+  linkedProjectIds: string[];
+  contactName: string;
+  notes: string;
+}
+
+export interface AdminToolHrWorkerRecord {
+  id: string;
+  name: string;
+  email: string;
+  department: string;
+  role: string;
+  status: string;
+  hireDate: string | null;
+  systemStartDate: string | null;
+  hourlyRate: number;
+  expectedSalary: number;
+  employmentType: string;
+}
+
+export interface AdminToolHrExceptionRecord {
+  id: string;
+  workerId: string;
+  workerName: string;
+  type: string;
+  status: string;
+  date: string;
+  endDate?: string;
+  minutes?: number;
+  leaveDays?: number;
+  reason?: string;
+  adminResponse?: string;
+}
+
+export interface AdminToolHrReimbursementRecord {
+  id: string;
+  workerId: string;
+  workerName: string;
+  type: string;
+  stage: string;
+  amount: number;
+  invoiceAmount?: number;
+  approvedAmount?: number;
+  date: string;
+  purpose: string;
+  routeFrom?: string;
+  routeTo?: string;
+}
+
+export interface AdminToolHrSessionRecord {
+  id: string;
+  workerId: string;
+  workerName: string;
+  department: string;
+  staffRole?: string;
+  date: string;
+  clockIn: string;
+  isActive: boolean;
+  idle: boolean;
+  late: boolean;
+  hours: number;
+  currentTaskTitle?: string;
+}
+
+export interface AdminToolHrPenaltyRecord {
+  id: string;
+  workerId: string;
+  workerName: string;
+  type: string;
+  amount: number;
+  date: string;
+  reason: string;
+}
+
+export interface AdminToolHrAdjustmentRecord {
+  id: string;
+  workerId: string;
+  workerName: string;
+  type: string;
+  amount: number;
+  date: string;
+  reason: string;
+  status: string;
+}
+
+/**
+ * Full RBAC-scoped records kept in memory ONLY for server-side tool execution.
+ * NEVER serialized into `serializeAdminContext(...)` so prompts stay slim & token-safe.
+ */
+export interface AdminAiToolStore {
+  tasks: AdminToolTaskRecord[];
+  projects: AdminToolProjectRecord[];
+  workspaceAccounts: AdminToolAccountRecord[];
+  approvedRoster: SafeWorkerRosterEntry[];
+  /** Strictly populated for `super_admin` and `hr_admin` ONLY (undefined for `ops_admin`). */
+  hrWorkers?: AdminToolHrWorkerRecord[];
+  hrExceptions?: AdminToolHrExceptionRecord[];
+  hrReimbursements?: AdminToolHrReimbursementRecord[];
+  hrTodaySessions?: AdminToolHrSessionRecord[];
+  hrPenalties?: AdminToolHrPenaltyRecord[];
+  hrPayrollAdjustments?: AdminToolHrAdjustmentRecord[];
+  hrSettingsMerged?: HrSettings;
+}
+
 export interface AdminAiWorkspaceContext {
   role: AdminRole;
   actorUid?: string;
@@ -160,6 +334,8 @@ export interface AdminAiWorkspaceContext {
   ops?: OpsSnapshot;
   hr?: HrSnapshot;
   recentActivity?: Array<{ action: string; entity: string; label: string }>;
+  /** Non-serialized full role-scoped store for server-side AI tool execution. */
+  toolStore?: AdminAiToolStore;
 }
 
 function str(val: unknown, fallback = ""): string {
@@ -283,6 +459,7 @@ export async function loadAdminAiContext(params: {
     reimbursementsRes,
     holidaysRes,
     penaltiesRes,
+    payrollAdjustmentsRes,
     hrSettingsRes,
     activityRes,
   ] = await Promise.allSettled([
@@ -304,6 +481,7 @@ export async function loadAdminAiContext(params: {
     canHr ? safeQuery("reimbursements") : Promise.resolve([]),
     canHr ? safeQuery("holidays") : Promise.resolve([]),
     canHr ? safeQuery("penalties") : Promise.resolve([]),
+    canHr ? safeQuery("payrollAdjustments") : Promise.resolve([]),
     canHr ? safeDoc("settings/hr") : Promise.resolve(null),
     isSuper ? safeQuery("activityLog") : Promise.resolve([]),
   ]);
@@ -313,6 +491,14 @@ export async function loadAdminAiContext(params: {
   const approvedRoster = allRoster.filter((w) => w.status === "approved");
   const workerNameById = new Map(allRoster.map((w) => [w.id, w.name]));
   const approvedIdSet = new Set(approvedRoster.map((w) => w.id));
+
+  const toolStore: AdminAiToolStore = {
+    tasks: [],
+    projects: [],
+    workspaceAccounts: [],
+    approvedRoster,
+  };
+  ctx.toolStore = toolStore;
 
   if (canOps) {
     const rawProjectDocs = projectsRes.status === "fulfilled" ? projectsRes.value : [];
@@ -488,35 +674,189 @@ export async function loadAdminAiContext(params: {
     const openTasksList: NonNullable<OpsSnapshot["openTasksList"]> = [];
     const assignerCountMap = new Map<string, number>();
     let openTasks = 0;
+    let assignedCount = 0;
     let inProgressCount = 0;
+    let editCount = 0;
+    let pendingApprovalCount = 0;
+    let overdueCount = 0;
+    let completedCount = 0;
+    let returnedBySherifCount = 0;
+
+    // Populate full non-serialized Ops records for tool calling (strictly RBAC-scoped)
+    toolStore.workspaceAccounts = workspaceDocs.map((acc) => ({
+      id: acc.id,
+      name: str(acc.data.name, "Account"),
+      industry: str(acc.data.industry),
+      status: str(acc.data.status, "active"),
+      priority: str(acc.data.priority, "normal"),
+      ownerName: str(acc.data.ownerName || acc.data.ownerEmail, "Account Manager"),
+      ownerEmail: str(acc.data.ownerEmail).toLowerCase(),
+      linkedProjectIds: Array.isArray(acc.data.linkedProjectIds)
+        ? acc.data.linkedProjectIds.filter((x): x is string => typeof x === "string")
+        : [],
+      contactName: str(acc.data.contactName),
+      notes: str(acc.data.notes).slice(0, 300),
+    }));
+
+    toolStore.projects = projectDocs.map((p) => {
+      const pl = projectLikeById.get(p.id)!;
+      const amProfiles = getProjectAmProfiles(pl, isSuper ? fullAccountsForShared : null);
+      const projAccIds = getProjectAccountIds(pl);
+      const safeAccIds = isOpsOnly
+        ? projAccIds.filter((id) => ownedAccountIdSet.has(id))
+        : projAccIds;
+      return {
+        id: p.id,
+        name: str(p.data.name, "Untitled"),
+        clientName: str(p.data.clientName || p.data.client, "—"),
+        status: str(p.data.status, "active"),
+        description: str(p.data.description).slice(0, 500),
+        accountIds: safeAccIds,
+        accountManagerEmails: amProfiles.map((a) => a.email),
+        accountManagerNames: amProfiles.map((a) => a.name),
+        ...(isOpsOnly ? { inMyWorkspace: ownedProjectIdSet.has(p.id) } : {}),
+      };
+    });
+
+    const projectNameById = new Map(toolStore.projects.map((p) => [p.id, p.name]));
 
     for (const t of taskDocs) {
       const status = str(t.data.status, "assigned");
       const title = str(t.data.title, "Untitled Task");
+      const assignedIds: string[] = Array.isArray(t.data.assignedTo)
+        ? t.data.assignedTo.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : typeof t.data.assignedTo === "string" && t.data.assignedTo.trim()
+          ? [t.data.assignedTo.trim()]
+          : [];
+      const assignedWorkerNames =
+        assignedIds.length > 0
+          ? assignedIds.map((id) => workerNameById.get(id) ?? id)
+          : str(t.data.assignedWorkerName)
+            ? [str(t.data.assignedWorkerName)]
+            : [];
       const assignee =
         str(t.data.assignedWorkerName) ||
-        (typeof t.data.assignedTo === "string" ? workerNameById.get(t.data.assignedTo) ?? t.data.assignedTo : "Unassigned");
-      const assignedBy = str(t.data.assignedByName || t.data.assignedByEmail || t.data.createdByName) || undefined;
+        (assignedWorkerNames.length > 0 ? assignedWorkerNames.join(", ") : "Unassigned");
+      const assignedByName = str(t.data.assignedByName || t.data.createdByName) || undefined;
+      const assignedByEmail = str(t.data.assignedByEmail || t.data.createdByEmail).toLowerCase() || undefined;
+      const assignedBy = assignedByName || assignedByEmail || undefined;
       if (assignedBy) {
         assignerCountMap.set(assignedBy, (assignerCountMap.get(assignedBy) ?? 0) + 1);
       }
-      const project = str(t.data.projectName, "General");
+      const projectId = str(t.data.projectId) || undefined;
+      const project = str(t.data.projectName) || (projectId ? projectNameById.get(projectId) : undefined) || "General";
+      const dueYmd = parseDueYmd(t.data.dueDate);
 
-      if (status !== "completed") {
+      // Normalize briefItems (with legacy subtasks fallback)
+      const rawBrief = Array.isArray(t.data.briefItems)
+        ? t.data.briefItems
+        : Array.isArray(t.data.subtasks)
+          ? t.data.subtasks
+          : [];
+      const briefItems: AdminToolTaskBriefItem[] = [];
+      for (const b of rawBrief) {
+        if (typeof b === "string" && b.trim()) {
+          briefItems.push({ title: b.trim() });
+        } else if (b && typeof b === "object") {
+          const rec = b as Record<string, unknown>;
+          const bt = str(rec.title || rec.text);
+          if (!bt) continue;
+          const bl = str(rec.link || rec.url);
+          const bd = str(rec.description || rec.note);
+          briefItems.push({
+            title: bt,
+            ...(bl ? { link: bl } : {}),
+            ...(bd ? { description: bd.slice(0, 260) } : {}),
+          });
+        }
+      }
+
+      // Normalize submissions
+      const rawSubs = Array.isArray(t.data.submissions) ? t.data.submissions : [];
+      const submissions: AdminToolTaskSubmission[] = [];
+      for (const s of rawSubs) {
+        if (!s || typeof s !== "object") continue;
+        const rec = s as Record<string, unknown>;
+        const st = str(rec.title || rec.fileName || "Submission");
+        const sl = str(rec.fileLink || rec.link || rec.url);
+        const sn = str(rec.note || rec.description);
+        submissions.push({
+          title: st,
+          ...(sl ? { fileLink: sl } : {}),
+          ...(sn ? { note: sn.slice(0, 240) } : {}),
+          ...(str(rec.submittedByName) ? { submittedByName: str(rec.submittedByName) } : {}),
+          ...(str(rec.submittedAt) ? { submittedAt: str(rec.submittedAt) } : {}),
+        });
+      }
+
+      // Normalize file-specific Edits by Sherif (real TaskEditItem uses `notes` plural + `fileName` + `fileLink` + `createdAt`)
+      const rawEdits = Array.isArray(t.data.edits) ? t.data.edits : [];
+      const edits: AdminToolTaskEdit[] = [];
+      for (const e of rawEdits) {
+        if (!e || typeof e !== "object") continue;
+        const rec = e as Record<string, unknown>;
+        const note = str(rec.notes || rec.note || rec.editNote || rec.text);
+        if (!note) continue;
+        const fileLink = str(rec.fileLink || rec.link || rec.url);
+        edits.push({
+          ...(str(rec.fileName || rec.fileTitle) ? { fileName: str(rec.fileName || rec.fileTitle) } : {}),
+          ...(fileLink ? { fileLink } : {}),
+          note: note.slice(0, 320),
+          resolved: rec.resolved === true,
+          ...(str(rec.byName || rec.createdByName) ? { byName: str(rec.byName || rec.createdByName) } : {}),
+          ...(str(rec.at || rec.createdAt) ? { at: str(rec.at || rec.createdAt) } : {}),
+        });
+      }
+
+      const hasUnresolvedEdits = edits.some((e) => !e.resolved);
+      const returnedBySherif =
+        status !== "completed" && (t.data.returnedBySherif === true || hasUnresolvedEdits);
+
+      toolStore.tasks.push({
+        id: t.id,
+        title,
+        description: str(t.data.description).slice(0, 600),
+        status,
+        priority: str(t.data.priority, "medium"),
+        department: str(t.data.department, "general"),
+        dueDate: dueYmd,
+        assignedTo: assignedIds,
+        assignedWorkerNames,
+        ...(assignedByName ? { assignedByName } : {}),
+        ...(assignedByEmail ? { assignedByEmail } : {}),
+        ...(projectId ? { projectId } : {}),
+        projectName: project,
+        ...(str(t.data.accountId) ? { accountId: str(t.data.accountId) } : {}),
+        briefItems,
+        submissions,
+        edits,
+        returnedBySherif,
+        ...(str(t.data.rejectionReason) ? { rejectionReason: str(t.data.rejectionReason).slice(0, 300) } : {}),
+      });
+
+      if (status === "completed") {
+        completedCount += 1;
+      } else {
         openTasks += 1;
-        if (status === "in-progress") inProgressCount += 1;
+        if (status === "assigned") assignedCount += 1;
+        else if (status === "in-progress") inProgressCount += 1;
+        else if (status === "edit") editCount += 1;
+        if (returnedBySherif) returnedBySherifCount += 1;
         if (openTasksList.length < 15) {
           openTasksList.push({ id: t.id, title, status, assignee, assignedBy, project });
         }
       }
 
-      if (status === "pending-approval" && pendingApprovalTasks.length < 8) {
-        pendingApprovalTasks.push({ id: t.id, title, assignee, assignedBy, project });
+      if (status === "pending-approval") {
+        pendingApprovalCount += 1;
+        if (pendingApprovalTasks.length < 8) {
+          pendingApprovalTasks.push({ id: t.id, title, assignee, assignedBy, project });
+        }
       }
 
-      if (status !== "completed" && overdueTasks.length < 8) {
-        const dueYmd = parseDueYmd(t.data.dueDate);
-        if (dueYmd && dueYmd < todayCairoYmd) {
+      if (status !== "completed" && dueYmd && dueYmd < todayCairoYmd) {
+        overdueCount += 1;
+        if (overdueTasks.length < 8) {
           overdueTasks.push({ id: t.id, title, assignee, assignedBy, dueDate: dueYmd });
         }
       }
@@ -562,6 +902,12 @@ export async function loadAdminAiContext(params: {
       taskAssignerCounts,
       tasksTotal: taskDocs.length,
       openTasks,
+      assignedCount,
+      editCount,
+      pendingApprovalCount,
+      overdueCount,
+      completedCount,
+      returnedBySherifCount,
       pendingApprovalTasks,
       overdueTasks,
       openTasksList,
@@ -582,6 +928,7 @@ export async function loadAdminAiContext(params: {
     const reimbDocs = reimbursementsRes.status === "fulfilled" ? reimbursementsRes.value : [];
     const holidayDocs = holidaysRes.status === "fulfilled" ? holidaysRes.value : [];
     const penaltyDocs = penaltiesRes.status === "fulfilled" ? penaltiesRes.value : [];
+    const payrollAdjDocs = payrollAdjustmentsRes.status === "fulfilled" ? payrollAdjustmentsRes.value : [];
     const hrSettingsDoc = hrSettingsRes.status === "fulfilled" ? hrSettingsRes.value : null;
 
     const hrSettingsMerged: HrSettings = {
@@ -589,6 +936,7 @@ export async function loadAdminAiContext(params: {
       ...((hrSettingsDoc?.data ?? {}) as Partial<HrSettings>),
     };
     const stdHours = hrSettingsMerged.standardHours || 8;
+    const hrTodaySessions: AdminToolHrSessionRecord[] = [];
 
     const approvedTodayOtByWorker = new Map<string, number>();
     for (const r of approvedOtDocs) {
@@ -633,25 +981,110 @@ export async function loadAdminAiContext(params: {
         : allRoster.find((w) => w.id === wId)?.department || "general";
       const clockIn = formatCairoTime(startMs);
       const approvedOt = approvedTodayOtByWorker.get(wId) ?? 0;
+      const ms = effectiveSessionWorkMs(sData, nowMs, {
+        standardHours: stdHours,
+        approvedOvertimeMinutes: approvedOt,
+      });
+      const hours = Math.round((ms / 3_600_000) * 10) / 10;
+      const isIdle = Boolean(sData.isActive && sData.presenceStatus === "idle");
+      const isLate = !isMissionSession(sData) && isLateTodayHtml(sData, hrSettingsMerged);
+
+      hrTodaySessions.push({
+        id: sDoc.id,
+        workerId: wId,
+        workerName: wName,
+        department: dept,
+        ...(staffBadge ? { staffRole: staffBadge } : {}),
+        date: str(sDoc.data.date, todayCairoYmd),
+        clockIn,
+        isActive: Boolean(!isMissionSession(sData) && sData.isActive),
+        idle: isIdle,
+        late: isLate,
+        hours,
+        ...(str(sDoc.data.currentTaskTitle) ? { currentTaskTitle: str(sDoc.data.currentTaskTitle).slice(0, 120) } : {}),
+      });
 
       if (!isMissionSession(sData) && sData.isActive) {
-        const ms = effectiveSessionWorkMs(sData, nowMs, {
-          standardHours: stdHours,
-          approvedOvertimeMinutes: approvedOt,
-        });
-        const hours = Math.round((ms / 3_600_000) * 10) / 10;
-        const isIdle = sData.presenceStatus === "idle";
         liveOnlineWorkers.push({ name: wName, department: dept, idle: isIdle, hours, clockIn });
         if (isIdle) idleTodayWorkers.push(staffBadge ? `${wName} (${staffBadge})` : wName);
       }
 
-      if (!isMissionSession(sData) && isLateTodayHtml(sData, hrSettingsMerged)) {
+      if (isLate) {
         lateTodayWorkers.push({
           name: staffBadge ? `${wName} (${staffBadge})` : wName,
           clockIn,
         });
       }
     }
+
+    // Populate HR-only toolStore records (strictly NEVER populated for ops_admin!)
+    toolStore.hrSettingsMerged = hrSettingsMerged;
+    toolStore.hrTodaySessions = hrTodaySessions;
+    toolStore.hrWorkers = allWorkerDocs.map((w) => ({
+      id: w.id,
+      name: workerFullName(w.data, w.id),
+      email: str(w.data.email).toLowerCase(),
+      department: str(w.data.department, "general"),
+      role: str(w.data.role, "member"),
+      status: str(w.data.status, "pending"),
+      hireDate: parseDueYmd(w.data.hireDate || w.data.joiningDate),
+      systemStartDate: parseDueYmd(w.data.systemStartDate || w.data.attendanceStartDate),
+      hourlyRate: num(w.data.hourlyRate, 0),
+      expectedSalary: num(w.data.expectedSalary || w.data.monthlySalary, 0),
+      employmentType: str(w.data.employmentType, "full-time"),
+    }));
+    const mergedExById = new Map<string, FirestoreDocRecord>();
+    for (const d of [...pendingExDocs, ...approvedOtDocs]) {
+      mergedExById.set(d.id, d);
+    }
+    toolStore.hrExceptions = Array.from(mergedExById.values()).map((e) => ({
+      id: e.id,
+      workerId: str(e.data.workerId),
+      workerName: str(e.data.workerName) || workerNameById.get(str(e.data.workerId)) || "Worker",
+      type: str(e.data.type, "exception"),
+      status: str(e.data.status, "pending"),
+      date: str(e.data.exceptionDate || e.data.date, todayCairoYmd),
+      ...(str(e.data.endDate) ? { endDate: str(e.data.endDate) } : {}),
+      ...(num(e.data.lateMinutes ?? e.data.overtimeMinutes, 0) > 0
+        ? { minutes: num(e.data.lateMinutes ?? e.data.overtimeMinutes, 0) }
+        : {}),
+      ...(num(e.data.leaveDays, 0) > 0 ? { leaveDays: num(e.data.leaveDays, 0) } : {}),
+      ...(str(e.data.reason) ? { reason: str(e.data.reason).slice(0, 240) } : {}),
+      ...(str(e.data.adminResponse) ? { adminResponse: str(e.data.adminResponse).slice(0, 240) } : {}),
+    }));
+    toolStore.hrReimbursements = reimbDocs.map((r) => ({
+      id: r.id,
+      workerId: str(r.data.workerId),
+      workerName: str(r.data.workerName) || workerNameById.get(str(r.data.workerId)) || "Worker",
+      type: str(r.data.type, "outdoor"),
+      stage: str(r.data.stage, "review"),
+      amount: num(r.data.amount, 0),
+      ...(num(r.data.invoiceAmount, 0) > 0 ? { invoiceAmount: num(r.data.invoiceAmount, 0) } : {}),
+      ...(num(r.data.approvedAmount, 0) > 0 ? { approvedAmount: num(r.data.approvedAmount, 0) } : {}),
+      date: str(r.data.date, todayCairoYmd),
+      purpose: str(r.data.purpose).slice(0, 200),
+      ...(str(r.data.routeFrom) ? { routeFrom: str(r.data.routeFrom) } : {}),
+      ...(str(r.data.routeTo) ? { routeTo: str(r.data.routeTo) } : {}),
+    }));
+    toolStore.hrPenalties = penaltyDocs.map((p) => ({
+      id: p.id,
+      workerId: str(p.data.workerId),
+      workerName: str(p.data.workerName) || workerNameById.get(str(p.data.workerId)) || "Worker",
+      type: str(p.data.type, "penalty"),
+      amount: num(p.data.amount, 0),
+      date: str(p.data.date, todayCairoYmd),
+      reason: str(p.data.reason).slice(0, 220),
+    }));
+    toolStore.hrPayrollAdjustments = payrollAdjDocs.map((a) => ({
+      id: a.id,
+      workerId: str(a.data.workerId),
+      workerName: str(a.data.workerName) || workerNameById.get(str(a.data.workerId)) || "Worker",
+      type: str(a.data.type, "adjustment"),
+      amount: num(a.data.amount, 0),
+      date: str(a.data.date, todayCairoYmd),
+      reason: str(a.data.reason).slice(0, 220),
+      status: str(a.data.status, "applied"),
+    }));
 
     const pendingReimbs = reimbDocs.filter((r) => {
       const st = str(r.data.stage);
@@ -720,9 +1153,9 @@ export async function loadAdminAiContext(params: {
 
 /**
  * Serializes the role-scoped workspace context into a compact prompt block
- * strictly bounded to `<= maxChars` (default 6,200 chars, safely below Groq's 8K TPM ceiling).
+ * strictly bounded to `<= maxChars` (default 5,500 chars, safely below Groq's 8K TPM ceiling).
  */
-export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6_200): string {
+export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 5_500): string {
   const lines: string[] = [
     `Date (Africa/Cairo): ${ctx.todayCairoYmd} ${ctx.cairoTimeLabel} | Admin Role: ${ctx.role} | Current Page: ${ctx.pathname}`,
   ];
@@ -730,10 +1163,13 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 6
   if (ctx.ops) {
     const o = ctx.ops;
     const isOpsOnly = ctx.role === "ops_admin";
+    const pendingCount = o.pendingApprovalCount ?? o.pendingApprovalTasks.length;
+    const totalOverdue = o.overdueCount ?? o.overdueTasks.length;
+    const stageBreakdown = `assigned:${o.assignedCount ?? 0}, in-progress:${o.inProgressCount}, edit(AM Edit):${o.editCount ?? 0}, pending-approval(Review by Sherif):${pendingCount}, completed:${o.completedCount ?? 0}, returnedBySherif:${o.returnedBySherifCount ?? 0}`;
     lines.push(
       isOpsOnly
-        ? `[MY WORKSPACE] My Accounts: ${o.workspaceAccountsTotal}. Projects: ${o.myWorkspaceProjectsCount ?? o.projectsTotal} in my workspace / ${o.projectsTotal} studio total (${o.activeProjects.length} active). My Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue.`
-        : `[OPS] Workspace Accounts: ${o.workspaceAccountsTotal}. Projects: ${o.projectsTotal} total, ${o.activeProjects.length} active. Tasks: ${o.tasksTotal} total, ${o.openTasks} open, ${o.inProgressCount} in-progress, ${o.pendingApprovalTasks.length} pending-approval, ${o.overdueTasks.length} overdue. New client submissions: ${o.newSubmissionsCount}. Client portals: ${o.clientPortalsCount}.`,
+        ? `[MY WORKSPACE] My Accounts: ${o.workspaceAccountsTotal}. Projects: ${o.myWorkspaceProjectsCount ?? o.projectsTotal} in my workspace / ${o.projectsTotal} studio total (${o.activeProjects.length} active). My Tasks: ${o.tasksTotal} total, ${o.openTasks} open (${stageBreakdown}), ${totalOverdue} overdue.`
+        : `[OPS] Workspace Accounts: ${o.workspaceAccountsTotal}. Projects: ${o.projectsTotal} total, ${o.activeProjects.length} active. Tasks: ${o.tasksTotal} total, ${o.openTasks} open (${stageBreakdown}), ${totalOverdue} overdue. New client submissions: ${o.newSubmissionsCount}. Client portals: ${o.clientPortalsCount}.`,
     );
     if (o.workspaceAccounts.length > 0) {
       lines.push(
