@@ -1701,6 +1701,80 @@ await test("Cron route runs reconcileSherifTaskReminders unconditionally alongsi
   assert.equal(vercelJson.crons[0].schedule, "0 22 * * *", "vercel.json MUST remain daily Hobby schedule 0 22 * * *");
 });
 
+await test("buildManualWorkSessionPayload handles normal, cross-midnight, lateness, overtime, and open shifts in Cairo TZ", () => {
+  const normal = workTime.buildManualWorkSessionPayload({
+    workerId: "w1",
+    workerName: "Sara",
+    date: "2026-12-01",
+    clockInHm: "10:15",
+    clockOutHm: "18:15",
+    shiftStartTime: "10:00",
+    gracePeriodMinutes: 60,
+  });
+  assert.equal(normal.sessionId, "w1_2026-12-01");
+  assert.equal(normal.isLate, false);
+  assert.equal(normal.attendanceStatus, "on-time");
+  assert.equal(normal.totalWorkTimeMs, 8 * HOUR);
+  assert.equal(cairoTime.cairoYmd(normal.loginDate), "2026-12-01");
+
+  const overnight = workTime.buildManualWorkSessionPayload({
+    workerId: "w1",
+    workerName: "Sara",
+    date: "2026-12-01",
+    clockInHm: "22:00",
+    clockOutHm: "04:00",
+  });
+  assert.ok(overnight.logoutDate);
+  assert.equal(cairoTime.cairoYmd(overnight.logoutDate!), "2026-12-02");
+  assert.equal(overnight.totalWorkTimeMs, 6 * HOUR);
+
+  const late = workTime.buildManualWorkSessionPayload({
+    workerId: "w2",
+    workerName: "Omar",
+    date: "2026-12-01",
+    clockInHm: "11:30",
+    clockOutHm: "19:30",
+    shiftStartTime: "10:00",
+    gracePeriodMinutes: 60,
+  });
+  assert.equal(late.isLate, true);
+  assert.equal(late.attendanceStatus, "late");
+
+  const veryLate = workTime.buildManualWorkSessionPayload({
+    workerId: "w2",
+    workerName: "Omar",
+    date: "2026-12-01",
+    clockInHm: "13:15",
+    clockOutHm: "21:15",
+    shiftStartTime: "10:00",
+    gracePeriodMinutes: 60,
+  });
+  assert.equal(veryLate.isLate, true);
+  assert.equal(veryLate.attendanceStatus, "very-late");
+
+  const withOt = workTime.buildManualWorkSessionPayload({
+    workerId: "w3",
+    workerName: "Nour",
+    date: "2026-12-01",
+    clockInHm: "10:00",
+    clockOutHm: "20:00",
+    standardHours: 8,
+    overtimeMinutes: 120,
+  });
+  assert.equal(withOt.allowedShiftMs, 10 * HOUR);
+  assert.equal(withOt.totalWorkTimeMs, 10 * HOUR);
+
+  const openShift = workTime.buildManualWorkSessionPayload({
+    workerId: "w4",
+    workerName: "Ali",
+    date: "2026-12-01",
+    clockInHm: "10:30",
+    clockOutHm: null,
+  });
+  assert.equal(openShift.logoutDate, null);
+  assert.equal(openShift.totalWorkTimeMs, 0);
+});
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   console.log("Failed:\n - " + failures.join("\n - "));

@@ -24,6 +24,7 @@ import {
   validateReimbursement,
   isPolicy2026Active,
   completedMonthsBetween,
+  effectiveLeaveDaysForRequest,
   parseYmd,
 } from "../src/lib/admin/hrPolicy2026.ts";
 
@@ -410,6 +411,40 @@ test("validatePermissionRequest: blocks duplicate permission of the same kind on
   assert.equal(v.ok, false);
   assert.equal(v.reasonCode, "over_single_cap");
   assert.deepEqual(v.allowedDurations, []);
+});
+
+test("effectiveLeaveDaysForRequest: multi-day range skips Cairo Fri/Sat weekends & holidays", () => {
+  // 2026-12-03 (Thu) .. 2026-12-07 (Mon) = 5 calendar days -> Thu, Sun, Mon = 3 working days
+  const threeDays = effectiveLeaveDaysForRequest(
+    { exceptionDate: "2026-12-03", endDate: "2026-12-07" },
+    [5, 6],
+    [],
+  );
+  assert.equal(threeDays, 3);
+
+  // Holiday on Sunday 2026-12-06 drops working days to 2
+  const twoDays = effectiveLeaveDaysForRequest(
+    { exceptionDate: "2026-12-03", endDate: "2026-12-07" },
+    [5, 6],
+    ["2026-12-06"],
+  );
+  assert.equal(twoDays, 2);
+
+  // Single day on Friday weekend -> 0 chargeable leave days
+  const weekendDay = effectiveLeaveDaysForRequest(
+    { exceptionDate: "2026-12-04", endDate: "2026-12-04" },
+    [5, 6],
+    [],
+  );
+  assert.equal(weekendDay, 0);
+
+  // Half-day on a working day -> 0.5
+  const halfDay = effectiveLeaveDaysForRequest(
+    { exceptionDate: "2026-12-03", leaveDays: 0.5 },
+    [5, 6],
+    [],
+  );
+  assert.equal(halfDay, 0.5);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

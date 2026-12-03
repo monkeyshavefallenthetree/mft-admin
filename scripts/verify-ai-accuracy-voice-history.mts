@@ -1115,6 +1115,84 @@ await test("8c. New confirmed drafts (reimbursement, task edits, payroll adjustm
   assert.equal(sanitizeAdminAiDraft({ type: "generate_report", reportType: "worker_scorecard", filterWorkerId: "w_esraa" }, "ops_admin", ctx)?.type, "generate_report");
 });
 
+await test("8d. Franco-Arabic report range parsing, LLM period:all override & completed-task metadata isolation", async () => {
+  const ctx = buildFixtureContext();
+
+  // Franco-Arabic range parsing
+  const r10 = parseDateRangeFromText("3ayz rreport a5er 10 days", "2026-12-03");
+  assert.equal(r10?.lastDays, 10);
+  assert.equal(r10?.fromDate, "2026-11-24");
+  assert.equal(r10?.toDate, "2026-12-03");
+
+  const rAyam = parseDateRangeFromText("hatly ta2rir a5er 10 ayam", "2026-12-03");
+  assert.equal(rAyam?.lastDays, 10);
+  assert.equal(rAyam?.fromDate, "2026-11-24");
+
+  const rSlash = parseDateRangeFromText("men 25/10 l7ad 25/11", "2026-12-03");
+  assert.equal(rSlash?.fromDate, "2026-10-25");
+  assert.equal(rSlash?.toDate, "2026-11-25");
+
+  // Local prompt parser builds exact 10-day report draft from Franco-Arabic prompt
+  const drafts = parseAgentDraftsFromPrompt("3ayz rreport a5er 10 days", ctx);
+  assert.equal(drafts.length >= 1, true);
+  assert.equal(drafts[0]?.type, "generate_report");
+  if (drafts[0]?.type === "generate_report") {
+    assert.equal(drafts[0].lastDays, 10);
+    assert.equal(drafts[0].startDate, "2026-11-23");
+    assert.equal(drafts[0].endDate, "2026-12-02");
+  }
+
+  // LLM emitted period: "all" (overall) — sanitizer MUST enforce user's explicit "a5er 10 days"
+  const enforced = sanitizeAdminAiDraft(
+    { type: "generate_report", reportType: "projects_tasks", period: "all" },
+    "super_admin",
+    ctx,
+    "3ayz rreport a5er 10 days",
+  );
+  assert.equal(enforced?.type, "generate_report");
+  if (enforced?.type === "generate_report") {
+    assert.equal(enforced.lastDays, 10);
+    assert.equal(enforced.startDate, "2026-11-23");
+    assert.equal(enforced.endDate, "2026-12-02");
+    assert.notEqual(enforced.period, "all");
+  }
+
+  // Old completed task touched later (updatedAt = 2026-12-01) must NOT leak into last 10 days
+  const filtered = filterTasksByDateWindow(
+    [
+      {
+        id: "old-done-touched",
+        status: "completed",
+        completedYmd: "2026-10-29",
+        activityDates: ["2026-12-01", "2026-10-29"],
+        activityYmd: "2026-10-29",
+        dueYmd: "2026-10-28",
+      },
+      {
+        id: "recent-done",
+        status: "completed",
+        completedYmd: "2026-11-29",
+        activityDates: ["2026-11-29"],
+        activityYmd: "2026-11-29",
+        dueYmd: "2026-11-29",
+      },
+      {
+        id: "recent-open",
+        status: "in-progress",
+        completedYmd: null,
+        activityDates: ["2026-12-01"],
+        activityYmd: "2026-12-01",
+        dueYmd: "2026-12-05",
+      },
+    ],
+    { fromDate: "2026-11-24", toDate: "2026-12-03", label: "Last 10 days" },
+  );
+  assert.deepEqual(
+    filtered.map((t) => t.id),
+    ["recent-done", "recent-open"],
+  );
+});
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   console.log("Failed:\n - " + failures.join("\n - "));

@@ -909,7 +909,7 @@ export async function loadAdminAiContext(params: {
       const dueYmd = parseDueYmd(t.data.dueDate);
       const createdAtYmd = parseOptionalYmd(t.data.createdAt);
       const updatedAtYmd = parseOptionalYmd(t.data.updatedAt);
-      const completedAtYmd = parseOptionalYmd(t.data.completedAt);
+      const completedAtYmd = parseOptionalYmd(t.data.approvedAt) ?? parseOptionalYmd(t.data.completedAt);
       const assignedAtYmd = parseOptionalYmd(t.data.assignedAt);
 
       // Normalize briefItems (with legacy subtasks fallback)

@@ -1,5 +1,5 @@
-import { Timestamp } from "firebase/firestore";
-import { cairoYmd } from "./cairoTime";
+import type { Timestamp } from "firebase/firestore";
+import { cairoYmd, cairoYmdAtMinutes } from "./cairoTime";
 import {
   computeAllowedShiftMs,
   isMissionSession,
@@ -136,4 +136,82 @@ export function sessionHours(
   opts?: EffectiveWorkTimeOptions,
 ): number {
   return effectiveSessionWorkMs(session, nowMs, opts) / (1000 * 60 * 60);
+}
+
+function parseHmMinutes(hm: string): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hm.trim());
+  if (!m) return 10 * 60;
+  const h = Math.min(23, Math.max(0, Number(m[1])));
+  const min = Math.min(59, Math.max(0, Number(m[2])));
+  return h * 60 + min;
+}
+
+export interface ManualSessionInput {
+  workerId: string;
+  workerName: string;
+  workerEmail?: string;
+  department?: string;
+  role?: string;
+  date: string; // YYYY-MM-DD
+  clockInHm: string; // HH:mm (Cairo)
+  clockOutHm?: string | null; // HH:mm (Cairo), null keeps active
+  standardHours?: number;
+  overtimeMinutes?: number;
+  shiftStartTime?: string; // policy start HH:mm e.g. "10:00"
+  gracePeriodMinutes?: number; // policy grace e.g. 60
+  note?: string;
+  adminEmail?: string;
+}
+
+/** Pure builder for admin-created / edited `workSessions` payloads (Cairo timezone accurate). */
+export function buildManualWorkSessionPayload(input: ManualSessionInput): {
+  sessionId: string;
+  loginDate: Date;
+  logoutDate: Date | null;
+  totalWorkTimeMs: number;
+  isLate: boolean;
+  attendanceStatus: "on-time" | "late" | "very-late";
+  allowedShiftMs: number;
+  standardHours: number;
+  overtimeMinutes: number;
+} {
+  const inMins = parseHmMinutes(input.clockInHm);
+  const loginDate = cairoYmdAtMinutes(input.date, inMins) ?? new Date();
+  let logoutDate: Date | null = null;
+  let totalWorkTimeMs = 0;
+
+  const std = input.standardHours && input.standardHours > 0 ? input.standardHours : 8;
+  const ot = Math.max(0, Math.round(input.overtimeMinutes || 0));
+  const allowedShiftMs = computeAllowedShiftMs(std, ot);
+
+  if (input.clockOutHm && /^\d{1,2}:\d{2}$/.test(input.clockOutHm.trim())) {
+    let outMins = parseHmMinutes(input.clockOutHm);
+    if (outMins <= inMins) {
+      // Crossed midnight (night shift)
+      outMins += 24 * 60;
+    }
+    logoutDate = cairoYmdAtMinutes(input.date, outMins) ?? null;
+    if (logoutDate) {
+      totalWorkTimeMs = Math.min(allowedShiftMs, Math.max(0, logoutDate.getTime() - loginDate.getTime()));
+    }
+  }
+
+  const startBaseMins = parseHmMinutes(input.shiftStartTime || "10:00");
+  const cutoffMins = startBaseMins + (input.gracePeriodMinutes ?? 60);
+  const lateBy = inMins - cutoffMins;
+  const isLate = lateBy > 0;
+  const attendanceStatus: "on-time" | "late" | "very-late" =
+    lateBy >= 120 ? "very-late" : lateBy > 0 ? "late" : "on-time";
+
+  return {
+    sessionId: `${input.workerId}_${input.date}`,
+    loginDate,
+    logoutDate,
+    totalWorkTimeMs,
+    isLate,
+    attendanceStatus,
+    allowedShiftMs,
+    standardHours: std,
+    overtimeMinutes: ot,
+  };
 }

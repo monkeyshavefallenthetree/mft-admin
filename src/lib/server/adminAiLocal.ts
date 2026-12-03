@@ -1432,7 +1432,7 @@ export function sanitizeAdminAiDraft(
     if (role === "ops_admin" && HR_REPORT_TYPES.has(reportType)) return null;
     if (role === "hr_admin" && OPS_REPORT_TYPES.has(reportType)) return null;
 
-    const period = normalizeReportPeriod(rec.period ?? rec.range, String(rec.title ?? ""));
+    let period = normalizeReportPeriod(rec.period ?? rec.range, `${String(rec.title ?? "")} ${fallbackPromptText ?? ""}`);
     const title =
       typeof rec.title === "string" && rec.title.trim()
         ? rec.title.trim().slice(0, 120)
@@ -1450,7 +1450,15 @@ export function sanitizeAdminAiDraft(
         ? rec.endDate.trim()
         : undefined;
 
-    if (!lastDays && !startDate && !endDate && ctx?.todayCairoYmd) {
+    const explicitUserRange =
+      ctx?.todayCairoYmd && fallbackPromptText
+        ? parseDateRangeFromText(fallbackPromptText, ctx.todayCairoYmd)
+        : null;
+    if (explicitUserRange) {
+      startDate = explicitUserRange.fromDate;
+      endDate = explicitUserRange.toDate;
+      lastDays = explicitUserRange.lastDays;
+    } else if (!lastDays && !startDate && !endDate && ctx?.todayCairoYmd) {
       const parsedRange = parseDateRangeFromText(
         `${title ?? ""} ${fallbackPromptText ?? ""}`,
         ctx.todayCairoYmd,
@@ -1473,6 +1481,9 @@ export function sanitizeAdminAiDraft(
           }
         }
       }
+    }
+    if ((lastDays || startDate || endDate) && period === "all") {
+      period = "cycle";
     }
 
     const rawAm = resolveAmEmailsFromRaw(rec.filterAmEmail ?? rec.amEmail ?? rec.accountManager)[0];
@@ -2077,10 +2088,16 @@ export function parseAgentDraftsFromPrompt(
 
   // 1. Report generation intent (explicit request OR follow-up domain switch in a report/dated conversation)
   const asksReport =
-    /\b(generate|build|create|make|export|prepare|download|give\s+me|show\s+me|pull)\b[^.!?\n]{0,50}\b(report|csv|pdf|sheet|ledger)\b/i.test(
+    /\b(generate|build|create|make|export|prepare|download|give\s+me|show\s+me|pull)\b[^.!?\n]{0,50}\b(r?report|csv|pdf|sheet|ledger)\b/i.test(
       q,
     ) ||
-    /\b(attendance|payroll|projects?|tasks?|workload|exceptions?|reimbursements?)\s+(?:breakdown\s+)?report\b/i.test(
+    /\b(?:3ayz|3awez|3ayez|ediny|edeeny|tala3ly|tala3|hatly|e3melly|e3mel|a3mel|wariny)\b[^.!?\n]{0,45}\b(?:r?report|ta2rir|taqrir|sheet|csv|pdf)\b/i.test(
+      q,
+    ) ||
+    /\br?report\b[^.!?\n]{0,45}\b(?:a5er|akher|akhr|a5r|last|past|men|from|this|today)\b/i.test(
+      q,
+    ) ||
+    /\b(attendance|payroll|projects?|tasks?|workload|exceptions?|reimbursements?)\s+(?:breakdown\s+)?r?report\b/i.test(
       q,
     ) ||
     /(طلعلي|طلع|اديني|إديني|اعمللي|اعملي|جهزلي|جهز|صدر|تصدير|عايز|عاوز|هات|اعرض)\s*.{0,40}?(تقرير|ريبورت|شيت|كشف\s*مرتبات|ملف\s*اكسيل|excel|csv|pdf)/i.test(

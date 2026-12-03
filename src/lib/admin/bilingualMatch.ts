@@ -651,9 +651,9 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
     if (res) return res;
   }
 
-  // 1c. Numeric DD/MM or DD-MM ranges ("من 25/10 لحد 25/11", "25/10/2026 - 25/11/2026")
+  // 1c. Numeric DD/MM or DD-MM ranges ("من 25/10 لحد 25/11", "men 25/10 l7ad 25/11", "25/10/2026 - 25/11/2026")
   const slashRangeRe =
-    /(?<!\d)(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?\s*(?:حتى|الى|إلى|لحد|لـ|ل|[-–]|to|until|through)\s*(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?(?!\d)/i;
+    /(?<!\d)(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?\s*(?:حتى|الى|إلى|لحد|لـ|ل|[-–]|to|until|through|l7ad|lhad|le7ad)\s*(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?(?!\d)/i;
   const slashMatch = slashRangeRe.exec(digitsNorm);
   if (slashMatch) {
     const res = resolveDayMonthRange(
@@ -712,6 +712,24 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
     };
   }
 
+  // 2b. Franco-Arabic numeric day ranges ("a5er 10 days", "akher 10 ayam", "el 10 ayam ely fato")
+  const francoNumeric =
+    /\b(?:a5er|akher|akhr|a5r|5elal|khelal|fel|fe)\s+(\d{1,3})\s*(?:days?|d|ayam|ayyam|youm|yom|iom)\b/i.exec(
+      norm,
+    ) ??
+    /\b(?:el\s+)?(\d{1,3})\s+(?:days?|ayam|ayyam)\s+(?:ely\s+fat[ou]?|elli\s+fat[ou]?|fatet|ago)\b/i.exec(
+      norm,
+    );
+  if (francoNumeric) {
+    const n = Math.min(365, Math.max(1, Number(francoNumeric[1])));
+    return {
+      fromDate: shiftYmd(todayYmd, -(n - 1)),
+      toDate: todayYmd,
+      lastDays: n,
+      label: `Last ${n} day${n === 1 ? "" : "s"}`,
+    };
+  }
+
   // 3. Spoken Arabic number-word days ("آخر عشر أيام", "آخر يومين", "آخر خمس أيام")
   const wordArMatch =
     /(?:اخر|خلال)\s+([\u0600-\u06FF]+)\s*(?:ايام|يوم|تيم)?/i.exec(norm);
@@ -748,7 +766,7 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
       label: `Last ${n} days`,
     };
   }
-  if (/(?:اخر|خلال)\s+اسبوعين\b/.test(norm)) {
+  if (/(?:اخر|خلال)\s+اسبوعين\b/.test(norm) || /\b(?:a5er|akher|akhr|5elal|khelal)\s+esbo3e?n\b/i.test(norm)) {
     return {
       fromDate: shiftYmd(todayYmd, -13),
       toDate: todayYmd,
@@ -756,7 +774,13 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
       label: "Last 14 days",
     };
   }
-  if (/\b(?:last|past)\s+week\b/.test(norm) || /(?:اخر|خلال)\s+اسبوع\b/.test(norm) || /الاسبوع اللي فات/.test(norm)) {
+  if (
+    /\b(?:last|past)\s+week\b/.test(norm) ||
+    /(?:اخر|خلال)\s+اسبوع\b/.test(norm) ||
+    /الاسبوع اللي فات/.test(norm) ||
+    /\b(?:a5er|akher|akhr|5elal|khelal)\s+(?:esbo3|osbo3|osbou3)\b/i.test(norm) ||
+    /\b(?:el\s+)?(?:esbo3|osbo3|osbou3)\s+(?:el(?:ly|li)\s+fat|da)\b/i.test(norm)
+  ) {
     return {
       fromDate: shiftYmd(todayYmd, -6),
       toDate: todayYmd,
@@ -765,15 +789,24 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
     };
   }
 
-  // 5. Months ("this month", "الشهر ده", "هذا الشهر", "last month", "آخر شهر")
-  if (/\bthis\s+month\b/.test(norm) || /(?:الشهر ده|هذا الشهر|الشهر الحالي)/.test(norm)) {
+  // 5. Months ("this month", "الشهر ده", "هذا الشهر", "last month", "آخر شهر", Franco-Arabic)
+  if (
+    /\bthis\s+month\b/.test(norm) ||
+    /(?:الشهر ده|هذا الشهر|الشهر الحالي)/.test(norm) ||
+    /\b(?:el\s+)?shahr\s+(?:da|dah|el\s*7aly|el\s*haly)\b/i.test(norm)
+  ) {
     return {
       fromDate: `${todayYmd.slice(0, 7)}-01`,
       toDate: todayYmd,
       label: `This month (${todayYmd.slice(0, 7)})`,
     };
   }
-  if (/\b(?:last|past)\s+month\b/.test(norm) || /(?:اخر شهر|الشهر اللي فات)/.test(norm)) {
+  if (
+    /\b(?:last|past)\s+month\b/.test(norm) ||
+    /(?:اخر شهر|الشهر اللي فات)/.test(norm) ||
+    /\b(?:a5er|akher|akhr)\s+shahr\b/i.test(norm) ||
+    /\b(?:el\s+)?shahr\s+el(?:ly|li)\s+fat\b/i.test(norm)
+  ) {
     return {
       fromDate: shiftYmd(todayYmd, -29),
       toDate: todayYmd,
@@ -804,7 +837,7 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
   }
 
   // 6. Yesterday / Today
-  if (/\byesterday\b/.test(norm) || /\b(?:امبارح|امس)\b/.test(norm)) {
+  if (/\byesterday\b/.test(norm) || /\b(?:امبارح|امس)\b/.test(norm) || /\b(?:embare7|embareh|imbare7|imbareh)\b/i.test(norm)) {
     const yest = shiftYmd(todayYmd, -1);
     return {
       fromDate: yest,
@@ -813,7 +846,7 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
       label: `Yesterday (${yest})`,
     };
   }
-  if (/\btoday\b/.test(norm) || /(?:النهارده|النهاردة|اليوم)/.test(norm)) {
+  if (/\btoday\b/.test(norm) || /(?:النهارده|النهاردة|اليوم)/.test(norm) || /\b(?:el\s*naharda|elnaharda|naharda)\b/i.test(norm)) {
     return {
       fromDate: todayYmd,
       toDate: todayYmd,
@@ -876,12 +909,30 @@ export function resolveReportDateWindow(
 }
 
 export function filterTasksByDateWindow<
-  T extends { activityDates: string[]; activityYmd: string; dueYmd: string },
+  T extends {
+    status?: string;
+    completedYmd?: string | null;
+    activityDates: string[];
+    activityYmd: string;
+    dueYmd: string;
+  },
 >(tasks: T[], window: ResolvedReportDateWindow | null): T[] {
   if (!window) return tasks;
   return tasks.filter((t) => {
     const candidates =
-      t.activityDates.length > 0 ? t.activityDates : t.dueYmd !== "—" ? [t.dueYmd] : [];
+      t.status === "completed"
+        ? t.completedYmd
+          ? [t.completedYmd]
+          : t.activityYmd && t.activityYmd !== "—"
+            ? [t.activityYmd]
+            : t.dueYmd && t.dueYmd !== "—"
+              ? [t.dueYmd]
+              : []
+        : t.activityDates.length > 0
+          ? t.activityDates
+          : t.dueYmd && t.dueYmd !== "—"
+            ? [t.dueYmd]
+            : [];
     return candidates.some((d) => d >= window.fromDate && d <= window.toDate);
   });
 }

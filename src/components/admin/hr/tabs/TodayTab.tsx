@@ -28,6 +28,7 @@ interface Props {
   setOnboardModalWorker: (w: Worker) => void;
   setExcuseModalWorker: (w: Worker) => void;
   setPayslipModalWorker: (w: Worker) => void;
+  setDashboardWorker?: (w: Worker) => void;
   openAdjustmentFor: (workerId?: string, kind?: AdjustmentKind) => void;
 }
 
@@ -47,6 +48,7 @@ export default function TodayTab({
   setOnboardModalWorker,
   setExcuseModalWorker,
   setPayslipModalWorker,
+  setDashboardWorker,
   openAdjustmentFor,
 }: Props) {
   const { t } = useHrLang();
@@ -349,7 +351,13 @@ export default function TodayTab({
                       />
                     </span>
                     <div className="min-w-0">
-                      <h4 className="truncate text-sm font-bold text-zinc-900">{workerName(w)}</h4>
+                      <button
+                        type="button"
+                        onClick={() => (setDashboardWorker ? setDashboardWorker(w) : setOnboardModalWorker(w))}
+                        className="truncate text-sm font-bold text-zinc-900 hover:text-red-600 cursor-pointer block text-start"
+                      >
+                        {workerName(w)}
+                      </button>
                       <p className="truncate text-[11px] text-zinc-500">
                         {formatDepartment(w.department)} · {w.role || "Operator"}
                       </p>

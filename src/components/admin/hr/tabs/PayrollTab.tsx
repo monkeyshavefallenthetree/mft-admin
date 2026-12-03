@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import { formatDepartment, type HrSettings, type HolidayItem, type PayrollAdjustment } from "@/lib/admin/hrReports";
 import { useHrLang } from "@/lib/admin/hrI18n";
 import HrDateRangeSelector from "@/components/admin/hr/HrDateRangeSelector";
@@ -29,6 +30,11 @@ interface Props {
   handleRemoveAdjustment: (adj: PayrollAdjustment, workerDisplayName?: string) => Promise<void>;
   handleToggleCycleStatus: (nextStatus: "draft" | "approved" | "paid") => Promise<void>;
   exportPayrollCsv: () => void;
+  missingHireCount?: number;
+  pendingExceptionsCount?: number;
+  pendingExpensesCount?: number;
+  staleUnclosedSessionsCount?: number;
+  onGoToMissingHire?: () => void;
 }
 
 export default function PayrollTab({
@@ -50,6 +56,11 @@ export default function PayrollTab({
   handleRemoveAdjustment,
   handleToggleCycleStatus,
   exportPayrollCsv,
+  missingHireCount = 0,
+  pendingExceptionsCount = 0,
+  pendingExpensesCount = 0,
+  staleUnclosedSessionsCount = 0,
+  onGoToMissingHire,
 }: Props) {
   const { t } = useHrLang();
   const [payrollSearch, setPayrollSearch] = useState("");
@@ -123,6 +134,62 @@ export default function PayrollTab({
         holidays={holidays}
         onOpenPolicyModal={() => setPolicyModalOpen(true)}
       />
+
+      {/* Pre-Flight Readiness Checklist (only when Draft has open blockers) */}
+      {currentCycleStatus === "draft" &&
+        (missingHireCount > 0 ||
+          pendingExceptionsCount > 0 ||
+          pendingExpensesCount > 0 ||
+          staleUnclosedSessionsCount > 0) && (
+          <div className="ui-card border-l-4 border-l-amber-500 bg-amber-50/60 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div>
+              <p className="font-bold text-amber-950">
+                {t("قائمة فحص قبل اعتماد الرواتب:", "Pre-Payroll Readiness Check:")}
+              </p>
+              <p className="text-[11px] text-amber-800">
+                {t(
+                  "تأكد من مراجعة البنود المفتوحة التالية قبل اعتماد دورة الرواتب:",
+                  "Review these open items before approving this cycle:",
+                )}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {pendingExceptionsCount > 0 && (
+                <Link
+                  href="/admin/exceptions"
+                  className="rounded-lg bg-white border border-amber-300 px-2.5 py-1 font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  ⏳ {pendingExceptionsCount} {t("استثناءات معلقة", "pending exceptions")}
+                </Link>
+              )}
+              {pendingExpensesCount > 0 && (
+                <Link
+                  href="/admin/reimbursements"
+                  className="rounded-lg bg-white border border-violet-300 px-2.5 py-1 font-semibold text-violet-900 hover:bg-violet-50"
+                >
+                  🧾 {pendingExpensesCount} {t("مصروفات معلقة", "pending expenses")}
+                </Link>
+              )}
+              {staleUnclosedSessionsCount > 0 && (
+                <Link
+                  href="/admin/work-sessions"
+                  className="rounded-lg bg-white border border-red-300 px-2.5 py-1 font-semibold text-red-800 hover:bg-red-50"
+                >
+                  ⏱️ {staleUnclosedSessionsCount} {t("شيفتات غير مغلقة", "unclosed shifts")}
+                </Link>
+              )}
+              {missingHireCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => (onGoToMissingHire ? onGoToMissingHire() : setSection("people"))}
+                  className="rounded-lg bg-white border border-amber-300 px-2.5 py-1 font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                >
+                  🗓️ {missingHireCount} {t("بدون تاريخ تعيين", "missing join date")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
       {/* Payroll Financial Summary & Disbursal Status Bar */}
       <div className="ui-card p-5 space-y-4">
@@ -360,13 +427,13 @@ export default function PayrollTab({
         tabIndex={0}
         role="region"
         aria-labelledby="payroll-sheet-caption"
-        className="ui-card mft-table-wrapper text-xs"
+        className="ui-card mft-table-wrapper max-h-[70vh] text-xs"
       >
         <table className="w-full text-start divide-y divide-zinc-100">
           <caption id="payroll-sheet-caption" className="sr-only">
             Employee payroll calculation and disbursal table
           </caption>
-          <thead className="bg-zinc-50/95 text-[11px] font-semibold text-zinc-500">
+          <thead className="sticky top-0 z-10 bg-zinc-50/95 backdrop-blur-xs text-[11px] font-semibold text-zinc-500">
             <tr>
               <th scope="col" className="py-3 px-4 text-start">{t("الموظف", "Employee")}</th>
               <th scope="col" className="py-3 px-3 text-start">{t("تاريخ التعيين", "Joined")}</th>

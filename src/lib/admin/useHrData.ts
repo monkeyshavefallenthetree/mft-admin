@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState, useCallback, useRef } from "react";
-import { collection, doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
+import { collection, doc, onSnapshot, query, serverTimestamp, updateDoc, where } from "firebase/firestore";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth, db } from "@/lib/firebase";
 import { cairoYmd } from "@/lib/admin/cairoTime";
@@ -88,6 +88,8 @@ export function useHrData({
 
   const [reimbursements, setReimbursements] = useState<ReimbursementDoc[]>([]);
 
+  const [pendingExceptions, setPendingExceptions] = useState<ApprovedRequestRow[]>([]);
+
   // Auth
   useEffect(() => {
     return onAuthStateChanged(auth, (user) => {
@@ -169,6 +171,20 @@ export function useHrData({
   );
 
   useEffect(() => subscribeReimbursements(setReimbursements), [adminEmail, refreshTick]);
+
+  useEffect(() => {
+    const qPending = query(collection(db, "exceptionRequests"), where("status", "==", "pending"));
+    return onSnapshot(
+      qPending,
+      (snap) => {
+        const list: ApprovedRequestRow[] = [];
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() } as ApprovedRequestRow));
+        list.sort((a, b) => (b.exceptionDate || "").localeCompare(a.exceptionDate || ""));
+        setPendingExceptions(list);
+      },
+      () => setPendingExceptions([]),
+    );
+  }, [refreshTick]);
 
   const effectiveLedger = useMemo(
     () =>
@@ -514,9 +530,20 @@ export function useHrData({
 
   const missingHireCount = useMemo(() => approved.filter((w) => !w.hireDate).length, [approved]);
 
-  const pendingExpensesCount = useMemo(
-    () => reimbursements.filter((r) => r.stage === "pre_approval" || r.stage === "review").length,
+  const pendingReimbursements = useMemo(
+    () => reimbursements.filter((r) => r.stage === "pre_approval" || r.stage === "review"),
     [reimbursements],
+  );
+  const pendingExpensesCount = pendingReimbursements.length;
+  const pendingExceptionsCount = pendingExceptions.length;
+  const staleUnclosedSessionsCount = useMemo(
+    () =>
+      sessions.filter((s) => {
+        if (!s.isActive || s.isExternalMission) return false;
+        const dKey = sessionDateYmd(s);
+        return Boolean(dKey && dKey < today);
+      }).length,
+    [sessions, today],
   );
 
   return {
@@ -532,6 +559,10 @@ export function useHrData({
     ledger,
     approvedRequests,
     reimbursements,
+    pendingReimbursements,
+    pendingExceptions,
+    pendingExceptionsCount,
+    staleUnclosedSessionsCount,
     effectiveLedger,
     approved,
     today,

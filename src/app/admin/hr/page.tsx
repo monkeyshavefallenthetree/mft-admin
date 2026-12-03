@@ -75,53 +75,35 @@ import TeamTab from "@/components/admin/hr/tabs/TeamTab";
 import AlertsTab from "@/components/admin/hr/tabs/AlertsTab";
 import SendAlertModal from "@/components/admin/hr/SendAlertModal";
 import WorkerOnboardModal from "@/components/admin/hr/WorkerOnboardModal";
-import Worker360Modal from "@/components/admin/hr/Worker360Modal";
+import Worker360Drawer, { type Worker360Tab } from "@/components/admin/hr/Worker360Drawer";
 import { useHrData } from "@/lib/admin/useHrData";
 import type { Worker } from "@/lib/admin/hrPageTypes";
-import { SvgI, workerName } from "@/components/admin/hr/hrPageUtils";
+import { assignedIds, SvgI, workerName } from "@/components/admin/hr/hrPageUtils";
 
 const HR_NAV_TABS = [
   {
     key: "overview",
-    ar: "حضور اليوم",
-    en: "Today's Attendance",
+    ar: "حضور اليوم والطلبات",
+    en: "Live Ops & Inbox",
     icon: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
   },
   {
-    key: "compliance",
-    ar: "التعيين والأذونات والإجازات",
-    en: "Joining, Permissions & Leave",
-    icon: "M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z",
-  },
-  {
-    key: "payroll",
-    ar: "الرواتب وكشوف المرتبات",
-    en: "Payroll & Payslips",
-    icon: "M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z",
-  },
-  {
-    key: "disciplinary",
-    ar: "لائحة الجزاءات والمخالفات",
-    en: "Disciplinary & Penalties",
-    icon: "M3 6l3 1m0 0l-3 9a5.002 5.002 0 006.001 0M6 7l3 9M6 7l6-2m6 2l3-1m-3 1l-3 9a5.002 5.002 0 006.001 0M18 7l3 9m-3-9l-6-2m0-2v2m0 16V5m0 16H9m3 0h3",
-  },
-  {
-    key: "holidays",
-    ar: "العطلات الرسمية واللائحة",
-    en: "Holidays & Policy",
-    icon: "M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z",
-  },
-  {
-    key: "team",
-    ar: "تقييم أداء الفريق",
-    en: "Team Performance",
+    key: "people",
+    ar: "الفريق والإجازات والأذونات",
+    en: "People & Leave",
     icon: "M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z",
   },
   {
-    key: "alerts",
-    ar: "التنبيهات والتعاميم",
-    en: "Alerts & Notices",
-    icon: "M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9",
+    key: "payroll",
+    ar: "الرواتب والجزاءات",
+    en: "Payroll & Rules",
+    icon: "M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z",
+  },
+  {
+    key: "settings",
+    ar: "العطلات والتنبيهات",
+    en: "Holidays & Notices",
+    icon: "M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z",
   },
 ];
 
@@ -147,8 +129,14 @@ export default function AdminHRPage() {
   const [payslipModalWorker, setPayslipModalWorker] = useState<Worker | null>(null);
 
   const [dashboardWorker, setDashboardWorker] = useState<Worker | null>(null);
+  const [dashboardTab, setDashboardTab] = useState<Worker360Tab>("overview");
 
   const [onboardModalWorker, setOnboardModalWorker] = useState<Worker | null>(null);
+
+  const openWorkerDashboard = (w: Worker, tab: Worker360Tab = "overview") => {
+    setDashboardTab(tab);
+    setDashboardWorker(w);
+  };
 
   const openAdjustmentFor = (workerId?: string, kind: AdjustmentKind = "bonus") => {
     setAdjustmentWorkerId(workerId);
@@ -156,8 +144,23 @@ export default function AdminHRPage() {
     setAdjustmentModalOpen(true);
   };
 
-  // Navigation & Search State
+  // Navigation & Search State (4 pillars + backwards-compatible deep-link mapping)
   const [section, setSection] = useUrlState("tab", "overview");
+  const [subTab, setSubTab] = useUrlState("sub", "");
+  const activePillar: "overview" | "people" | "payroll" | "settings" =
+    section === "people" || section === "compliance" || section === "team"
+      ? "people"
+      : section === "payroll" || section === "disciplinary"
+        ? "payroll"
+        : section === "settings" || section === "holidays" || section === "alerts"
+          ? "settings"
+          : "overview";
+  const peopleSub: "compliance" | "team" =
+    subTab === "team" || section === "team" ? "team" : "compliance";
+  const payrollSub: "sheet" | "disciplinary" =
+    subTab === "disciplinary" || section === "disciplinary" ? "disciplinary" : "sheet";
+  const settingsSub: "holidays" | "alerts" =
+    subTab === "alerts" || section === "alerts" ? "alerts" : "holidays";
 
   const [todayFilter, setTodayFilter] = useState<"all" | "present" | "absent" | "late" | "overtime">("all");
 
@@ -209,7 +212,12 @@ export default function AdminHRPage() {
     payrollTotals,
     missingHireCount,
     pendingExpensesCount,
+    pendingExceptionsCount,
+    staleUnclosedSessionsCount,
   } = useHrData({ refreshTick, rangeKey, customStart, customEnd });
+
+  const totalInboxCount =
+    pendingExceptionsCount + pendingExpensesCount + staleUnclosedSessionsCount;
 
   const handleRemoveAdjustment = async (adj: PayrollAdjustment, workerDisplayName?: string) => {
     if (!adj.id) return;
@@ -535,7 +543,8 @@ export default function AdminHRPage() {
                   type="button"
                   onClick={() => {
                     setHrActionsOpen(false);
-                    setSection("disciplinary");
+                    setSection("payroll");
+                    setSubTab("disciplinary");
                   }}
                   className="flex w-full items-center justify-between px-3.5 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
                 >
@@ -597,22 +606,24 @@ export default function AdminHRPage() {
         </div>
       )}
 
-      {/* ── Accessible Single-Row Navigation Tablist with Live Pill Counts ── */}
+      {/* ── Accessible 4-Pillar Navigation Tablist with Live Pill Counts ── */}
       <div
         role="tablist"
         aria-label={t("أقسام الموارد البشرية", "HR Modules")}
         className="flex items-center gap-1 overflow-x-auto border-b border-zinc-200 bg-white px-2 pt-1 rounded-t-xl"
       >
         {HR_NAV_TABS.map((tab) => {
-          const isSelected = section === tab.key;
+          const isSelected = activePillar === tab.key;
           const badgeCount =
             tab.key === "overview"
-              ? hrSummary.presentToday
-              : tab.key === "compliance"
+              ? totalInboxCount > 0
+                ? totalInboxCount
+                : hrSummary.presentToday
+              : tab.key === "people"
                 ? missingHireCount
-                : tab.key === "disciplinary"
+                : tab.key === "payroll"
                   ? DISCIPLINARY_RULES.length
-                  : tab.key === "holidays"
+                  : tab.key === "settings"
                     ? holidays.length
                     : 0;
           return (
@@ -624,6 +635,7 @@ export default function AdminHRPage() {
               id={`hr-nav-tab-${tab.key}`}
               onClick={(e) => {
                 setSection(tab.key);
+                setSubTab("");
                 e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
               }}
               className={`mft-tab-btn flex shrink-0 items-center gap-1.5 rounded-t-lg px-3.5 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
@@ -639,7 +651,8 @@ export default function AdminHRPage() {
                   className={`rounded-full px-1.5 py-[1px] font-code text-[10px] font-bold ${
                     isSelected
                       ? "bg-red-600 text-white"
-                      : tab.key === "compliance" && missingHireCount > 0
+                      : (tab.key === "overview" && totalInboxCount > 0) ||
+                          (tab.key === "people" && missingHireCount > 0)
                         ? "bg-amber-100 text-amber-800"
                         : "bg-zinc-100 text-zinc-600"
                   }`}
@@ -653,119 +666,250 @@ export default function AdminHRPage() {
       </div>
 
       {/* ══════════════════════════════════════════════════════════════════
-          TAB 1: TODAY OPERATIONS (LIVE ROSTER, 1-CLICK ONBOARDING & EXCUSES)
+          PILLAR 1: LIVE OPS & ACTION INBOX
       ══════════════════════════════════════════════════════════════════ */}
-      {section === "overview" && (
-        <TodayTab
-          approved={approved}
-          settings={settings}
-          hrSummary={hrSummary}
-          todaysSessions={todaysSessions}
-          staffTodaysSessions={staffTodaysSessions}
-          liveNowMs={liveNowMs}
-          presentWorkerIds={presentWorkerIds}
-          lateWorkerIds={lateWorkerIds}
-          overtimeWorkerIds={overtimeWorkerIds}
-          approvedTodayOtByWorker={approvedTodayOtByWorker}
-          todayFilter={todayFilter}
-          setTodayFilter={setTodayFilter}
-          setOnboardModalWorker={setOnboardModalWorker}
-          setExcuseModalWorker={setExcuseModalWorker}
-          setPayslipModalWorker={setPayslipModalWorker}
-          openAdjustmentFor={openAdjustmentFor}
-        />
-      )}
+      {activePillar === "overview" && (
+        <div className="space-y-4">
+          {(totalInboxCount > 0 || missingHireCount > 0) && (
+            <div className="ui-card p-3 flex flex-wrap items-center justify-between gap-2 bg-zinc-50/90 border-zinc-200">
+              <div className="flex items-center gap-2 text-xs font-bold text-zinc-800">
+                <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+                <span>{t("صندوق المهام والإجراءات المعلقة:", "HR Action Inbox:")}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {pendingExceptionsCount > 0 && (
+                  <Link
+                    href="/admin/exceptions"
+                    className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1 font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    ⏳ {pendingExceptionsCount} {t("طلبات إجازات/استثناءات", "pending exceptions")}
+                  </Link>
+                )}
+                {pendingExpensesCount > 0 && (
+                  <Link
+                    href="/admin/reimbursements"
+                    className="rounded-lg bg-violet-50 border border-violet-200 px-2.5 py-1 font-semibold text-violet-900 hover:bg-violet-100"
+                  >
+                    🧾 {pendingExpensesCount} {t("مراجعة مصروفات", "pending expenses")}
+                  </Link>
+                )}
+                {staleUnclosedSessionsCount > 0 && (
+                  <Link
+                    href="/admin/work-sessions"
+                    className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-1 font-semibold text-red-800 hover:bg-red-100"
+                  >
+                    ⏱️ {staleUnclosedSessionsCount} {t("شيفتات معلقة", "unclosed shifts")}
+                  </Link>
+                )}
+                {missingHireCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSection("people");
+                      setSubTab("compliance");
+                    }}
+                    className="rounded-lg bg-white border border-zinc-200 px-2.5 py-1 font-semibold text-zinc-700 hover:border-red-500 cursor-pointer"
+                  >
+                    🗓️ {missingHireCount} {t("ناقصو تاريخ تعيين", "missing join date")}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
-      {/* ══════════════════════════════════════════════════════════════════
-          TAB 2: JOINING DATES, PERMISSIONS & LEAVE (HR-POL-2026)
-      ══════════════════════════════════════════════════════════════════ */}
-      {section === "compliance" && (
-        <div className="space-y-5 animate-fade-in font-mono">
-          <HrComplianceView
-            workers={approved}
-            ledger={effectiveLedger}
-            approvedRequests={approvedRequests}
-            reimbursements={reimbursements}
+          <TodayTab
+            approved={approved}
             settings={settings}
-            adminEmail={adminEmail}
-            onOpenPolicyModal={() => setPolicyModalOpen(true)}
+            hrSummary={hrSummary}
+            todaysSessions={todaysSessions}
+            staffTodaysSessions={staffTodaysSessions}
+            liveNowMs={liveNowMs}
+            presentWorkerIds={presentWorkerIds}
+            lateWorkerIds={lateWorkerIds}
+            overtimeWorkerIds={overtimeWorkerIds}
+            approvedTodayOtByWorker={approvedTodayOtByWorker}
+            todayFilter={todayFilter}
+            setTodayFilter={setTodayFilter}
+            setOnboardModalWorker={setOnboardModalWorker}
+            setExcuseModalWorker={setExcuseModalWorker}
+            setPayslipModalWorker={setPayslipModalWorker}
+            setDashboardWorker={(w) => openWorkerDashboard(w, "overview")}
+            openAdjustmentFor={openAdjustmentFor}
           />
         </div>
       )}
 
       {/* ══════════════════════════════════════════════════════════════════
-          TAB 3: PAYROLL CENTER (COMMAND TABLE, ADVANCES, PAYSLIPS & LOCK)
+          PILLAR 2: PEOPLE, LEAVE & QUOTAS
       ══════════════════════════════════════════════════════════════════ */}
-      {section === "payroll" && (
-        <PayrollTab
-          settings={settings}
-          holidays={holidays}
-          rangeKey={rangeKey}
-          setRangeKey={setRangeKey}
-          setCustomStart={setCustomStart}
-          setCustomEnd={setCustomEnd}
-          activePeriod={activePeriod}
-          currentCycleStatus={currentCycleStatus}
-          payrollTableData={payrollTableData}
-          payrollTotals={payrollTotals}
-          setPolicyModalOpen={setPolicyModalOpen}
-          setSection={setSection}
-          setOnboardModalWorker={setOnboardModalWorker}
-          setPayslipModalWorker={setPayslipModalWorker}
-          openAdjustmentFor={openAdjustmentFor}
-          handleRemoveAdjustment={handleRemoveAdjustment}
-          handleToggleCycleStatus={handleToggleCycleStatus}
-          exportPayrollCsv={exportPayrollCsv}
-        />
-      )}
+      {activePillar === "people" && (
+        <div className="space-y-4 animate-fade-in">
+          <div className="inline-flex rounded-xl border border-zinc-200 bg-zinc-100/80 p-1 gap-1">
+            <button
+              type="button"
+              onClick={() => setSubTab("compliance")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                peopleSub === "compliance" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-600 hover:text-zinc-900"
+              }`}
+            >
+              {t("التعيين والأذونات والإجازات", "Joining, Permissions & Leave")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("team")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                peopleSub === "team" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-600 hover:text-zinc-900"
+              }`}
+            >
+              {t("تقييم أداء الفريق", "Team Performance & Hours")}
+            </button>
+          </div>
 
-      {/* ══════════════════════════════════════════════════════════════════
-          TAB 4: OFFICIAL DISCIPLINARY SCHEDULE & PENALTIES (لائحة الجزاءات)
-      ══════════════════════════════════════════════════════════════════ */}
-      {section === "disciplinary" && (
-        <HrDisciplinaryCatalog
-          workers={approved}
-          adjustments={adjustments}
-          defaultHourlyRate={settings.defaultHourlyRate}
-          standardHours={settings.standardHours}
-          adminEmail={adminEmail}
-        />
-      )}
-
-      {/* ══════════════════════════════════════════════════════════════════
-          TAB 5: HOLIDAYS & WORK POLICIES
-      ══════════════════════════════════════════════════════════════════ */}
-      {section === "holidays" && (
-        <div className="space-y-6 animate-fade-in font-mono">
-          <HrHolidaysManager
-            holidays={holidays}
-            adminEmail={adminEmail}
-            onOpenPolicyModal={() => setPolicyModalOpen(true)}
-          />
+          {peopleSub === "compliance" ? (
+            <div className="space-y-5 font-mono">
+              <HrComplianceView
+                workers={approved}
+                ledger={effectiveLedger}
+                approvedRequests={approvedRequests}
+                reimbursements={reimbursements}
+                settings={settings}
+                adminEmail={adminEmail}
+                onOpenPolicyModal={() => setPolicyModalOpen(true)}
+                onOpenWorker360={(wId) => {
+                  const found = approved.find((x) => x.id === wId);
+                  if (found) openWorkerDashboard(found, "contract");
+                }}
+              />
+            </div>
+          ) : (
+            <TeamTab
+              approved={approved}
+              sessions={sessions}
+              settings={settings}
+              activePeriod={activePeriod}
+              workerTaskStats={workerTaskStats}
+              approvedOtByKey={approvedOtByKey}
+              setOnboardModalWorker={setOnboardModalWorker}
+              setPayslipModalWorker={setPayslipModalWorker}
+              setDashboardWorker={(w) => openWorkerDashboard(w, "overview")}
+            />
+          )}
         </div>
       )}
 
       {/* ══════════════════════════════════════════════════════════════════
-          TAB 5: TEAM ANALYTICS & TIMESHEETS
+          PILLAR 3: PAYROLL & DISCIPLINARY RULES
       ══════════════════════════════════════════════════════════════════ */}
-      {section === "team" && (
-        <TeamTab
-          approved={approved}
-          sessions={sessions}
-          settings={settings}
-          activePeriod={activePeriod}
-          workerTaskStats={workerTaskStats}
-          approvedOtByKey={approvedOtByKey}
-          setOnboardModalWorker={setOnboardModalWorker}
-          setPayslipModalWorker={setPayslipModalWorker}
-          setDashboardWorker={setDashboardWorker}
-        />
+      {activePillar === "payroll" && (
+        <div className="space-y-4 animate-fade-in">
+          <div className="inline-flex rounded-xl border border-zinc-200 bg-zinc-100/80 p-1 gap-1">
+            <button
+              type="button"
+              onClick={() => setSubTab("sheet")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                payrollSub === "sheet" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-600 hover:text-zinc-900"
+              }`}
+            >
+              {t("شيت الرواتب وكشوف المرتبات", "Payroll Sheet & Payslips")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("disciplinary")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                payrollSub === "disciplinary" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-600 hover:text-zinc-900"
+              }`}
+            >
+              {t(`لائحة الجزاءات (${DISCIPLINARY_RULES.length})`, `Disciplinary Schedule (${DISCIPLINARY_RULES.length})`)}
+            </button>
+          </div>
+
+          {payrollSub === "sheet" ? (
+            <PayrollTab
+              settings={settings}
+              holidays={holidays}
+              rangeKey={rangeKey}
+              setRangeKey={setRangeKey}
+              setCustomStart={setCustomStart}
+              setCustomEnd={setCustomEnd}
+              activePeriod={activePeriod}
+              currentCycleStatus={currentCycleStatus}
+              payrollTableData={payrollTableData}
+              payrollTotals={payrollTotals}
+              setPolicyModalOpen={setPolicyModalOpen}
+              setSection={(k) => {
+                if (k === "disciplinary") {
+                  setSection("payroll");
+                  setSubTab("disciplinary");
+                } else {
+                  setSection(k);
+                }
+              }}
+              setOnboardModalWorker={setOnboardModalWorker}
+              setPayslipModalWorker={setPayslipModalWorker}
+              openAdjustmentFor={openAdjustmentFor}
+              handleRemoveAdjustment={handleRemoveAdjustment}
+              handleToggleCycleStatus={handleToggleCycleStatus}
+              exportPayrollCsv={exportPayrollCsv}
+              missingHireCount={missingHireCount}
+              pendingExceptionsCount={pendingExceptionsCount}
+              pendingExpensesCount={pendingExpensesCount}
+              staleUnclosedSessionsCount={staleUnclosedSessionsCount}
+              onGoToMissingHire={() => {
+                setSection("people");
+                setSubTab("compliance");
+              }}
+            />
+          ) : (
+            <HrDisciplinaryCatalog
+              workers={approved}
+              adjustments={adjustments}
+              defaultHourlyRate={settings.defaultHourlyRate}
+              standardHours={settings.standardHours}
+              adminEmail={adminEmail}
+            />
+          )}
+        </div>
       )}
 
       {/* ══════════════════════════════════════════════════════════════════
-          TAB 6: ALERTS & DISCIPLINARY LOGS
+          PILLAR 4: HOLIDAYS, POLICY & TEAM ALERTS
       ══════════════════════════════════════════════════════════════════ */}
-      {section === "alerts" && <AlertsTab alerts={alerts} approved={approved} setSendOpen={setSendOpen} />}
+      {activePillar === "settings" && (
+        <div className="space-y-4 animate-fade-in">
+          <div className="inline-flex rounded-xl border border-zinc-200 bg-zinc-100/80 p-1 gap-1">
+            <button
+              type="button"
+              onClick={() => setSubTab("holidays")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                settingsSub === "holidays" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-600 hover:text-zinc-900"
+              }`}
+            >
+              {t(`العطلات الرسمية (${holidays.length})`, `Holidays & Rules (${holidays.length})`)}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("alerts")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                settingsSub === "alerts" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-600 hover:text-zinc-900"
+              }`}
+            >
+              {t(`التنبيهات والتعاميم (${alerts.length})`, `Alerts & Notices (${alerts.length})`)}
+            </button>
+          </div>
+
+          {settingsSub === "holidays" ? (
+            <div className="space-y-6 font-mono">
+              <HrHolidaysManager
+                holidays={holidays}
+                adminEmail={adminEmail}
+                onOpenPolicyModal={() => setPolicyModalOpen(true)}
+              />
+            </div>
+          ) : (
+            <AlertsTab alerts={alerts} approved={approved} setSendOpen={setSendOpen} />
+          )}
+        </div>
+      )}
 
       {/* ── MODALS ── */}
 
@@ -798,11 +942,13 @@ export default function AdminHRPage() {
         />
       )}
 
-      {/* 3. Excuse Worker Absence Modal */}
+      {/* 3. Excuse Worker Absence / Grant Leave / Credit Overtime Modal */}
       {excuseModalWorker && (
         <HrExcuseModal
           worker={excuseModalWorker}
           date={today}
+          settings={settings}
+          holidays={holidays}
           adminEmail={adminEmail}
           onClose={() => setExcuseModalWorker(null)}
           onExcused={() => setRefreshTick((n) => n + 1)}
@@ -859,17 +1005,35 @@ export default function AdminHRPage() {
       {/* 6. Send Alert Modal */}
       {sendOpen && <SendAlertModal approved={approved} adminEmail={adminEmail} onClose={() => setSendOpen(false)} />}
 
-      {/* 7. Complete Worker 360 Dashboard Modal */}
-      {dashboardWorker && (
-        <Worker360Modal
-          worker={dashboardWorker}
-          isLiveOnline={activeShiftWorkerIds.has(dashboardWorker.id)}
-          settings={settings}
-          adminEmail={adminEmail}
-          onClose={() => setDashboardWorker(null)}
-          onOpenPayslip={(w) => setPayslipModalWorker(w)}
-        />
-      )}
+      {/* 7. Unified Worker 360 Drawer */}
+      {dashboardWorker && (() => {
+        const payRow = payrollTableData.find((r) => r.worker.id === dashboardWorker.id);
+        const wTasks = tasks.filter((tsk) => assignedIds(tsk).includes(dashboardWorker.id));
+        return (
+          <Worker360Drawer
+            key={dashboardWorker.id}
+            worker={dashboardWorker}
+            initialTab={dashboardTab}
+            isLiveOnline={activeShiftWorkerIds.has(dashboardWorker.id)}
+            settings={settings}
+            holidays={holidays}
+            sessions={sessions}
+            tasks={wTasks}
+            adjustments={adjustments}
+            payroll={payRow?.payroll ?? null}
+            adminEmail={adminEmail}
+            onClose={() => {
+              setDashboardWorker(null);
+              setDashboardTab("overview");
+            }}
+            onOpenPayslip={(w) => setPayslipModalWorker(w)}
+            onOpenAdjustment={(w, kind) => {
+              setDashboardWorker(null);
+              openAdjustmentFor(w.id, kind);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

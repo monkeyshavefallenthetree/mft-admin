@@ -15,6 +15,9 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { cairoYmd } from "./cairoTime";
+import { computeAllowedShiftMs } from "./shiftLifecycle";
+import { buildManualWorkSessionPayload, type ManualSessionInput } from "./workTime";
+export { buildManualWorkSessionPayload, type ManualSessionInput };
 import {
   DEFAULT_HR_SETTINGS,
   EGYPTIAN_HOLIDAYS_TEMPLATE,
@@ -22,11 +25,12 @@ import {
   type HolidayItem,
   type PayrollAdjustment,
 } from "./hrReports";
-import type {
-  PermissionLedgerEntry,
-  ReimbursementFlag,
-  ReimbursementStage,
-  ReimbursementType,
+import {
+  effectiveLeaveDaysForRequest,
+  type PermissionLedgerEntry,
+  type ReimbursementFlag,
+  type ReimbursementStage,
+  type ReimbursementType,
 } from "./hrPolicy2026";
 
 export interface PayrollCycleRecord {
@@ -362,20 +366,28 @@ export async function setPayrollCycleStatus(
 }
 
 /**
- * Excuses a worker's absence or lateness for a specific date by adding an approved record
- * to `exceptionRequests`.
+ * Excuses a worker's absence / grants leave (single day or range) or records
+ * admin-approved overtime directly into `exceptionRequests`.
  */
 export async function excuseWorkerAbsence(payload: {
   workerId: string;
   workerName: string;
   workerEmail?: string;
   date: string;
-  leaveType: "annual" | "sick" | "casual" | "official" | "unpaid";
+  endDate?: string;
+  leaveType: "annual" | "sick" | "casual" | "official" | "unpaid" | "overtime";
+  overtimeMinutes?: number;
+  weekendDays?: number[];
+  holidays?: HolidayItem[];
   reason: string;
   adminEmail?: string;
 }): Promise<string> {
-  const mappedType =
-    payload.leaveType === "annual"
+  const startYmd = payload.date;
+  const endYmd = payload.endDate && payload.endDate >= startYmd ? payload.endDate : startYmd;
+  const isOt = payload.leaveType === "overtime";
+  const mappedType = isOt
+    ? "overtime"
+    : payload.leaveType === "annual"
       ? "annual_leave"
       : payload.leaveType === "unpaid"
         ? "unpaid_leave"
@@ -384,6 +396,19 @@ export async function excuseWorkerAbsence(payload: {
           : payload.leaveType === "casual"
             ? "emergency_leave"
             : "absent";
+
+  const leaveDays = isOt
+    ? 0
+    : effectiveLeaveDaysForRequest(
+        {
+          exceptionDate: startYmd,
+          endDate: endYmd,
+        },
+        payload.weekendDays || [5, 6],
+        payload.holidays || [],
+      ) || 1;
+  const otMins = isOt ? Math.max(15, Math.round(payload.overtimeMinutes || 60)) : null;
+
   const ref = collection(db, "exceptionRequests");
   const docRef = await addDoc(ref, {
     workerId: payload.workerId,
@@ -391,15 +416,43 @@ export async function excuseWorkerAbsence(payload: {
     workerEmail: payload.workerEmail || "",
     type: mappedType,
     leaveType: payload.leaveType,
-    leaveDays: 1,
-    exceptionDate: payload.date,
-    reason: `[Approved Excuse: ${payload.leaveType.toUpperCase()}] ${payload.reason}`,
+    ...(isOt
+      ? { overtimeMinutes: otMins, lateMinutes: otMins }
+      : {
+          leaveDays,
+          ...(endYmd !== startYmd ? { endDate: endYmd } : {}),
+        }),
+    exceptionDate: startYmd,
+    reason: isOt
+      ? `[Admin Overtime Credit: ${otMins}m] ${payload.reason}`
+      : `[Approved Excuse: ${payload.leaveType.toUpperCase()}] ${payload.reason}`,
     status: "approved",
     approvedAt: serverTimestamp(),
     approvedBy: payload.adminEmail || "admin",
     createdAt: serverTimestamp(),
     submittedAt: serverTimestamp(),
   });
+
+  // If crediting overtime and the worker already has a workSession that day, sync OT fields
+  if (isOt && otMins && payload.workerId && startYmd) {
+    try {
+      const sessRef = doc(db, "workSessions", `${payload.workerId}_${startYmd}`);
+      const sessSnap = await getDoc(sessRef);
+      if (sessSnap.exists()) {
+        const sData = sessSnap.data();
+        const std = typeof sData.standardHours === "number" && sData.standardHours > 0 ? sData.standardHours : 8;
+        const prevOt = typeof sData.overtimeMinutes === "number" && sData.overtimeMinutes > 0 ? sData.overtimeMinutes : 0;
+        const nextOt = prevOt + otMins;
+        await updateDoc(sessRef, {
+          overtimeMinutes: nextOt,
+          allowedShiftMs: computeAllowedShiftMs(std, nextOt),
+          lastUpdated: serverTimestamp(),
+        });
+      }
+    } catch {
+      /* non-fatal */
+    }
+  }
   return docRef.id;
 }
 
@@ -782,5 +835,72 @@ export async function bulkSetSystemStartDate(workerIds: string[], attendanceStar
       }),
     ),
   );
+}
+
+/** Updates identity, role, department, contact, skills, or soft status (`approved` / `inactive`) on a worker profile. */
+export async function saveWorkerProfileDetails(
+  workerId: string,
+  patch: {
+    firstName?: string;
+    lastName?: string;
+    phone?: string;
+    role?: string;
+    department?: string;
+    employmentType?: string;
+    expectedHours?: number;
+    government?: string;
+    city?: string;
+    portfolioLink?: string;
+    emergencyContact?: string;
+    skills?: string[];
+    status?: "approved" | "pending" | "rejected" | "inactive";
+  },
+): Promise<void> {
+  await updateDoc(doc(db, "workers", workerId), {
+    ...patch,
+    profileUpdatedAt: serverTimestamp(),
+  });
+}
+
+/** Creates or updates a worker attendance session manually by HR / Super Admin (`workSessions/{workerId}_{date}`). */
+export async function upsertManualWorkSession(
+  input: ManualSessionInput & { sessionIdOverride?: string },
+): Promise<string> {
+  const built = buildManualWorkSessionPayload(input);
+  const docId = input.sessionIdOverride || built.sessionId;
+  const isActive = !built.logoutDate;
+
+  await setDoc(
+    doc(db, "workSessions", docId),
+    {
+      workerId: input.workerId,
+      workerName: input.workerName,
+      workerEmail: input.workerEmail || "",
+      department: input.department || "general",
+      role: input.role || "member",
+      date: input.date,
+      loginTime: built.loginDate,
+      startTime: built.loginDate,
+      logoutTime: built.logoutDate,
+      endTime: built.logoutDate,
+      segmentStartAt: isActive ? built.loginDate : null,
+      totalWorkTime: built.totalWorkTimeMs,
+      bankedWorkTime: built.totalWorkTimeMs,
+      standardHours: built.standardHours,
+      overtimeMinutes: built.overtimeMinutes,
+      allowedShiftMs: built.allowedShiftMs,
+      isActive,
+      isLate: built.isLate,
+      attendanceStatus: built.attendanceStatus,
+      presenceStatus: isActive ? "active" : "offline",
+      autoClockedOut: false,
+      editedByAdmin: input.adminEmail || "admin",
+      editedAt: serverTimestamp(),
+      ...(input.note ? { shiftNote: input.note.trim() } : {}),
+      lastUpdated: serverTimestamp(),
+    },
+    { merge: true },
+  );
+  return docId;
 }
 

@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useMemo, useRef } from "react";
 import { collection, onSnapshot, Timestamp } from "firebase/firestore";
-import { db } from "@/lib/firebase";
+import { auth, db } from "@/lib/firebase";
 import { downloadCsv } from "@/lib/admin/csv";
 import { effectiveSessionWorkMs, sessionHours } from "@/lib/admin/workTime";
 import { CAIRO_TZ, addDaysToYmd, cairoYmd, formatCairoTime } from "@/lib/admin/cairoTime";
@@ -18,6 +18,8 @@ import { useUrlState } from "@/lib/admin/useUrlState";
 import { toast } from "@/lib/admin/feedback";
 import { EmptyState, PageHeader, SkeletonRows, STATE_ICONS } from "@/components/admin/ui/States";
 import { ChartCard, AreaTrend, DonutBreakdown } from "@/components/admin/ui/Charts";
+import ModalPortal from "@/components/admin/ui/ModalPortal";
+import ManualSessionModal, { type ManualSessionTarget } from "@/components/admin/hr/ManualSessionModal";
 
 interface WorkSession {
   id: string;
@@ -51,6 +53,7 @@ interface WorkSession {
   missedCheckInAt?: Timestamp | null;
   currentTaskTitle?: string;
   currentTaskNote?: string;
+  shiftNote?: string | null;
   checkIns?: Array<{
     timestamp: string;
     taskId?: string;
@@ -64,8 +67,11 @@ interface WorkerOpt {
   id: string;
   firstName: string;
   lastName: string;
+  email?: string;
   department?: string;
   role?: string;
+  expectedHours?: number;
+  status?: string;
 }
 
 function formatRole(role: string | undefined) {
@@ -135,6 +141,20 @@ export default function AdminWorkSessionsPage() {
   const [dateTo, setDateTo] = useUrlState("to");
   const [statusFilter, setStatusFilter] = useUrlState("status");
   const [viewType, setViewType] = useUrlState("view", "sessions");
+  const [manualPickerOpen, setManualPickerOpen] = useState(false);
+  const [manualPickerWorkerId, setManualPickerWorkerId] = useState("");
+  const [manualSessionTarget, setManualSessionTarget] = useState<{
+    worker: {
+      id: string;
+      firstName?: string;
+      lastName?: string;
+      email?: string;
+      department?: string;
+      role?: string;
+      expectedHours?: number;
+    };
+    existing: ManualSessionTarget | null;
+  } | null>(null);
 
   useEffect(() => subscribeHrSettings(setHrSettings), []);
   useEffect(() => subscribeApprovedPolicyRequests(setApprovedRequests), []);
@@ -425,7 +445,24 @@ export default function AdminWorkSessionsPage() {
         title="Work Sessions & Shift Telemetry"
         description="Real-time clock-in / clock-out logs, 2-hour station verification, overtime, and punctuality analytics."
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const activeWorkers = workers.filter((w) => !w.status || w.status === "approved");
+                const preselected = activeWorkers.find((w) => w.id === workerFilter);
+                if (preselected) {
+                  setManualSessionTarget({ worker: preselected, existing: null });
+                } else {
+                  setManualPickerWorkerId(activeWorkers[0]?.id ?? "");
+                  setManualPickerOpen(true);
+                }
+              }}
+              disabled={workers.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-600 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              + Log Manual Shift
+            </button>
             <button
               type="button"
               onClick={() => setShowAnalytics((v) => !v)}
@@ -670,6 +707,7 @@ export default function AdminWorkSessionsPage() {
                     <th scope="col" className="px-4 py-2.5">Hours</th>
                     <th scope="col" className="px-4 py-2.5">2h Presence &amp; Active Task</th>
                     <th scope="col" className="px-4 py-2.5">Status</th>
+                    <th scope="col" className="px-4 py-2.5 text-end">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100">
@@ -798,6 +836,46 @@ export default function AdminWorkSessionsPage() {
                             {late && <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">{s.attendanceStatus === "very-late" ? "Very late" : "Late"}</span>}
                           </div>
                         </td>
+                        <td className="px-4 py-3 text-end">
+                          {s.workerId && !isStaffShiftRole(s.staffRole) ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const matchedWorker = workers.find((w) => w.id === s.workerId);
+                                setManualSessionTarget({
+                                  worker: matchedWorker ?? {
+                                    id: s.workerId!,
+                                    firstName: s.workerName || "Worker",
+                                    lastName: "",
+                                    email: s.workerEmail,
+                                    department: s.department,
+                                    role: s.role,
+                                  },
+                                  existing: {
+                                    id: s.id,
+                                    date: s.date,
+                                    loginTime: s.loginTime,
+                                    startTime: s.startTime,
+                                    logoutTime: s.logoutTime,
+                                    endTime: (s as { endTime?: Timestamp | null }).endTime,
+                                    overtimeMinutes: s.overtimeMinutes,
+                                    shiftNote: s.shiftNote,
+                                    isActive: s.isActive,
+                                  },
+                                });
+                              }}
+                              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold cursor-pointer transition-colors ${
+                                stale || liveActive
+                                  ? "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100"
+                                  : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-900 hover:text-white"
+                              }`}
+                            >
+                              {stale || liveActive ? "Fix & Close" : "Edit"}
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-zinc-400">—</span>
+                          )}
+                        </td>
                       </tr>
                     );
                   })}
@@ -866,6 +944,85 @@ export default function AdminWorkSessionsPage() {
           </div>
         )}
       </div>
+
+      {/* Worker picker before Manual Shift Log */}
+      {manualPickerOpen && (
+        <ModalPortal onClose={() => setManualPickerOpen(false)}>
+          <div
+            className="fixed inset-0 z-[130] bg-zinc-950/55 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in"
+            onClick={() => setManualPickerOpen(false)}
+          >
+            <div
+              className="ui-card w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl space-y-4 animate-scale-in"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between">
+                <div>
+                  <h3 className="text-base font-bold text-zinc-950">Log Manual Shift</h3>
+                  <p className="text-xs text-zinc-500">Select the team member to record or edit attendance for.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setManualPickerOpen(false)}
+                  className="w-7 h-7 rounded-lg bg-zinc-100 hover:bg-zinc-900 hover:text-white text-sm font-bold flex items-center justify-center cursor-pointer"
+                >
+                  &times;
+                </button>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-700 mb-1">Worker</label>
+                <select
+                  value={manualPickerWorkerId}
+                  onChange={(e) => setManualPickerWorkerId(e.target.value)}
+                  className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900"
+                >
+                  {workers
+                    .filter((w) => !w.status || w.status === "approved")
+                    .map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.firstName} {w.lastName}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-zinc-100">
+                <button
+                  type="button"
+                  onClick={() => setManualPickerOpen(false)}
+                  className="rounded-xl border border-zinc-200 px-3.5 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!manualPickerWorkerId}
+                  onClick={() => {
+                    const picked = workers.find((w) => w.id === manualPickerWorkerId);
+                    setManualPickerOpen(false);
+                    if (picked) {
+                      setManualSessionTarget({ worker: picked, existing: null });
+                    }
+                  }}
+                  className="rounded-xl bg-zinc-900 px-4 py-2 text-xs font-semibold text-white hover:bg-red-600 cursor-pointer disabled:opacity-50"
+                >
+                  Continue →
+                </button>
+              </div>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
+
+      {manualSessionTarget && (
+        <ManualSessionModal
+          worker={manualSessionTarget.worker}
+          existingSession={manualSessionTarget.existing}
+          defaultDate={dateTo || dateFrom || todayCairo}
+          settings={hrSettings}
+          adminEmail={auth.currentUser?.email || "admin"}
+          onClose={() => setManualSessionTarget(null)}
+        />
+      )}
     </div>
   );
 }

@@ -22,7 +22,24 @@ import { useUrlState } from "@/lib/admin/useUrlState";
 import { toast, confirmDialog } from "@/lib/admin/feedback";
 import { logActivity } from "@/lib/admin/activity";
 import { downloadCsv } from "@/lib/admin/csv";
-import { bulkSetSystemStartDate } from "@/lib/admin/hrSettings";
+import {
+  bulkSetSystemStartDate,
+  mergeLedgerWithApprovedRequests,
+  subscribeApprovedPolicyRequests,
+  subscribeHrSettings,
+  subscribePermissionLedger,
+  type ApprovedRequestRow,
+  type PermissionLedgerDoc,
+} from "@/lib/admin/hrSettings";
+import {
+  computeLeaveAccrual,
+  effectiveLeaveDaysForRequest,
+  policyConfigFromSettings,
+  priorUsedRecordedOn,
+  usageFromLedger,
+  ymd,
+} from "@/lib/admin/hrPolicy2026";
+import { DEFAULT_HR_SETTINGS, getPayrollCycleRange, type HrSettings } from "@/lib/admin/hrReports";
 import { cairoYmd } from "@/lib/admin/cairoTime";
 import {
   buildTaskCreateAttribution,
@@ -38,6 +55,11 @@ import { BulkBar, BulkButton, EmptyState, PageHeader, SkeletonRows, STATE_ICONS 
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import RichDescriptionEditor from "@/components/admin/ui/RichDescriptionEditor";
 import WorkerLeaveProfileCard from "@/components/admin/hr/WorkerLeaveProfileCard";
+import Worker360Drawer, { type Worker360Tab } from "@/components/admin/hr/Worker360Drawer";
+import WorkerRosterCard, { type WorkerCardMetrics } from "@/components/admin/workers/WorkerRosterCard";
+import HrExcuseModal from "@/components/admin/hr/HrExcuseModal";
+import ManualSessionModal from "@/components/admin/hr/ManualSessionModal";
+import type { WorkSession as HrWorkSession } from "@/lib/admin/hrPageTypes";
 import { ChartCard, BarCompare, DonutBreakdown } from "@/components/admin/ui/Charts";
 
 interface WorkerTask {
@@ -127,33 +149,6 @@ function formatEmploymentType(type: string | undefined) {
     .join(" ");
 }
 
-function formatTimestamp(ts: { toDate: () => Date } | undefined) {
-  if (!ts?.toDate) return "UNKNOWN";
-  return ts.toDate().toLocaleString([], {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function cleanPhoneForWhatsApp(phone: string | undefined) {
-  if (!phone) return "";
-  const cleaned = phone.replace(/[^0-9]/g, "");
-  return cleaned;
-}
-
-function formatTaskDueDate(d: unknown) {
-  if (!d) return "No due date";
-  if (typeof (d as { toDate?: () => Date }).toDate === "function") {
-    return (d as { toDate: () => Date }).toDate().toLocaleDateString();
-  }
-  if (d instanceof Date) return d.toLocaleDateString();
-  if (typeof d === "string") return new Date(d).toLocaleDateString();
-  return "No due date";
-}
-
 interface LiveActiveSession {
   id: string;
   workerId?: string;
@@ -181,14 +176,27 @@ export default function AdminWorkersPage() {
   const [roleFilter, setRoleFilter] = useUrlState("role");
   const [departmentFilter, setDepartmentFilter] = useUrlState("dept");
   const [onlineOnly, setOnlineOnly] = useUrlState("online");
+  const [sortBy, setSortBy] = useUrlState("sort", "name");
   const [viewMode, setViewMode] = useUrlState("view", "table");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
 
+  const [hrSettings, setHrSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
+  const [approvedRequests, setApprovedRequests] = useState<ApprovedRequestRow[]>([]);
+  const [ledger, setLedger] = useState<PermissionLedgerDoc[]>([]);
+
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [assignModalWorker, setAssignModalWorker] = useState<Worker | null>(null);
   const [detailWorker, setDetailWorker] = useState<Worker | null>(null);
+  const [detailTab, setDetailTab] = useState<Worker360Tab>("overview");
   const [onboardWorker, setOnboardWorker] = useState<Worker | null>(null);
+  const [excuseModalWorker, setExcuseModalWorker] = useState<Worker | null>(null);
+  const [manualShiftWorker, setManualShiftWorker] = useState<Worker | null>(null);
+
+  const openWorker360 = (worker: Worker, initialTab: Worker360Tab = "overview") => {
+    setDetailTab(initialTab);
+    setDetailWorker(worker);
+  };
 
   // Editing Task state
   const [editingTask, setEditingTask] = useState<WorkerTask | null>(null);
@@ -217,6 +225,10 @@ export default function AdminWorkersPage() {
     dueDate: "",
     notificationMessage: "",
   });
+
+  useEffect(() => subscribeHrSettings(setHrSettings), []);
+  useEffect(() => subscribeApprovedPolicyRequests(setApprovedRequests), []);
+  useEffect(() => subscribePermissionLedger(setLedger), []);
 
   useEffect(() => {
     const q = query(collection(db, "workers"));
@@ -529,28 +541,6 @@ export default function AdminWorkersPage() {
     return Array.from(set).sort();
   }, [workers]);
 
-  const filteredWorkers = useMemo(() => {
-    const q = searchFilter.trim().toLowerCase();
-    return workers.filter((w) => {
-      if (statusFilter && w.status !== statusFilter) return false;
-      if (roleFilter && w.role !== roleFilter) return false;
-      if (departmentFilter && (w.department || "") !== departmentFilter) return false;
-      if (onlineOnly && !liveActiveSessionsByWorker.has(w.id)) return false;
-      if (!q) return true;
-
-      const skillsStr = Array.isArray(w.skills) ? w.skills.join(" ") : "";
-      const blob = `${w.firstName} ${w.lastName} ${w.email} ${w.role} ${w.phone || ""} ${w.government || ""} ${w.city || ""} ${w.department || ""} ${skillsStr}`.toLowerCase();
-      return blob.includes(q);
-    });
-  }, [workers, searchFilter, statusFilter, roleFilter, departmentFilter, onlineOnly, liveActiveSessionsByWorker]);
-
-  const clearWorkerFilters = () => {
-    setSearchFilter("");
-    setRoleFilter("");
-    setDepartmentFilter("");
-    setOnlineOnly("");
-  };
-
   /** Live open / completed task counts per worker (from the tasks collection). */
   const taskCounts = useMemo(() => {
     const m = new Map<string, { open: number; done: number }>();
@@ -565,6 +555,121 @@ export default function AdminWorkersPage() {
     });
     return m;
   }, [allTasks]);
+
+  const effectiveLedger = useMemo(
+    () =>
+      mergeLedgerWithApprovedRequests(
+        ledger,
+        approvedRequests,
+        hrSettings.permissionMinMinutes ?? 30,
+        hrSettings.permissionMaxSingleMinutes ?? 120,
+      ),
+    [ledger, approvedRequests, hrSettings.permissionMinMinutes, hrSettings.permissionMaxSingleMinutes],
+  );
+
+  const workerCardMetricsMap = useMemo(() => {
+    const cfg = policyConfigFromSettings(hrSettings);
+    const cycle = getPayrollCycleRange(new Date(), hrSettings.monthStartDay);
+    const cycleStart = ymd(cycle.start);
+    const cycleEnd = ymd(cycle.end);
+    const today = new Date();
+    const map = new Map<string, WorkerCardMetrics>();
+
+    for (const w of workers) {
+      const tc = taskCounts.get(w.id) ?? { open: 0, done: 0 };
+      const cycleLedger = effectiveLedger.filter(
+        (l) => l.workerId === w.id && l.date >= cycleStart && l.date <= cycleEnd,
+      );
+      const usage = usageFromLedger(cycleLedger);
+
+      const fallbackHire = w.createdAt?.toDate ? ymd(w.createdAt.toDate()) : null;
+      const hire = w.hireDate || fallbackHire;
+      let leaveBalanceDays: number | null = null;
+      let leavePhase: WorkerCardMetrics["leavePhase"] = null;
+      if (hire) {
+        const usedLeave = approvedRequests
+          .filter(
+            (r) =>
+              r.workerId === w.id &&
+              (r.type === "annual_leave" || r.type === "emergency_leave") &&
+              r.exceptionDate,
+          )
+          .map((r) => ({
+            date: r.exceptionDate,
+            days: effectiveLeaveDaysForRequest(r, hrSettings.weekendDays || [5, 6]),
+          }))
+          .filter((u) => u.days > 0);
+        const accrual = computeLeaveAccrual(
+          hire,
+          today,
+          {
+            leaveLawType: w.leaveLawType === "legacy_21" ? "legacy_21" : "new_15",
+            usedLeave,
+            carriedOverApproved: w.carriedOverLeaveDays ?? 0,
+            priorUsedLeaveDays: w.priorUsedLeaveDays ?? 0,
+            priorUsedAsOf: priorUsedRecordedOn({ attendanceStartDate: w.attendanceStartDate }, hrSettings),
+          },
+          cfg,
+        );
+        leaveBalanceDays = accrual.balance;
+        leavePhase = accrual.phase;
+      }
+
+      map.set(w.id, {
+        openTasks: tc.open,
+        doneTasks: tc.done,
+        leaveBalanceDays,
+        leavePhase,
+        permsUsedCount: usage.count,
+        permsMaxCount: cfg.permissionMaxCount,
+        permsUsedMinutes: usage.minutes,
+      });
+    }
+    return map;
+  }, [workers, taskCounts, effectiveLedger, approvedRequests, hrSettings]);
+
+  const filteredWorkers = useMemo(() => {
+    const q = searchFilter.trim().toLowerCase();
+    const matched = workers.filter((w) => {
+      if (statusFilter && w.status !== statusFilter) return false;
+      if (roleFilter && w.role !== roleFilter) return false;
+      if (departmentFilter && (w.department || "") !== departmentFilter) return false;
+      if (onlineOnly && !liveActiveSessionsByWorker.has(w.id)) return false;
+      if (!q) return true;
+
+      const skillsStr = Array.isArray(w.skills) ? w.skills.join(" ") : "";
+      const blob = `${w.firstName} ${w.lastName} ${w.email} ${w.role} ${w.phone || ""} ${w.government || ""} ${w.city || ""} ${w.department || ""} ${skillsStr}`.toLowerCase();
+      return blob.includes(q);
+    });
+
+    return [...matched].sort((a, b) => {
+      if (sortBy === "online") {
+        const ao = liveActiveSessionsByWorker.has(a.id) ? 1 : 0;
+        const bo = liveActiveSessionsByWorker.has(b.id) ? 1 : 0;
+        if (bo !== ao) return bo - ao;
+      } else if (sortBy === "open_tasks") {
+        const at = taskCounts.get(a.id)?.open ?? 0;
+        const bt = taskCounts.get(b.id)?.open ?? 0;
+        if (bt !== at) return bt - at;
+      } else if (sortBy === "missing_join") {
+        const am = a.status === "approved" && !a.hireDate ? 1 : 0;
+        const bm = b.status === "approved" && !b.hireDate ? 1 : 0;
+        if (bm !== am) return bm - am;
+      } else if (sortBy === "rate") {
+        const ar = a.hourlyRate ?? 31.25;
+        const br = b.hourlyRate ?? 31.25;
+        if (br !== ar) return br - ar;
+      }
+      return `${a.firstName} ${a.lastName}`.localeCompare(`${b.firstName} ${b.lastName}`);
+    });
+  }, [workers, searchFilter, statusFilter, roleFilter, departmentFilter, onlineOnly, sortBy, taskCounts, liveActiveSessionsByWorker]);
+
+  const clearWorkerFilters = () => {
+    setSearchFilter("");
+    setRoleFilter("");
+    setDepartmentFilter("");
+    setOnlineOnly("");
+  };
 
   const workerLabel = (w: Worker) => `${w.firstName} ${w.lastName}`.trim();
 
@@ -810,6 +915,7 @@ export default function AdminWorkersPage() {
     approved: workers.filter((w) => w.status === "approved").length,
     pending: workers.filter((w) => w.status === "pending").length,
     rejected: workers.filter((w) => w.status === "rejected").length,
+    inactive: workers.filter((w) => w.status === "inactive").length,
     online: workers.filter((w) => liveActiveSessionsByWorker.has(w.id)).length,
     missingHire: workers.filter((w) => w.status === "approved" && !w.hireDate).length,
   };
@@ -851,6 +957,7 @@ export default function AdminWorkersPage() {
     { key: "", label: t("الكل", "All"), count: stats.total },
     { key: "approved", label: t("المعتمدون", "Approved"), count: stats.approved },
     { key: "pending", label: t("بانتظار الموافقة", "Pending"), count: stats.pending },
+    ...(stats.inactive > 0 ? [{ key: "inactive", label: t("غير نشط", "Inactive"), count: stats.inactive }] : []),
     { key: "rejected", label: t("مرفوض", "Rejected"), count: stats.rejected },
   ];
   const hasFilters = !!(searchFilter || roleFilter || departmentFilter || onlineOnly);
@@ -868,6 +975,7 @@ export default function AdminWorkersPage() {
     approved: "bg-emerald-50 text-emerald-700 border-emerald-200",
     pending: "bg-amber-50 text-amber-700 border-amber-200",
     rejected: "bg-red-50 text-red-700 border-red-200",
+    inactive: "bg-zinc-100 text-zinc-600 border-zinc-300",
   };
   const initialsOf = (w: Worker) => `${w.firstName?.[0] ?? ""}${w.lastName?.[0] ?? ""}`.toUpperCase() || "?";
   const relTime = (ts?: { toDate: () => Date }) => {
@@ -1191,6 +1299,18 @@ export default function AdminWorkersPage() {
             </svg>
             <input id="workers-search" value={searchFilter} onChange={(e) => setSearchFilter(e.target.value)} placeholder={t("ابحث بالاسم أو البريد أو المدينة أو المهارات…", "Search name, email, city, skills…")} className="brutal-input ps-9" />
           </div>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            aria-label="Sort workers"
+            className="brutal-input w-auto text-xs font-medium"
+          >
+            <option value="name">{t("ترتيب: الاسم", "Sort: Name")}</option>
+            <option value="online">{t("المتصلون أولاً", "Online First")}</option>
+            <option value="open_tasks">{t("الأكثر مهام مفتوحة", "Most Open Tasks")}</option>
+            <option value="missing_join">{t("ناقصو تاريخ التعيين", "Missing Join Date")}</option>
+            <option value="rate">{t("الأعلى أجراً", "Highest Rate")}</option>
+          </select>
           <div className="relative" ref={filtersRef}>
             <button
               type="button"
@@ -1289,114 +1409,39 @@ export default function AdminWorkersPage() {
       ) : viewMode === "cards" ? (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {filteredWorkers.map((worker) => {
-            const tc = taskCounts.get(worker.id) ?? { open: 0, done: 0 };
-            const isSel = selected.has(worker.id);
             const liveSess = liveActiveSessionsByWorker.get(worker.id);
             const liveOnline = Boolean(liveSess);
             const livePresence = liveSess?.presenceStatus ?? worker.presenceStatus;
             const liveTaskTitle = liveSess?.currentTaskTitle ?? worker.currentTaskTitle;
+            const metrics = workerCardMetricsMap.get(worker.id) ?? {
+              openTasks: 0,
+              doneTasks: 0,
+              leaveBalanceDays: null,
+              leavePhase: null,
+              permsUsedCount: 0,
+              permsMaxCount: 4,
+              permsUsedMinutes: 0,
+            };
             return (
-              <article key={worker.id} className={`ui-card ui-card-hover flex flex-col p-4 ${isSel ? "ring-2 ring-red-500/40" : ""}`}>
-                <div className="flex items-start gap-3">
-                  <input type="checkbox" className="mft-check mt-1" checked={isSel} onChange={() => toggleSel(worker.id)} aria-label={`Select ${workerLabel(worker)}`} />
-                  <button type="button" onClick={() => setDetailWorker(worker)} className="flex min-w-0 flex-1 items-start gap-3 text-left cursor-pointer">
-                    <span className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-zinc-700 to-zinc-900 text-sm font-bold text-white">
-                      {initialsOf(worker)}
-                      <span
-                        className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full ring-2 ring-white ${
-                          liveOnline
-                            ? livePresence === "idle"
-                              ? "bg-red-600 animate-ping"
-                              : "bg-emerald-500"
-                            : "bg-zinc-300"
-                        }`}
-                      />
-                    </span>
-                    <span className="min-w-0">
-                      <span className="block truncate font-semibold text-zinc-900">{workerLabel(worker)}</span>
-                      <span className="block truncate text-xs text-zinc-500">
-                        {formatRole(worker.role)} · {formatDepartment(worker.department)}
-                      </span>
-                      {liveOnline && (
-                        <span className={`block truncate text-[11px] font-medium mt-0.5 ${livePresence === "idle" ? "text-red-600 font-bold" : "text-emerald-600"}`}>
-                          {livePresence === "idle"
-                            ? "⚠️ Station Idle (Missed check)"
-                            : liveTaskTitle
-                            ? `📌 ${liveTaskTitle}`
-                            : "🟢 Active (2h verified)"}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                  <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold capitalize ${STATUS_CHIP[worker.status] ?? STATUS_CHIP.pending}`}>{worker.status}</span>
-                </div>
-                <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl bg-zinc-50/80 border border-zinc-100 p-2.5 text-center">
-                  <div>
-                    <p className="font-code text-sm font-semibold text-zinc-900">{tc.open}</p>
-                    <p className="text-[10px] text-zinc-500">{t("مهام مفتوحة", "Open tasks")}</p>
-                  </div>
-                  <div>
-                    <p className="font-code text-sm font-semibold text-emerald-600">{tc.done}</p>
-                    <p className="text-[10px] text-zinc-500">{t("مكتملة", "Completed")}</p>
-                  </div>
-                  <div>
-                    <p className="font-code text-sm font-semibold text-zinc-900">{worker.hourlyRate ?? 31.25}</p>
-                    <p className="text-[10px] text-zinc-500">{t("ج.م / ساعة", "EGP / h")}</p>
-                  </div>
-                </div>
-                {worker.skills && worker.skills.length > 0 && (
-                  <div className="mt-3 flex flex-wrap gap-1">
-                    {worker.skills.slice(0, 4).map((s, i) => (
-                      <span key={i} className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-600">
-                        {s}
-                      </span>
-                    ))}
-                    {worker.skills.length > 4 && <span className="text-[10px] text-zinc-400">+{worker.skills.length - 4}</span>}
-                  </div>
-                )}
-                <div className="mt-3 flex items-center justify-between rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3 py-1.5 text-xs">
-                  <span className="text-zinc-500">
-                    {t("التعيين:", "Joined:")}{" "}
-                    <strong className={worker.hireDate ? "font-code text-zinc-900" : "text-amber-600"}>
-                      {worker.hireDate || t("غير محدد ⚠", "Not set ⚠")}
-                    </strong>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setOnboardWorker(worker)}
-                    className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
-                  >
-                    🗓️ {t("تحديد التعيين والراتب", "Set Date & Rate")}
-                  </button>
-                </div>
-                <div className="mt-auto flex items-center gap-1 border-t border-zinc-100 pt-3 mt-3">
-                  {worker.status === "pending" ? (
-                    <>
-                      <button type="button" disabled={bulkBusy} onClick={() => setOnboardWorker(worker)} className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer">
-                        {t("اعتماد وتحديد التعيين", "Approve & Set Date")}
-                      </button>
-                      <button type="button" disabled={bulkBusy} onClick={() => void rejectWorker(worker.id)} className="rounded-xl px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer">
-                        {t("رفض", "Reject")}
-                      </button>
-                    </>
-                  ) : (
-                    <button type="button" onClick={() => openAssignModal(worker)} className="rounded-xl bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 cursor-pointer">
-                      {t("إسناد مهمة", "Assign task")}
-                    </button>
-                  )}
-                  <span className="ms-auto flex items-center">
-                    {cleanPhoneForWhatsApp(worker.phone) && (
-                      <a href={`https://wa.me/${cleanPhoneForWhatsApp(worker.phone)}`} target="_blank" rel="noreferrer" title="WhatsApp" className="rounded-lg p-1.5 text-zinc-500 hover:bg-emerald-50 hover:text-emerald-600">
-                        <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
-                          <path strokeLinecap="round" strokeLinejoin="round" d={ICON_PATH.whatsapp} />
-                        </svg>
-                      </a>
-                    )}
-                    <IconBtn title={t("عرض الملف", "View profile")} d={ICON_PATH.view} onClick={() => setDetailWorker(worker)} />
-                    <IconBtn title={t("حذف الموظف", "Delete worker")} d={ICON_PATH.trash} tone="danger" disabled={deletingId === worker.id} onClick={() => void handleDeleteWorker(worker)} />
-                  </span>
-                </div>
-              </article>
+              <WorkerRosterCard
+                key={worker.id}
+                worker={worker}
+                selected={selected.has(worker.id)}
+                liveOnline={liveOnline}
+                presenceStatus={livePresence}
+                liveTaskTitle={liveTaskTitle}
+                metrics={metrics}
+                deleting={deletingId === worker.id}
+                bulkBusy={bulkBusy}
+                onToggleSelect={() => toggleSel(worker.id)}
+                onOpen360={(tab) => openWorker360(worker, tab || "overview")}
+                onAssignTask={() => openAssignModal(worker)}
+                onApprovePending={() => setOnboardWorker(worker)}
+                onRejectPending={() => void rejectWorker(worker.id)}
+                onGrantExcuse={() => setExcuseModalWorker(worker)}
+                onLogManualShift={() => setManualShiftWorker(worker)}
+                onDelete={() => void handleDeleteWorker(worker)}
+              />
             );
           })}
         </div>
@@ -1441,7 +1486,7 @@ export default function AdminWorkersPage() {
                         <input type="checkbox" className="mft-check" checked={isSel} onChange={() => toggleSel(worker.id)} aria-label={`Select ${workerLabel(worker)}`} />
                       </td>
                       <td className="px-2 py-3">
-                        <button type="button" onClick={() => setDetailWorker(worker)} className="flex items-center gap-3 text-start cursor-pointer">
+                        <button type="button" onClick={() => openWorker360(worker, "overview")} className="flex items-center gap-3 text-start cursor-pointer">
                           <span className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-[11px] font-bold text-zinc-600">
                             {initialsOf(worker)}
                             <span
@@ -1544,7 +1589,7 @@ export default function AdminWorkersPage() {
                           )}
                           <IconBtn title="Set company joining date & leave balance" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" onClick={() => setOnboardWorker(worker)} />
                           <IconBtn title="Assign task" d={ICON_PATH.assign} onClick={() => openAssignModal(worker)} />
-                          <IconBtn title="View profile" d={ICON_PATH.view} onClick={() => setDetailWorker(worker)} />
+                          <IconBtn title="View profile" d={ICON_PATH.view} onClick={() => openWorker360(worker, "overview")} />
                           <IconBtn title="Delete worker" d={ICON_PATH.trash} tone="danger" disabled={deletingId === worker.id} onClick={() => void handleDeleteWorker(worker)} />
                         </div>
                       </td>
@@ -1571,394 +1616,74 @@ export default function AdminWorkersPage() {
         </BulkButton>
       </BulkBar>
 
-      {/* Complete Worker 360 Detail Modal */}
+      {/* Unified Worker 360 Drawer */}
       {detailWorker && (() => {
         const detailLiveSess = liveActiveSessionsByWorker.get(detailWorker.id);
         const detailLiveOnline = Boolean(detailLiveSess);
         const detailPresence = detailLiveSess?.presenceStatus ?? detailWorker.presenceStatus;
         const detailTaskTitle = detailLiveSess?.currentTaskTitle ?? detailWorker.currentTaskTitle;
         const detailTaskNote = detailLiveSess?.currentTaskNote ?? detailWorker.currentTaskNote;
+        const workerSessList: HrWorkSession[] = activeSessions
+          .filter((s) => s.workerId === detailWorker.id)
+          .map((s) => ({
+            id: s.id,
+            workerId: s.workerId,
+            date: s.date,
+            isActive: s.isActive,
+            isExternalMission: s.isExternalMission,
+            loginTime: s.loginTime as HrWorkSession["loginTime"],
+            startTime: s.startTime as HrWorkSession["startTime"],
+            presenceStatus: s.presenceStatus,
+            currentTaskTitle: s.currentTaskTitle,
+          }));
         return (
-        <ModalPortal onClose={() => setDetailWorker(null)}>
-          <div
-            className="fixed inset-0 z-[120] bg-zinc-950/55 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto animate-fade-in"
-            onClick={() => setDetailWorker(null)}
-          >
-            <div
-              className="ui-card rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6 shadow-2xl text-zinc-950 animate-scale-in"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* Modal Header */}
-              <div className="flex items-start justify-between pb-4 border-b border-zinc-100 mb-5">
-                <div className="flex items-center gap-3.5">
-                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-red-500 to-red-700 text-white flex items-center justify-center text-base font-bold shadow-sm">
-                    {detailWorker.firstName?.[0]}
-                    {detailWorker.lastName?.[0]}
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-zinc-950">
-                      {detailWorker.firstName} {detailWorker.lastName}
-                    </h3>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-1 text-xs">
-                      <span className="font-semibold text-red-700 bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">
-                        {formatRole(detailWorker.role)}
-                      </span>
-                      <span className="font-medium text-zinc-700 bg-zinc-100 border border-zinc-200 px-2.5 py-0.5 rounded-full">
-                        {formatDepartment(detailWorker.department)}
-                      </span>
-                      <span
-                        className={`px-2.5 py-0.5 font-semibold border rounded-full ${
-                          detailLiveOnline
-                            ? detailPresence === "idle"
-                              ? "bg-red-50 text-red-700 border-red-200"
-                              : "bg-emerald-50 text-emerald-700 border-emerald-200"
-                            : "bg-zinc-100 text-zinc-500 border-zinc-200"
-                        }`}
-                      >
-                        {detailLiveOnline
-                          ? detailPresence === "idle"
-                            ? "⚠️ Idle (Missed 2h Check)"
-                            : "● Online (2h Active)"
-                          : "○ Offline"}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setDetailWorker(null)}
-                  aria-label="Close modal"
-                  className="w-7 h-7 rounded-lg bg-zinc-100 hover:bg-zinc-900 hover:text-white flex items-center justify-center text-sm font-bold cursor-pointer transition-colors"
-                >
-                  &times;
-                </button>
-              </div>
-
-              {/* Active Presence Banner in Drawer */}
-              {detailLiveOnline && (
-                <div
-                  className={`mb-5 p-3.5 rounded-xl border ${
-                    detailPresence === "idle"
-                      ? "bg-red-50/70 border-red-200 text-red-950"
-                      : "bg-emerald-50/70 border-emerald-200 text-emerald-950"
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-xs font-semibold mb-1">
-                    <span className="flex items-center gap-1.5">
-                      <span className={`h-2 w-2 rounded-full ${detailPresence === "idle" ? "bg-red-600 animate-ping" : "bg-emerald-600"}`} />
-                      2-Hour Presence Status
-                    </span>
-                    <span className="font-bold">{detailPresence === "idle" ? "Station Idle / Unresponsive" : "Active & Verified"}</span>
-                  </div>
-                  {detailTaskTitle ? (
-                    <p className="text-xs font-semibold">
-                      Current Task: <span className="font-normal">{detailTaskTitle}</span>
-                    </p>
-                  ) : (
-                    <p className="text-xs text-zinc-600">Currently active on general shift operations.</p>
-                  )}
-                  {detailTaskNote && (
-                    <p className="text-xs italic text-zinc-600 mt-1">
-                      Note: &ldquo;{detailTaskNote}&rdquo;
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {/* Quick Action Toolbar */}
-              <div className="flex flex-wrap gap-2 mb-5 p-3 rounded-xl bg-zinc-50/80 border border-zinc-200/80">
-                <a
-                  href={`mailto:${detailWorker.email}`}
-                  className="px-3 py-1.5 rounded-lg bg-white border border-zinc-200 text-zinc-800 text-xs font-semibold hover:bg-zinc-50 inline-flex items-center gap-1.5"
-                >
-                  📧 Email Operator
-                </a>
-                {detailWorker.phone && (
-                  <>
-                    <a
-                      href={`tel:${detailWorker.phone}`}
-                      className="px-3 py-1.5 rounded-lg bg-white border border-zinc-200 text-zinc-800 text-xs font-semibold hover:bg-zinc-50 inline-flex items-center gap-1.5"
-                    >
-                      📞 Call Phone
-                    </a>
-                    {cleanPhoneForWhatsApp(detailWorker.phone) && (
-                      <a
-                        href={`https://wa.me/${cleanPhoneForWhatsApp(detailWorker.phone)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold hover:bg-emerald-100 inline-flex items-center gap-1.5"
-                      >
-                        💬 WhatsApp
-                      </a>
-                    )}
-                  </>
-                )}
-                {detailWorker.portfolioLink && (
-                  <a
-                    href={detailWorker.portfolioLink.startsWith("http") ? detailWorker.portfolioLink : `https://${detailWorker.portfolioLink}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-semibold hover:bg-red-100 inline-flex items-center gap-1.5"
-                  >
-                    🔗 Portfolio ↗
-                  </a>
-                )}
-              </div>
-
-              {/* Structured Sections */}
-              <div className="space-y-4 text-xs">
-                {/* Section 1: Identification & Contact */}
-                <div className="border border-zinc-200/80 rounded-xl p-4 bg-white">
-                  <h4 className="font-bold text-xs text-zinc-950 border-b border-zinc-100 pb-2 mb-3 flex items-center gap-2">
-                    <span>📋</span> Personal &amp; Contact Details
-                  </h4>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Full Name</span>
-                      <strong className="text-zinc-950">{detailWorker.firstName} {detailWorker.lastName}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Email Address</span>
-                      <strong className="text-zinc-950 break-all">{detailWorker.email}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Telephone</span>
-                      <strong className="font-code text-zinc-950">{detailWorker.phone || "Unset"}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Location</span>
-                      <strong className="text-zinc-950">
-                        {detailWorker.government || detailWorker.city ? `${detailWorker.government || ""} ${detailWorker.city ? `(${detailWorker.city})` : ""}` : "Unset"}
-                      </strong>
-                    </p>
-                    <p className="md:col-span-2">
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Emergency Contact</span>
-                      <strong className="text-zinc-950">
-                        {typeof detailWorker.emergencyContact === "string"
-                          ? detailWorker.emergencyContact
-                          : detailWorker.emergencyContact
-                            ? JSON.stringify(detailWorker.emergencyContact)
-                            : "None provided"}
-                      </strong>
-                    </p>
-                  </div>
-                </div>
-
-                {/* Section 2: Professional Profile & Skills */}
-                <div className="border border-zinc-200/80 rounded-xl p-4 bg-white">
-                  <h4 className="font-bold text-xs text-zinc-950 border-b border-zinc-100 pb-2 mb-3 flex items-center gap-2">
-                    <span>💼</span> Professional Profile &amp; Capacity
-                  </h4>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Primary Role</span>
-                      <strong className="text-red-600 font-semibold">{formatRole(detailWorker.role)}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Department</span>
-                      <strong className="text-zinc-950">{formatDepartment(detailWorker.department)}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Employment Type</span>
-                      <strong className="text-zinc-950">{formatEmploymentType(detailWorker.employmentType)}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Experience</span>
-                      <strong className="text-zinc-950">{detailWorker.experience || "Not specified"}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Availability / Notice</span>
-                      <strong className="text-zinc-950">{detailWorker.netspend || "Immediate"}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Portfolio URL</span>
-                      {detailWorker.portfolioLink ? (
-                        <a
-                          href={detailWorker.portfolioLink.startsWith("http") ? detailWorker.portfolioLink : `https://${detailWorker.portfolioLink}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-red-600 hover:underline font-semibold break-all"
-                        >
-                          {detailWorker.portfolioLink}
-                        </a>
-                      ) : (
-                        <span className="text-zinc-400">Not provided</span>
-                      )}
-                    </p>
-                  </div>
-
-                  {/* Skills Chips */}
-                  <div className="mt-3 pt-3 border-t border-zinc-100">
-                    <span className="text-zinc-400 font-semibold text-[11px] block mb-1.5">Skills Stack</span>
-                    {detailWorker.skills && detailWorker.skills.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {detailWorker.skills.map((s, idx) => (
-                          <span key={idx} className="px-2.5 py-0.5 rounded-full bg-zinc-100 border border-zinc-200 text-zinc-800 font-medium">
-                            {s}
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="text-zinc-400">No skills tags specified</span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Section 3: Compensation & Policy */}
-                <div className="border border-zinc-200/80 rounded-xl p-4 bg-white">
-                  <h4 className="font-bold text-xs text-zinc-950 border-b border-zinc-100 pb-2 mb-3 flex items-center gap-2">
-                    <span>💰</span> Compensation &amp; Rates
-                  </h4>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Expected Salary</span>
-                      <strong className="font-code text-zinc-950 text-sm">
-                        {detailWorker.expectedSalary ? `EGP ${detailWorker.expectedSalary}` : "Unset"}
-                      </strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Hourly Rate</span>
-                      <strong className="font-code text-zinc-950 text-sm">
-                        {detailWorker.hourlyRate ? `EGP ${detailWorker.hourlyRate}/h` : "EGP 31.25/h"}
-                      </strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Target Hours</span>
-                      <strong className="font-code text-zinc-950 text-sm">
-                        {detailWorker.expectedHours ? `${detailWorker.expectedHours}h / day` : "8h / day"}
-                      </strong>
-                    </p>
-                  </div>
-                </div>
-
-                {/* Section 3b: HR-POL-2026 Leave Profile */}
-                <WorkerLeaveProfileCard worker={detailWorker} />
-
-                {/* Section 4: Assigned Tasks & Directives */}
-                <div className="border border-zinc-200/80 rounded-xl p-4 bg-white">
-                  <div className="flex items-center justify-between border-b border-zinc-100 pb-2.5 mb-3">
-                    <h4 className="font-bold text-xs text-zinc-950 flex items-center gap-2">
-                      <span>📋</span> Assigned Tasks &amp; Directives ({workerAssignedTasks.length})
-                    </h4>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target = detailWorker;
-                        openAssignModal(target);
-                      }}
-                      className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
-                    >
-                      + Assign New Task
-                    </button>
-                  </div>
-
-                  {workerAssignedTasks.length === 0 ? (
-                    <p className="text-zinc-400 py-4 text-center text-xs">
-                      No tasks currently assigned to this operator.
-                    </p>
-                  ) : (
-                    <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                      {workerAssignedTasks.map((t) => (
-                        <div
-                          key={t.id}
-                          className="p-3 border border-zinc-200/80 bg-zinc-50/70 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                        >
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-semibold text-zinc-950 text-xs">{t.title}</span>
-                              <span
-                                className={`px-2 py-0.5 text-[10px] font-semibold uppercase rounded-full border ${
-                                  t.status === "completed"
-                                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                                    : t.status === "pending-approval"
-                                    ? "bg-amber-50 text-amber-800 border-amber-200"
-                                    : t.status === "edit"
-                                    ? "bg-violet-50 text-violet-800 border-violet-200"
-                                    : t.status === "in-progress"
-                                    ? "bg-blue-50 text-blue-700 border-blue-200"
-                                    : "bg-zinc-100 text-zinc-700 border-zinc-200"
-                                }`}
-                              >
-                                {t.status === "pending-approval"
-                                  ? "Review by Sherif"
-                                  : t.status === "edit"
-                                    ? "AM Edit"
-                                    : t.status.replace(/-/g, " ")}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-zinc-500">
-                              Project: <strong className="text-zinc-700">{t.projectName || "Direct Operation"}</strong> ·
-                              Priority: <strong className="uppercase text-zinc-700">{t.priority || "medium"}</strong> ·
-                              Due: <strong className="font-code text-zinc-700">{formatTaskDueDate(t.dueDate)}</strong>
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => openEditWorkerTask(t)}
-                            className="brutal-btn py-1.5 px-3 shrink-0"
-                          >
-                            ✏️ Edit Directive
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Section 5: System Telemetry & Timestamps */}
-                <div className="border border-zinc-200/80 rounded-xl p-4 bg-zinc-50/60">
-                  <h4 className="font-bold text-xs text-zinc-950 border-b border-zinc-100 pb-2 mb-3 flex items-center gap-2">
-                    <span>⏱️</span> System Telemetry &amp; Logs
-                  </h4>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Registration Timestamp</span>
-                      <strong className="font-code text-zinc-900">{formatTimestamp(detailWorker.createdAt)}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Last Clock-in / Login</span>
-                      <strong className="font-code text-zinc-900">{formatTimestamp(detailWorker.lastLogin)}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Last Clock-out</span>
-                      <strong className="font-code text-zinc-900">{formatTimestamp(detailWorker.lastLogout)}</strong>
-                    </p>
-                    <p>
-                      <span className="text-zinc-400 font-semibold text-[11px] block">Mobile Device Uplink</span>
-                      <strong className={detailWorker.expoPushToken ? "text-emerald-700" : "text-zinc-500"}>
-                        {detailWorker.expoPushToken ? "Active (Push Notifications Linked) 📱" : "No Mobile Device Token"}
-                      </strong>
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Modal Actions */}
-              <div className="flex flex-wrap gap-2.5 justify-end pt-4 border-t border-zinc-100 mt-5">
-                <button
-                  type="button"
-                  onClick={() => setDetailWorker(null)}
-                  className="brutal-btn-outline px-4 py-2"
-                >
-                  Close
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = detailWorker;
-                    setDetailWorker(null);
-                    openAssignModal(target);
-                  }}
-                  className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-xl shadow-2xs cursor-pointer"
-                >
-                  Assign Task
-                </button>
-              </div>
-            </div>
-          </div>
-        </ModalPortal>
+          <Worker360Drawer
+            key={detailWorker.id}
+            worker={detailWorker}
+            initialTab={detailTab}
+            isLiveOnline={detailLiveOnline}
+            presenceStatus={detailPresence}
+            currentTaskTitle={detailTaskTitle}
+            currentTaskNote={detailTaskNote}
+            settings={hrSettings}
+            sessions={workerSessList}
+            tasks={workerAssignedTasks}
+            adminEmail={auth.currentUser?.email || "admin"}
+            onClose={() => {
+              setDetailWorker(null);
+              setDetailTab("overview");
+            }}
+            onAssignTask={(w) => {
+              setDetailWorker(null);
+              openAssignModal(w as Worker);
+            }}
+            onEditTask={(taskId) => {
+              const found = workerAssignedTasks.find((tk) => tk.id === taskId);
+              if (found) openEditWorkerTask(found);
+            }}
+            onDeleteWorker={(w) => void handleDeleteWorker(w as Worker)}
+          />
         );
       })()}
+
+      {excuseModalWorker && (
+        <HrExcuseModal
+          worker={excuseModalWorker}
+          date={todayStr}
+          settings={hrSettings}
+          adminEmail={auth.currentUser?.email || "admin"}
+          onClose={() => setExcuseModalWorker(null)}
+        />
+      )}
+
+      {manualShiftWorker && (
+        <ManualSessionModal
+          worker={manualShiftWorker}
+          settings={hrSettings}
+          adminEmail={auth.currentUser?.email || "admin"}
+          onClose={() => setManualShiftWorker(null)}
+        />
+      )}
 
       {/* Assign Task Modal */}
       {assignModalWorker && (
@@ -2401,6 +2126,7 @@ export default function AdminWorkersPage() {
               </div>
 
               <WorkerLeaveProfileCard
+                key={onboardWorker.id}
                 worker={onboardWorker}
                 onSaved={() => {
                   if (onboardWorker.status !== "pending") setOnboardWorker(null);

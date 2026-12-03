@@ -13,9 +13,63 @@ import {
   type AiReportBreakdownItem,
   type AiReportChartSpec,
 } from "@/lib/admin/aiReportBuilder";
+import { parseDateRangeFromText, shiftYmd } from "@/lib/admin/bilingualMatch";
+import { cairoYmd } from "@/lib/admin/cairoTime";
 import { downloadCsv } from "@/lib/admin/csv";
 import { toast } from "@/lib/admin/feedback";
 import { auth } from "@/lib/firebase";
+
+type PeriodSelectKey = AdminAiReportPeriod | "10d" | "14d" | "30d" | "custom";
+
+interface PeriodOverrideSpec {
+  key: PeriodSelectKey;
+  period: AdminAiReportPeriod;
+  startDate?: string;
+  endDate?: string;
+  lastDays?: number;
+}
+
+function resolveInitialPeriodState(draft: AdminAiGenerateReportDraft): {
+  key: PeriodSelectKey;
+  fromYmd: string;
+  toYmd: string;
+} {
+  const today = cairoYmd();
+  if (draft.startDate && draft.endDate) {
+    const key: PeriodSelectKey =
+      draft.lastDays === 10
+        ? "10d"
+        : draft.lastDays === 14
+          ? "14d"
+          : draft.lastDays === 30
+            ? "30d"
+            : "custom";
+    return { key, fromYmd: draft.startDate, toYmd: draft.endDate };
+  }
+  if (typeof draft.lastDays === "number" && draft.lastDays >= 1) {
+    const n = Math.min(365, Math.floor(draft.lastDays));
+    const key: PeriodSelectKey = n === 10 ? "10d" : n === 14 ? "14d" : n === 30 ? "30d" : "custom";
+    return { key, fromYmd: shiftYmd(today, -(n - 1)), toYmd: today };
+  }
+  if (draft.period !== "all" && draft.title) {
+    const parsed = parseDateRangeFromText(draft.title, today);
+    if (parsed) {
+      const key: PeriodSelectKey =
+        parsed.lastDays === 10
+          ? "10d"
+          : parsed.lastDays === 14
+            ? "14d"
+            : parsed.lastDays === 30
+              ? "30d"
+              : "custom";
+      return { key, fromYmd: parsed.fromDate, toYmd: parsed.toDate };
+    }
+  }
+  const fallbackPeriod: AdminAiReportPeriod =
+    draft.period ??
+    (draft.reportType === "attendance" || draft.reportType === "payroll" ? "cycle" : "all");
+  return { key: fallbackPeriod, fromYmd: shiftYmd(today, -9), toYmd: today };
+}
 
 interface Props {
   draft: AdminAiGenerateReportDraft;
@@ -498,19 +552,12 @@ function DetailCardsList({
 }
 
 export default function AiReportCard({ draft, role }: Props) {
-  const defaultPeriod: AdminAiReportPeriod =
-    draft.period ??
-    (draft.reportType === "attendance" || draft.reportType === "payroll" ? "cycle" : "all");
-  const hasCustomDraftRange = Boolean((draft.startDate && draft.endDate) || draft.lastDays);
-  const customRangeLabel =
-    draft.startDate && draft.endDate
-      ? `${draft.startDate} → ${draft.endDate}`
-      : draft.lastDays
-        ? `Last ${draft.lastDays} Days`
-        : "Custom";
-
-  const [period, setPeriod] = useState<AdminAiReportPeriod>(defaultPeriod);
-  const [manualPeriodOverride, setManualPeriodOverride] = useState(false);
+  const [initialPeriod] = useState(() => resolveInitialPeriodState(draft));
+  const [overrideSpec, setOverrideSpec] = useState<PeriodOverrideSpec | null>(null);
+  const [selectedKey, setSelectedKey] = useState<PeriodSelectKey>(initialPeriod.key);
+  const [customFrom, setCustomFrom] = useState<string>(initialPeriod.fromYmd);
+  const [customTo, setCustomTo] = useState<string>(initialPeriod.toYmd);
+  const [showCustomPicker, setShowCustomPicker] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<AiBuiltReport | null>(null);
@@ -524,22 +571,20 @@ export default function AiReportCard({ draft, role }: Props) {
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
   const loadReport = useCallback(
-    async (targetPeriod: AdminAiReportPeriod, overridePeriod: boolean) => {
+    async (spec: PeriodOverrideSpec | null) => {
       setLoading(true);
       setError(null);
       try {
-        const effectiveDraft: AdminAiGenerateReportDraft = overridePeriod
+        const effectiveDraft: AdminAiGenerateReportDraft = spec
           ? {
               ...draft,
-              period: targetPeriod,
-              lastDays: undefined,
-              startDate: undefined,
-              endDate: undefined,
+              title: undefined,
+              period: spec.period,
+              lastDays: spec.lastDays,
+              startDate: spec.startDate,
+              endDate: spec.endDate,
             }
-          : {
-              ...draft,
-              ...(draft.period ? { period: draft.period } : {}),
-            };
+          : draft;
         const built = await buildAdminAiReport({
           draft: effectiveDraft,
           role,
@@ -556,8 +601,51 @@ export default function AiReportCard({ draft, role }: Props) {
   );
 
   useEffect(() => {
-    void loadReport(period, manualPeriodOverride);
-  }, [loadReport, period, manualPeriodOverride]);
+    void loadReport(overrideSpec);
+  }, [loadReport, overrideSpec]);
+
+  const handleSelectPeriodKey = (nextKey: PeriodSelectKey) => {
+    setSelectedKey(nextKey);
+    setStatusFilter("all");
+    setFilterText("");
+    if (nextKey === "custom") {
+      setShowCustomPicker(true);
+      const from = customFrom || shiftYmd(cairoYmd(), -9);
+      const to = customTo || cairoYmd();
+      const [a, b] = from <= to ? [from, to] : [to, from];
+      setOverrideSpec({ key: "custom", period: "cycle", startDate: a, endDate: b });
+      return;
+    }
+    setShowCustomPicker(false);
+    if (nextKey === "10d" || nextKey === "14d" || nextKey === "30d") {
+      const n = nextKey === "10d" ? 10 : nextKey === "14d" ? 14 : 30;
+      const to = cairoYmd();
+      const from = shiftYmd(to, -(n - 1));
+      setCustomFrom(from);
+      setCustomTo(to);
+      setOverrideSpec({
+        key: nextKey,
+        period: "cycle",
+        lastDays: n,
+        startDate: from,
+        endDate: to,
+      });
+      return;
+    }
+    setOverrideSpec({ key: nextKey, period: nextKey });
+  };
+
+  const handleApplyCustomRange = () => {
+    if (!customFrom || !customTo) return;
+    const [a, b] = customFrom <= customTo ? [customFrom, customTo] : [customTo, customFrom];
+    setCustomFrom(a);
+    setCustomTo(b);
+    setSelectedKey("custom");
+    setStatusFilter("all");
+    setFilterText("");
+    setShowCustomPicker(false);
+    setOverrideSpec({ key: "custom", period: "cycle", startDate: a, endDate: b });
+  };
 
   useEffect(() => {
     if (!expanded) return;
@@ -648,21 +736,13 @@ export default function AiReportCard({ draft, role }: Props) {
     }
   };
 
-  const supportsPeriod =
-    draft.reportType === "attendance" ||
-    draft.reportType === "payroll" ||
-    draft.reportType === "projects_tasks" ||
-    draft.reportType === "am_workload" ||
-    draft.reportType === "exceptions_reimbursements" ||
-    draft.reportType === "executive_overview" ||
-    draft.reportType === "worker_scorecard";
   const isHrCycle =
     draft.reportType === "attendance" ||
     draft.reportType === "payroll" ||
     draft.reportType === "executive_overview" ||
     draft.reportType === "worker_scorecard";
-  const showCustomOption = hasCustomDraftRange && !manualPeriodOverride;
-  const selectValue = showCustomOption ? "custom" : period;
+  const customRangeLabel = customFrom && customTo ? `${customFrom} → ${customTo}` : "Custom Range";
+  const hasActiveRowFilter = statusFilter !== "all" || filterText.trim() !== "";
 
   const inlineRows = showAllRows ? filteredRows : filteredRows.slice(0, 12);
 
@@ -741,55 +821,115 @@ export default function AiReportCard({ draft, role }: Props) {
       dir="ltr"
       className="mt-3 rounded-xl border border-indigo-200/80 bg-white p-3 text-xs shadow-xs dark:border-indigo-900/60 dark:bg-zinc-900"
     >
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <span className="font-code text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
+      <div className="mb-2.5 space-y-1.5">
+        {/* Row 1: Badge + Actions */}
+        <div className="flex items-center justify-between gap-2">
+          <span className="truncate font-code text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
             Live Report · {draft.reportType.replace(/_/g, " ")}
           </span>
-          <p className="break-words text-[13px] font-bold text-zinc-900 dark:text-white">
-            {report?.title || draft.title || "Studio Report"}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {supportsPeriod && (
-            <select
-              value={selectValue}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
               disabled={loading}
-              onChange={(e) => {
-                if (e.target.value === "custom") return;
-                setManualPeriodOverride(true);
-                setPeriod(e.target.value as AdminAiReportPeriod);
-              }}
-              aria-label="Report period"
-              className="max-w-[165px] rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[10.5px] font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+              onClick={() => void loadReport(overrideSpec)}
+              className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[10.5px] font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
             >
-              {showCustomOption && <option value="custom">{customRangeLabel}</option>}
-              <option value="today">Today</option>
-              <option value="week">7 Days</option>
-              {isHrCycle && <option value="cycle">Payroll Cycle</option>}
-              <option value="month">This Month</option>
-              <option value="all">{isHrCycle ? "Full Year" : "All Time"}</option>
-            </select>
-          )}
+              {loading ? "Loading…" : "Refresh"}
+            </button>
+            {report && (
+              <button
+                type="button"
+                onClick={() => setExpanded(true)}
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-[10.5px] font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 cursor-pointer"
+                title="Open full-width report view"
+              >
+                ⤢ Full View
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Row 2: Full-width bilingual title */}
+        <p
+          dir="auto"
+          className="break-words text-[13px] font-bold leading-snug text-zinc-900 dark:text-white"
+        >
+          {report?.title || draft.title || "Studio Report"}
+        </p>
+
+        {/* Row 3: Period presets + Custom range toggle */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <select
+            value={selectedKey}
+            disabled={loading}
+            onChange={(e) => handleSelectPeriodKey(e.target.value as PeriodSelectKey)}
+            aria-label="Report period"
+            className="min-w-[140px] max-w-[210px] rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[10.5px] font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+          >
+            {selectedKey === "custom" && <option value="custom">{customRangeLabel}</option>}
+            <option value="today">Today</option>
+            <option value="week">Last 7 Days</option>
+            <option value="10d">Last 10 Days</option>
+            <option value="14d">Last 14 Days</option>
+            <option value="30d">Last 30 Days</option>
+            {isHrCycle && <option value="cycle">Payroll Cycle</option>}
+            <option value="month">This Month</option>
+            <option value="all">{isHrCycle ? "Full Year" : "All Time"}</option>
+            {selectedKey !== "custom" && <option value="custom">Custom Range…</option>}
+          </select>
           <button
             type="button"
             disabled={loading}
-            onClick={() => void loadReport(period, manualPeriodOverride)}
-            className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[10.5px] font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
+            onClick={() => setShowCustomPicker((prev) => !prev)}
+            className={`rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition cursor-pointer ${
+              showCustomPicker || selectedKey === "custom"
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+            }`}
+            title="Pick custom start & end date"
           >
-            {loading ? "Loading…" : "Refresh"}
+            📅 Range
           </button>
-          {report && (
+        </div>
+
+        {/* Collapsible Custom From → To Date Picker */}
+        {showCustomPicker && (
+          <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-indigo-200/80 bg-indigo-50/50 p-2 dark:border-indigo-800/60 dark:bg-indigo-950/30">
+            <label className="flex items-center gap-1 text-[10px] font-semibold text-zinc-600 dark:text-zinc-300">
+              From
+              <input
+                type="date"
+                value={customFrom}
+                onChange={(e) => setCustomFrom(e.target.value)}
+                className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 text-[10.5px] text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[10px] font-semibold text-zinc-600 dark:text-zinc-300">
+              To
+              <input
+                type="date"
+                value={customTo}
+                onChange={(e) => setCustomTo(e.target.value)}
+                className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 text-[10.5px] text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+              />
+            </label>
             <button
               type="button"
-              onClick={() => setExpanded(true)}
-              className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-[10.5px] font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 cursor-pointer"
-              title="Open full-width report view"
+              disabled={loading || !customFrom || !customTo}
+              onClick={handleApplyCustomRange}
+              className="rounded bg-indigo-600 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
             >
-              ⤢ Full View
+              Apply
             </button>
-          )}
-        </div>
+            <button
+              type="button"
+              onClick={() => setShowCustomPicker(false)}
+              className="rounded border border-zinc-300 bg-white px-2 py-1 text-[10px] font-medium text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+        )}
       </div>
 
       {loading && !report && (
@@ -808,11 +948,25 @@ export default function AiReportCard({ draft, role }: Props) {
       {report && (
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="font-code text-[10px] text-zinc-500 dark:text-zinc-400">
-              {report.periodLabel} · {filteredRows.length}
-              {filteredRows.length !== report.rows.length ? `/${report.rows.length}` : ""} row
-              {filteredRows.length === 1 ? "" : "s"}
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p className="font-code text-[10px] text-zinc-500 dark:text-zinc-400">
+                {report.periodLabel} · {filteredRows.length}
+                {filteredRows.length !== report.rows.length ? `/${report.rows.length}` : ""} row
+                {filteredRows.length === 1 ? "" : "s"}
+              </p>
+              {hasActiveRowFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("all");
+                    setFilterText("");
+                  }}
+                  className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-200 cursor-pointer"
+                >
+                  Filtered · Clear ✕
+                </button>
+              )}
+            </div>
             <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100/80 p-0.5 dark:border-zinc-700 dark:bg-zinc-800">
               {(
                 [

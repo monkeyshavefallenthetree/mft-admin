@@ -10,6 +10,7 @@ import type {
 import {
   filterTasksByDateWindow,
   formatReportPeriodLabel,
+  parseDateRangeFromText,
   resolveReportDateWindow,
   resolveTaskProjectName,
   type ResolvedReportDateWindow,
@@ -139,6 +140,51 @@ function str(v: unknown, fallback = ""): string {
   return typeof v === "string" ? v.trim() : fallback;
 }
 
+function extractTaskActivitySummary(
+  data: Record<string, unknown>,
+  status: string,
+  dueYmd: string,
+): {
+  completedYmd: string | null;
+  activityDates: string[];
+  activityYmd: string;
+} {
+  const approvedAtYmd = parseYmdSafe(data.approvedAt);
+  const completedAtYmd = parseYmdSafe(data.completedAt);
+  const completedYmd = approvedAtYmd ?? completedAtYmd ?? null;
+  const updatedAtYmd = parseYmdSafe(data.updatedAt);
+  const createdAtYmd = parseYmdSafe(data.createdAt);
+  const assignedAtYmd = parseYmdSafe(data.assignedAt);
+  const rawSubs = Array.isArray(data.submissions) ? data.submissions : [];
+  const subYmds = rawSubs
+    .map((s) =>
+      s && typeof s === "object" ? parseYmdSafe((s as Record<string, unknown>).submittedAt) : null,
+    )
+    .filter((x): x is string => Boolean(x));
+  const rawEdits = Array.isArray(data.edits) ? data.edits : [];
+  const editYmds = rawEdits
+    .map((e) =>
+      e && typeof e === "object"
+        ? parseYmdSafe((e as Record<string, unknown>).at ?? (e as Record<string, unknown>).createdAt)
+        : null,
+    )
+    .filter((x): x is string => Boolean(x));
+  const activityDates = [
+    approvedAtYmd,
+    completedAtYmd,
+    updatedAtYmd,
+    ...subYmds,
+    ...editYmds,
+    createdAtYmd,
+    assignedAtYmd,
+  ].filter((x): x is string => Boolean(x));
+  const activityYmd =
+    (status === "completed" ? completedYmd : null) ??
+    pickLatestYmd(activityDates) ??
+    (dueYmd !== "—" ? dueYmd : "—");
+  return { completedYmd, activityDates, activityYmd };
+}
+
 function formatStatusLabel(s: string): string {
   return s === "pending-approval" ? "Review by Sherif" : s === "edit" ? "AM Edit" : s || "assigned";
 }
@@ -157,7 +203,13 @@ function resolvePeriodDates(
   title?: string,
 ): { start: Date; end: Date; label: string } {
   const todayYmd = cairoYmd();
-  if (customStart || customEnd || (typeof lastDays === "number" && lastDays >= 1)) {
+  const hasExplicitOrTitleRange = Boolean(
+    customStart ||
+      customEnd ||
+      (typeof lastDays === "number" && Number.isFinite(lastDays) && lastDays >= 1) ||
+      (period !== "all" && title && parseDateRangeFromText(title, todayYmd)),
+  );
+  if (hasExplicitOrTitleRange) {
     const win = resolveReportDateWindow(
       { period, startDate: customStart, endDate: customEnd, lastDays, title },
       todayYmd,
@@ -359,30 +411,47 @@ export async function buildAdminAiReport(params: {
     });
 
     // Period tasks & stage breakdown
+    const execTaskWindow: ResolvedReportDateWindow | null =
+      draft.period === "all" && !draft.startDate && !draft.endDate && !draft.lastDays
+        ? null
+        : { fromDate: startYmd, toDate: endYmd, label: periodLabel };
     const stageCounts = { completed: 0, "pending-approval": 0, edit: 0, "in-progress": 0, assigned: 0 };
     const tasksDoneByWorker = new Map<string, number>();
     const tasksOpenByWorker = new Map<string, number>();
+    const execTaskItems: Array<{
+      status: string;
+      completedYmd: string | null;
+      activityDates: string[];
+      activityYmd: string;
+      dueYmd: string;
+      assignees: string[];
+    }> = [];
     tasksSnap.forEach((d) => {
-      const data = d.data();
-      const dts = [
-        parseYmdSafe(data.createdAt),
-        parseYmdSafe(data.updatedAt),
-        parseYmdSafe(data.completedAt),
-        parseYmdSafe(data.dueDate),
-      ].filter((x): x is string => Boolean(x));
-      if (dts.length > 0 && !dts.some((x) => x >= startYmd && x <= endYmd)) return;
+      const data = d.data() as Record<string, unknown>;
       const st = str(data.status, "assigned");
-      if (st in stageCounts) stageCounts[st as keyof typeof stageCounts] += 1;
+      const dueYmd = parseYmdSafe(data.dueDate) ?? "—";
+      const act = extractTaskActivitySummary(data, st, dueYmd);
       const assignees = Array.isArray(data.assignedTo)
         ? data.assignedTo.map(String)
         : typeof data.assignedTo === "string"
           ? [data.assignedTo]
           : [];
-      for (const wid of assignees) {
-        if (st === "completed") tasksDoneByWorker.set(wid, (tasksDoneByWorker.get(wid) ?? 0) + 1);
+      execTaskItems.push({
+        status: st,
+        completedYmd: act.completedYmd,
+        activityDates: act.activityDates,
+        activityYmd: act.activityYmd,
+        dueYmd,
+        assignees,
+      });
+    });
+    for (const item of filterTasksByDateWindow(execTaskItems, execTaskWindow)) {
+      if (item.status in stageCounts) stageCounts[item.status as keyof typeof stageCounts] += 1;
+      for (const wid of item.assignees) {
+        if (item.status === "completed") tasksDoneByWorker.set(wid, (tasksDoneByWorker.get(wid) ?? 0) + 1);
         else tasksOpenByWorker.set(wid, (tasksOpenByWorker.get(wid) ?? 0) + 1);
       }
-    });
+    }
 
     let activeProjects = 0;
     projectsSnap.forEach((d) => {
@@ -390,8 +459,14 @@ export async function buildAdminAiReport(params: {
     });
     let newLeads = 0;
     subsSnap?.forEach((d) => {
-      const st = str(d.data().status, "new");
-      if (!st || st === "new") newLeads += 1;
+      const data = d.data();
+      const st = str(data.status, "new");
+      if (st && st !== "new") return;
+      if (execTaskWindow) {
+        const dt = parseYmdSafe(data.submittedAt ?? data.timestamp ?? data.createdAt);
+        if (!dt || dt < execTaskWindow.fromDate || dt > execTaskWindow.toDate) return;
+      }
+      newLeads += 1;
     });
 
     const headers = [
@@ -570,12 +645,25 @@ export async function buildAdminAiReport(params: {
       : ["Category", "Metric / Record", "Status", "Value / Details"];
     const rows: (string | number)[][] = [];
 
+    const scorecardTaskWindow: ResolvedReportDateWindow | null =
+      draft.period === "all" && !draft.startDate && !draft.endDate && !draft.lastDays
+        ? null
+        : { fromDate: startYmd, toDate: endYmd, label: periodLabel };
     let completedTasks = 0;
     let openTasks = 0;
     let overdueTasks = 0;
     if (role !== "hr_admin") {
+      const workerTasks: Array<{
+        title: string;
+        status: string;
+        projectName: string;
+        dueYmd: string;
+        completedYmd: string | null;
+        activityDates: string[];
+        activityYmd: string;
+      }> = [];
       tasksSnap.forEach((d) => {
-        const data = d.data();
+        const data = d.data() as Record<string, unknown>;
         const assignees = Array.isArray(data.assignedTo)
           ? data.assignedTo.map(String)
           : typeof data.assignedTo === "string"
@@ -584,18 +672,30 @@ export async function buildAdminAiReport(params: {
         if (!assignees.includes(targetWorker.id)) return;
         const st = str(data.status, "assigned");
         const dueY = parseYmdSafe(data.dueDate) ?? "—";
-        if (st === "completed") completedTasks += 1;
+        const act = extractTaskActivitySummary(data, st, dueY);
+        workerTasks.push({
+          title: str(data.title, "Untitled"),
+          status: st,
+          projectName: str(data.projectName, "General"),
+          dueYmd: dueY,
+          completedYmd: act.completedYmd,
+          activityDates: act.activityDates,
+          activityYmd: act.activityYmd,
+        });
+      });
+      for (const wt of filterTasksByDateWindow(workerTasks, scorecardTaskWindow)) {
+        if (wt.status === "completed") completedTasks += 1;
         else {
           openTasks += 1;
-          if (dueY !== "—" && dueY < todayYmd) overdueTasks += 1;
+          if (wt.dueYmd !== "—" && wt.dueYmd < todayYmd) overdueTasks += 1;
         }
         rows.push([
           "Task",
-          str(data.title, "Untitled"),
-          formatStatusLabel(st),
-          `Project: ${str(data.projectName, "General")} · Due: ${dueY}`,
+          wt.title,
+          formatStatusLabel(wt.status),
+          `Project: ${wt.projectName} · Due: ${wt.dueYmd}`,
         ]);
-      });
+      }
     }
 
     let workedDays = 0;
@@ -718,16 +818,22 @@ export async function buildAdminAiReport(params: {
     };
     const portals = Object.values(portalsMap);
 
+    const reportWindow = resolveReportDateWindow(draft, todayYmd);
     const leadCounts = { new: 0, contacted: 0, "in-progress": 0, completed: 0 };
     const headers = ["Source", "Name / Client", "Status", "Service / Scope", "Date"];
     const rows: (string | number)[][] = [];
+    let matchedLeadsCount = 0;
 
     subsSnap.forEach((d) => {
       const data = d.data();
+      const dt = parseYmdSafe(data.submittedAt ?? data.timestamp ?? data.createdAt) ?? "—";
+      if (reportWindow && (dt === "—" || dt < reportWindow.fromDate || dt > reportWindow.toDate)) {
+        return;
+      }
+      matchedLeadsCount += 1;
       const st = str(data.status, "new").toLowerCase();
       if (st in leadCounts) leadCounts[st as keyof typeof leadCounts] += 1;
       const svcs = Array.isArray(data.services) ? data.services.join(", ") : "—";
-      const dt = parseYmdSafe(data.submittedAt ?? data.timestamp ?? data.createdAt) ?? "—";
       rows.push(["Lead", str(data.company) || str(data.fullName, "Lead"), st, svcs || "—", dt]);
     });
 
@@ -761,9 +867,9 @@ export async function buildAdminAiReport(params: {
       });
     }
 
-    const totalLeads = subsSnap.size;
+    const totalLeads = matchedLeadsCount;
     const title = draft.title || "Client Leads & Rollout Portals Report";
-    const periodLabel = `Live Snapshot (${todayYmd})`;
+    const periodLabel = formatReportPeriodLabel(reportWindow, `Live Snapshot (${todayYmd})`);
     const kpis: AiReportKpi[] = [
       { label: "Total Leads", value: String(totalLeads), tone: "sky" },
       { label: "New Leads", value: String(leadCounts.new), tone: leadCounts.new > 0 ? "amber" : "emerald" },
@@ -1139,7 +1245,10 @@ export async function buildAdminAiReport(params: {
     reimbSnap?.forEach((d) => {
       const data = d.data();
       if (str(data.stage) === "approved" || str(data.stage) === "paid") {
-        approvedReimbTotal += num(data.amount, 0);
+        const dt = str(data.date || data.createdAt, "").slice(0, 10);
+        if (dt && dt >= startYmd && dt <= endYmd) {
+          approvedReimbTotal += num(data.approvedAmount ?? data.invoiceAmount ?? data.amount, 0);
+        }
       }
     });
 
@@ -1537,13 +1646,14 @@ export async function buildAdminAiReport(params: {
       assignedByLabel: string;
       projectName: string;
       dueYmd: string;
+      completedYmd: string | null;
       activityYmd: string;
       activityDates: string[];
     }
   > = [];
 
   tasksSnap.forEach((d) => {
-    const data = d.data();
+    const data = d.data() as Record<string, unknown>;
     const projectId = str(data.projectId) || null;
     const accountId = str(data.accountId) || null;
     const createdByEmail = str(data.createdByEmail).toLowerCase() || null;
@@ -1579,40 +1689,13 @@ export async function buildAdminAiReport(params: {
     });
     const dueDateObj = parseDate(data.dueDate);
     const dueYmd = dueDateObj ? cairoYmd(dueDateObj) : "—";
-
-    const createdAtYmd = parseYmdSafe(data.createdAt);
-    const updatedAtYmd = parseYmdSafe(data.updatedAt);
-    const completedAtYmd = parseYmdSafe(data.completedAt);
-    const assignedAtYmd = parseYmdSafe(data.assignedAt);
-    const rawSubs = Array.isArray(data.submissions) ? data.submissions : [];
-    const subYmds = rawSubs
-      .map((s) =>
-        s && typeof s === "object" ? parseYmdSafe((s as Record<string, unknown>).submittedAt) : null,
-      )
-      .filter((x): x is string => Boolean(x));
-    const rawEdits = Array.isArray(data.edits) ? data.edits : [];
-    const editYmds = rawEdits
-      .map((e) =>
-        e && typeof e === "object"
-          ? parseYmdSafe((e as Record<string, unknown>).at ?? (e as Record<string, unknown>).createdAt)
-          : null,
-      )
-      .filter((x): x is string => Boolean(x));
-    const activityDates = [
-      completedAtYmd,
-      updatedAtYmd,
-      ...subYmds,
-      ...editYmds,
-      createdAtYmd,
-      assignedAtYmd,
-    ].filter((x): x is string => Boolean(x));
-    const activityYmd =
-      pickLatestYmd(activityDates) ?? (dueYmd !== "—" ? dueYmd : "—");
+    const status = str(data.status, "assigned");
+    const { completedYmd, activityDates, activityYmd } = extractTaskActivitySummary(data, status, dueYmd);
 
     scopedTasks.push({
       id: d.id,
       title: str(data.title, "Untitled Task"),
-      status: str(data.status, "assigned"),
+      status,
       projectId,
       accountId,
       assignedTo,
@@ -1636,6 +1719,7 @@ export async function buildAdminAiReport(params: {
         allProjects,
       ),
       dueYmd,
+      completedYmd,
       activityYmd,
       activityDates,
     });

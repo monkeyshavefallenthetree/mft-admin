@@ -57,6 +57,7 @@ interface Props {
   settings: HrSettings;
   adminEmail: string;
   onOpenPolicyModal: () => void;
+  onOpenWorker360?: (workerId: string) => void;
 }
 
 const PHASE_STYLE: Record<LeavePhase, string> = {
@@ -98,6 +99,7 @@ export default function HrComplianceView({
   settings,
   adminEmail,
   onOpenPolicyModal,
+  onOpenWorker360,
 }: Props) {
   const { isAr, dir, t } = useHrLang();
   const cfg = useMemo(() => policyConfigFromSettings(settings), [settings]);
@@ -612,19 +614,6 @@ export default function HrComplianceView({
             >
               {t(`🚕 مراجعة المصروفات والمأموريات (${kpis.pendingReimb})`, `🚕 Review Reimbursements (${kpis.pendingReimb})`)}
             </Link>
-            <button
-              type="button"
-              onClick={() => setOnboardingMode((v) => !v)}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer transition-colors ${
-                onboardingMode
-                  ? "bg-red-600 text-white border-red-600"
-                  : "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 border-zinc-200 dark:border-zinc-700"
-              }`}
-            >
-              {onboardingMode
-                ? t("إغلاق التعديل الجماعي", "Close Inline Editor")
-                : t("✏️ تعديل التواريخ والرواتب سريعًا", "✏️ Quick Edit Dates & Rates")}
-            </button>
             <input
               id="compliance-search"
               value={search}
@@ -681,7 +670,17 @@ export default function HrComplianceView({
                   <Fragment key={r.worker.id}>
                     <tr className="hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40 transition-colors">
                       <td className="p-3">
-                        <div className="font-semibold text-zinc-950 dark:text-white">{r.name}</div>
+                        {onOpenWorker360 ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenWorker360(r.worker.id)}
+                            className="font-semibold text-zinc-950 dark:text-white hover:text-red-600 cursor-pointer text-start"
+                          >
+                            {r.name}
+                          </button>
+                        ) : (
+                          <div className="font-semibold text-zinc-950 dark:text-white">{r.name}</div>
+                        )}
                         <div className="text-[11px] text-zinc-400">
                           {r.worker.department || "—"} · <span className="font-code">EGP {r.worker.hourlyRate ?? settings.defaultHourlyRate ?? 31.25}/h</span>
                         </div>

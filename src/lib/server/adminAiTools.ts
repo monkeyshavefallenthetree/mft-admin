@@ -516,7 +516,12 @@ function getTaskCandidateDates(
     if (t.status === "completed" && t.activityYmd) return [t.activityYmd];
     return [];
   }
-  // any_activity: real lifecycle/submission/edit dates first; fallback to activityYmd (dueDate only for legacy undated tasks)
+  // any_activity: completed tasks match ONLY their canonical completion date; open tasks match any recorded lifecycle date
+  if (dateField === "any_activity" && t.status === "completed") {
+    if (t.completedAtYmd) return [t.completedAtYmd];
+    if (t.activityYmd) return [t.activityYmd];
+    return t.dueDate ? [t.dueDate] : [];
+  }
   const subDates = t.submissions.map((s) => extractYmdPrefix(s.submittedAt)).filter((d): d is string => Boolean(d));
   const editDates = t.edits.map((e) => extractYmdPrefix(e.at)).filter((d): d is string => Boolean(d));
   const realActivity = [
