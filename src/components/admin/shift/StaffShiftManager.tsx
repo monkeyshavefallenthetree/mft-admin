@@ -255,15 +255,16 @@ export default function StaffShiftManager({
   const shiftPct =
     effectiveAllowedMs > 0 ? Math.min(100, Math.round((liveElapsedMs / effectiveAllowedMs) * 100)) : 0;
 
-  // Periodic Firestore elapsed-time sync every 60s while active
+  // Periodic Firestore elapsed-time sync every 5 min while active & visible
   useEffect(() => {
     if (!session || !session.isActive) return;
     const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void syncStaffSessionElapsed(db, session, {
         nowMs: Date.now() + serverOffsetRef.current,
         maxTotalWorkTimeMs: effectiveAllowedMs,
       });
-    }, 60_000);
+    }, 300_000);
     return () => window.clearInterval(id);
   }, [session, effectiveAllowedMs]);
 

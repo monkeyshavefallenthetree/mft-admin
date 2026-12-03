@@ -14,7 +14,24 @@
  */
 
 import type { AdminRole } from "@/lib/admin/nav";
-import { addDaysToYmd, formatCairoTime } from "@/lib/admin/cairoTime";
+import {
+  addDaysToYmd,
+  cairoEndOfDayMs,
+  cairoStartOfDayMs,
+  formatCairoTime,
+} from "@/lib/admin/cairoTime";
+import {
+  DEFAULT_HR_SETTINGS,
+  calculateAttendancePolicy,
+  computePayrollForWorker,
+  sessionDateYmd,
+  workerSessionsInRange,
+  type ApprovedOvertimeItem,
+  type HrSettings,
+  type PayrollAdjustment,
+  type SessionForHr,
+} from "@/lib/admin/hrReports";
+import { isVerifiedAdminStaffSession } from "@/lib/admin/staffShiftLifecycle";
 import {
   bilingualFuzzyMatch,
   matchRoleKeywords,
@@ -42,10 +59,12 @@ import type {
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { FirestoreDocRecord, ServerFirestoreClient } from "@/lib/server/firestoreRest";
 import {
+  queryActivityLogsFromSupabase,
   queryClientVaultIndex,
   type ClientVaultIndexRow,
   type SupabaseServerEnv,
 } from "@/lib/server/supabaseServer";
+import { ARC_DEFAULT_PORTAL, type ClientRolloutPortal } from "@/lib/admin/clientPortalTypes";
 
 const VALID_ADMIN_VAULT_PLATFORMS = new Set<VaultPlatform>([
   "canva",
@@ -230,13 +249,25 @@ const GET_AM_WORKSPACE_OVERVIEW_DEF: AiToolDefinition = {
 const GET_WORKER_DETAILS_HR_DEF: AiToolDefinition = {
   name: "get_worker_details",
   description:
-    "Fetch detailed profile for a worker by name or ID: department, role, hireDate, hourly/monthly pay info, today shift & recent 7-day workSessions hours, pending/recent exceptions, reimbursements, penalties, and (for Super Admin) assigned tasks.",
+    "Fetch detailed profile for a worker by name or ID: department, role, hireDate, hourly/monthly pay info, today shift & workSessions hours (last 7 days by default, or custom fromDate/toDate/lastDays), pending/recent exceptions, reimbursements, penalties, and (for Super Admin) assigned tasks.",
   parameters: {
     type: "object",
     properties: {
       workerNameOrId: {
         type: "string",
         description: "Worker ID or partial/full name (Arabic or English)",
+      },
+      fromDate: {
+        type: "string",
+        description: "Optional start date YYYY-MM-DD for workSessions lookup",
+      },
+      toDate: {
+        type: "string",
+        description: "Optional end date YYYY-MM-DD for workSessions lookup",
+      },
+      lastDays: {
+        type: "number",
+        description: "Optional rolling day count (defaults to 7)",
       },
     },
     required: ["workerNameOrId"],
@@ -262,17 +293,143 @@ const GET_WORKER_DETAILS_OPS_DEF: AiToolDefinition = {
 const GET_HR_AND_PAYROLL_SUMMARY_DEF: AiToolDefinition = {
   name: "get_hr_and_payroll_summary",
   description:
-    "Fetch full live HR & Payroll records without truncation: today's full attendance/online/late/idle roster, full pending exceptions/reimbursements/workers queue, penalties & payroll adjustments, or exact HR-POL-2026 settings.",
+    "Fetch full live HR & Payroll records without truncation: today's attendance (`today_attendance`), historical per-worker attendance for any date range (`period_attendance` with fromDate/toDate/lastDays), historical payroll estimates (`period_payroll` with fromDate/toDate/lastDays), full pending exceptions/reimbursements/workers queue (`pending_queue`), penalties & adjustments (`penalties_and_adjustments`), or HR-POL-2026 settings (`policy_2026`). ALWAYS pass fromDate/toDate (or choose `period_attendance` / `period_payroll`) whenever the user asks about a date range or follows up from a previous date-range question!",
   parameters: {
     type: "object",
     properties: {
       scope: {
         type: "string",
         description: "Which HR dataset to retrieve",
-        enum: ["today_attendance", "pending_queue", "penalties_and_adjustments", "policy_2026"],
+        enum: [
+          "today_attendance",
+          "period_attendance",
+          "period_payroll",
+          "pending_queue",
+          "penalties_and_adjustments",
+          "policy_2026",
+        ],
+      },
+      fromDate: {
+        type: "string",
+        description: "Optional start date (YYYY-MM-DD) for period_attendance / period_payroll",
+      },
+      toDate: {
+        type: "string",
+        description: "Optional end date (YYYY-MM-DD) for period_attendance / period_payroll",
+      },
+      lastDays: {
+        type: "number",
+        description: "Optional rolling day window (e.g. 30 for last 30 days)",
+      },
+      workerNameOrId: {
+        type: "string",
+        description: "Optional worker name or ID filter",
       },
     },
     required: ["scope"],
+  },
+};
+
+const GET_CLIENT_PORTALS_DEF: AiToolDefinition = {
+  name: "get_client_portals",
+  description:
+    "Inspect live Client Rollout Portals (ARC & configured client portals): feed calendar posts, daily stories, milestones, paid media campaigns, contract sign-off, and client revision requests/approvals.",
+  parameters: {
+    type: "object",
+    properties: {
+      clientOrPortalName: {
+        type: "string",
+        description: "Optional client name, code, or portal ID filter (e.g. 'ARC')",
+      },
+      statusFilter: {
+        type: "string",
+        description: "Optional deliverable/milestone status filter",
+        enum: ["all", "revision_requested", "ready_for_review", "approved", "delayed"],
+      },
+    },
+  },
+};
+
+const SEARCH_SUBMISSIONS_AND_LEADS_DEF: AiToolDefinition = {
+  name: "search_submissions_and_leads",
+  description:
+    "Search inbound client leads & submissions from /admin/submissions by status (new, contacted, in-progress, completed), service, date range, or name/company/email keyword.",
+  parameters: {
+    type: "object",
+    properties: {
+      status: {
+        type: "string",
+        description: "Optional lead status filter",
+        enum: ["all", "new", "contacted", "in-progress", "completed"],
+      },
+      service: {
+        type: "string",
+        description: "Optional requested service slug or keyword (e.g. branding, media-buying, web-development)",
+      },
+      query: {
+        type: "string",
+        description: "Optional search across fullName, company, email, phone, or projectDescription",
+      },
+      lastDays: {
+        type: "number",
+        description: "Optional rolling window of days",
+      },
+      fromDate: {
+        type: "string",
+        description: "Optional start date YYYY-MM-DD",
+      },
+      toDate: {
+        type: "string",
+        description: "Optional end date YYYY-MM-DD",
+      },
+      limit: {
+        type: "number",
+        description: "Max matching leads (default 20, max 40)",
+      },
+    },
+  },
+};
+
+const SEARCH_ACTIVITY_LOGS_DEF: AiToolDefinition = {
+  name: "search_activity_logs",
+  description:
+    "Audit workspace activity logs (Supabase-first) by actor email/name, entity type (task, project, hr, worker, client, submission), action, date range, or keyword to trace who changed/created/approved/deleted what.",
+  parameters: {
+    type: "object",
+    properties: {
+      actor: {
+        type: "string",
+        description: "Optional actor email or name filter",
+      },
+      entity: {
+        type: "string",
+        description: "Optional entity type filter (task, project, hr, worker, client, submission, auth)",
+      },
+      action: {
+        type: "string",
+        description: "Optional action verb filter (created, updated, approved, rejected, completed, deleted)",
+      },
+      query: {
+        type: "string",
+        description: "Optional text search across log label, detail, or actor",
+      },
+      lastDays: {
+        type: "number",
+        description: "Optional rolling window of days",
+      },
+      fromDate: {
+        type: "string",
+        description: "Optional start date YYYY-MM-DD",
+      },
+      toDate: {
+        type: "string",
+        description: "Optional end date YYYY-MM-DD",
+      },
+      limit: {
+        type: "number",
+        description: "Max entries to return (default 25, max 50)",
+      },
+    },
   },
 };
 
@@ -287,6 +444,9 @@ export function getAdminAiToolDefinitions(role: AdminRole): AiToolDefinition[] {
       GET_AM_WORKSPACE_OVERVIEW_DEF,
       GET_WORKER_DETAILS_HR_DEF,
       GET_HR_AND_PAYROLL_SUMMARY_DEF,
+      GET_CLIENT_PORTALS_DEF,
+      SEARCH_SUBMISSIONS_AND_LEADS_DEF,
+      SEARCH_ACTIVITY_LOGS_DEF,
     ];
   }
   if (role === "ops_admin") {
@@ -297,6 +457,7 @@ export function getAdminAiToolDefinitions(role: AdminRole): AiToolDefinition[] {
       SEARCH_CLIENT_VAULT_DEF,
       GET_AM_WORKSPACE_OVERVIEW_DEF,
       GET_WORKER_DETAILS_OPS_DEF,
+      GET_CLIENT_PORTALS_DEF,
     ];
   }
   // hr_admin: HR tools ONLY
@@ -500,6 +661,18 @@ export function createAdminAiToolExecutor(
   const canHr = role === "super_admin" || role === "hr_admin";
   const store = ctx.toolStore;
   const projectNameById = new Map((store?.projects ?? []).map((p) => [p.id, p.name]));
+
+  // Per-request cache for `workSessions` (used by period_attendance / period_payroll queries)
+  let cachedWorkSessionsPromise: Promise<FirestoreDocRecord[]> | null = null;
+  const loadWorkSessionsOnce = async (): Promise<FirestoreDocRecord[]> => {
+    if (!canHr || !firestore) return [];
+    if (!cachedWorkSessionsPromise) {
+      cachedWorkSessionsPromise = firestore
+        .queryCollection("workSessions", [])
+        .catch(() => []);
+    }
+    return cachedWorkSessionsPromise;
+  };
 
   // Per-request cache for `vaultItems` (Supabase Postgres index first, Firestore collectionGroup fallback)
   let cachedVaultPromise: Promise<ProjectVaultItem[]> | null = null;
@@ -1034,8 +1207,17 @@ export function createAdminAiToolExecutor(
 
       const todaySession = (store?.hrTodaySessions ?? []).find((s) => s.workerId === match.id) ?? null;
 
-      // Lazy-load 7-day workSessions using a SINGLE filter (workerId == match.id -> index-free!)
-      const cutoff7d = addDaysToYmd(ctx.todayCairoYmd, -7);
+      // Lazy-load workSessions using a SINGLE filter (workerId == match.id -> index-free!)
+      const customLastDays = Number(args.lastDays);
+      let sessFrom = normalizeYmdArg(strArg(args, "fromDate"));
+      let sessTo = normalizeYmdArg(strArg(args, "toDate"));
+      if (!sessFrom && !sessTo && Number.isFinite(customLastDays) && customLastDays >= 1) {
+        const clamped = Math.min(365, Math.floor(customLastDays));
+        sessTo = ctx.todayCairoYmd;
+        sessFrom = shiftYmd(sessTo, -(clamped - 1));
+      }
+      const cutoffStart = sessFrom ?? addDaysToYmd(ctx.todayCairoYmd, -7);
+      const cutoffEnd = sessTo ?? ctx.todayCairoYmd;
       let recentSessions7d: Array<{
         date: string;
         clockIn: string;
@@ -1053,7 +1235,7 @@ export function createAdminAiToolExecutor(
           recentSessions7d = rawSess
             .filter((s) => {
               const d = typeof s.data.date === "string" ? s.data.date.slice(0, 10) : "";
-              return d >= cutoff7d && d <= ctx.todayCairoYmd;
+              return d >= cutoffStart && d <= cutoffEnd;
             })
             .map((s) => {
               const sLike = { id: s.id, ...s.data } as SessionLike;
@@ -1070,7 +1252,7 @@ export function createAdminAiToolExecutor(
               };
             })
             .sort((a, b) => b.date.localeCompare(a.date))
-            .slice(0, 10);
+            .slice(0, 40);
         } catch {
           recentSessions7d = [];
         }
@@ -1115,9 +1297,233 @@ export function createAdminAiToolExecutor(
           error: "Access denied: HR & Payroll summary tools are strictly restricted to HR Admin and Super Admin.",
         };
       }
-      const scope = strArg(args, "scope") || "today_attendance";
+      const rawScope = strArg(args, "scope") || "today_attendance";
+      const lastDaysArg = Number(args.lastDays);
+      let fromDate = normalizeYmdArg(strArg(args, "fromDate"));
+      let toDate = normalizeYmdArg(strArg(args, "toDate"));
+      if (Number.isFinite(lastDaysArg) && lastDaysArg >= 1 && !fromDate && !toDate) {
+        const clamped = Math.min(365, Math.floor(lastDaysArg));
+        toDate = ctx.todayCairoYmd;
+        fromDate = shiftYmd(toDate, -(clamped - 1));
+      }
+      if (fromDate && !toDate) toDate = ctx.todayCairoYmd;
+      if (!fromDate && toDate) fromDate = shiftYmd(toDate, -29);
+      const hasExplicitPeriod = Boolean(fromDate && toDate);
+      const effectiveScope =
+        rawScope === "today_attendance" && hasExplicitPeriod && fromDate !== ctx.todayCairoYmd
+          ? "period_attendance"
+          : rawScope;
 
-      if (scope === "today_attendance") {
+      if (effectiveScope === "period_attendance" || effectiveScope === "period_payroll") {
+        const periodFrom = fromDate ?? shiftYmd(ctx.todayCairoYmd, -29);
+        const periodTo = toDate ?? ctx.todayCairoYmd;
+        const [aYmd, bYmd] = periodFrom <= periodTo ? [periodFrom, periodTo] : [periodTo, periodFrom];
+        const rangeStart = new Date(cairoStartOfDayMs(aYmd));
+        const rangeEnd = new Date(cairoEndOfDayMs(bYmd));
+        const settings: HrSettings = {
+          ...DEFAULT_HR_SETTINGS,
+          ...(store?.hrSettingsMerged ?? {}),
+        };
+
+        const rawSessions = await loadWorkSessionsOnce();
+        const allSessions: SessionForHr[] = [];
+        for (const s of rawSessions) {
+          if (isVerifiedAdminStaffSession(s.data)) continue;
+          const totalWorkTime =
+            typeof s.data.totalWorkTime === "number" && Number.isFinite(s.data.totalWorkTime)
+              ? s.data.totalWorkTime
+              : typeof s.data.workedMinutes === "number" && Number.isFinite(s.data.workedMinutes)
+                ? Math.max(0, s.data.workedMinutes * 60_000)
+                : undefined;
+          allSessions.push({
+            id: s.id,
+            ...(s.data as Record<string, unknown>),
+            ...(totalWorkTime !== undefined ? { totalWorkTime } : {}),
+          } as SessionForHr);
+        }
+
+        const workerFilter = strArg(args, "workerNameOrId");
+        const approvedWorkers = (store?.hrWorkers ?? [])
+          .filter((w) => !w.status || w.status === "approved")
+          .filter((w) => {
+            if (!workerFilter) return true;
+            return (
+              w.id === workerFilter ||
+              fuzzyIncludes(`${w.name} ${w.email} ${w.department}`, workerFilter)
+            );
+          });
+
+        const approvedOtByWorker = new Map<string, ApprovedOvertimeItem[]>();
+        const leaveByWorker = new Map<string, { paid: number; unpaid: number }>();
+        const exceptionsCountByWorker = new Map<string, number>();
+        for (const ex of store?.hrExceptions ?? []) {
+          if (ex.date < aYmd || ex.date > bYmd) continue;
+          exceptionsCountByWorker.set(ex.workerId, (exceptionsCountByWorker.get(ex.workerId) ?? 0) + 1);
+          if (ex.status !== "approved") continue;
+          if (ex.type === "overtime" && (ex.minutes ?? 0) > 0) {
+            const list = approvedOtByWorker.get(ex.workerId) ?? [];
+            list.push({ date: ex.date, minutes: ex.minutes! });
+            approvedOtByWorker.set(ex.workerId, list);
+          } else if (ex.type === "annual_leave" || ex.type === "sick_leave" || ex.type === "emergency_leave") {
+            const cur = leaveByWorker.get(ex.workerId) ?? { paid: 0, unpaid: 0 };
+            cur.paid += ex.leaveDays ?? 1;
+            leaveByWorker.set(ex.workerId, cur);
+          } else if (ex.type === "unpaid_leave") {
+            const cur = leaveByWorker.get(ex.workerId) ?? { paid: 0, unpaid: 0 };
+            cur.unpaid += ex.leaveDays ?? 1;
+            leaveByWorker.set(ex.workerId, cur);
+          }
+        }
+
+        const reimbByWorker = new Map<string, { count: number; amount: number }>();
+        for (const r of store?.hrReimbursements ?? []) {
+          if (r.date && (r.date < aYmd || r.date > bYmd)) continue;
+          const cur = reimbByWorker.get(r.workerId) ?? { count: 0, amount: 0 };
+          cur.count += 1;
+          cur.amount += r.amount || 0;
+          reimbByWorker.set(r.workerId, cur);
+        }
+
+        const penaltiesByWorker = new Map<string, { count: number; amount: number }>();
+        for (const p of store?.hrPenalties ?? []) {
+          if (p.date && (p.date < aYmd || p.date > bYmd)) continue;
+          const cur = penaltiesByWorker.get(p.workerId) ?? { count: 0, amount: 0 };
+          cur.count += 1;
+          cur.amount += p.amount || 0;
+          penaltiesByWorker.set(p.workerId, cur);
+        }
+
+        const adjustmentsByWorker = new Map<string, PayrollAdjustment[]>();
+        for (const a of store?.hrPayrollAdjustments ?? []) {
+          const list = adjustmentsByWorker.get(a.workerId) ?? [];
+          list.push({
+            id: a.id,
+            workerId: a.workerId,
+            type: a.type as PayrollAdjustment["type"],
+            amount: a.amount,
+            date: a.date,
+            reason: a.reason,
+          });
+          adjustmentsByWorker.set(a.workerId, list);
+        }
+
+        let totalWorkdaysLogged = 0;
+        let totalHours = 0;
+        let totalOnTimeDays = 0;
+        let totalLateArrivals = 0;
+        let totalApprovedOtMins = 0;
+        let totalNetPayrollEgp = 0;
+        let totalDeductionsEgp = 0;
+
+        const byWorker = approvedWorkers.map((w) => {
+          const ws = workerSessionsInRange(allSessions, w.id, rangeStart, rangeEnd);
+          const daySet = new Set<string>();
+          let hoursSum = 0;
+          let onTimeDays = 0;
+          let lateDays = 0;
+          for (const s of ws) {
+            const dKey = sessionDateYmd(s);
+            if (dKey) daySet.add(dKey);
+            const pol = calculateAttendancePolicy(s, settings);
+            hoursSum += pol.totalHours;
+            if (pol.attendanceStatus === "on-time") onTimeDays += 1;
+            else if (pol.isLate) lateDays += 1;
+          }
+
+          const otItems = approvedOtByWorker.get(w.id) ?? [];
+          const otMins = otItems.reduce((acc, o) => acc + o.minutes, 0);
+          const leaves = leaveByWorker.get(w.id) ?? { paid: 0, unpaid: 0 };
+          const reimb = reimbByWorker.get(w.id) ?? { count: 0, amount: 0 };
+          const pen = penaltiesByWorker.get(w.id) ?? { count: 0, amount: 0 };
+          const exCount = exceptionsCountByWorker.get(w.id) ?? 0;
+
+          const daysWorked = daySet.size;
+          const roundedHours = Math.round(hoursSum * 10) / 10;
+          const otHours = Math.round((otMins / 60) * 10) / 10;
+
+          totalWorkdaysLogged += daysWorked;
+          totalHours += hoursSum;
+          totalOnTimeDays += onTimeDays;
+          totalLateArrivals += lateDays;
+          totalApprovedOtMins += otMins;
+
+          const row: Record<string, unknown> = {
+            workerId: w.id,
+            name: w.name,
+            department: w.department,
+            daysWorked,
+            totalHours: roundedHours,
+            onTimeDays,
+            lateDays,
+            approvedOvertimeHours: otHours,
+            paidLeaveDays: leaves.paid,
+            unpaidLeaveDays: leaves.unpaid,
+            exceptionsCount: exCount,
+            penaltiesCount: pen.count,
+            reimbursementsCount: reimb.count,
+            reimbursementsEgp: Math.round(reimb.amount),
+          };
+
+          if (effectiveScope === "period_payroll") {
+            const hourlyRate =
+              w.hourlyRate > 0
+                ? w.hourlyRate
+                : w.expectedSalary > 0
+                  ? w.expectedSalary / (22 * (settings.standardHours || 8))
+                  : settings.defaultHourlyRate;
+            const pay = computePayrollForWorker(ws, hourlyRate, rangeStart, rangeEnd, {
+              weekendDays: settings.weekendDays,
+              holidays: [],
+              settings,
+              adjustments: adjustmentsByWorker.get(w.id) ?? [],
+              approvedOvertime: otItems,
+              workerStartDate: w.systemStartDate || w.hireDate || null,
+              approvedLeaveDays: leaves.paid + leaves.unpaid,
+              paidLeaveDays: leaves.paid,
+              unpaidLeaveDays: leaves.unpaid,
+              capAtToday: true,
+            });
+            const deductionsEgp = Math.round(
+              pay.absencePenalty + pay.totalLatePenaltyEgp + pay.manualDeductions + pay.salaryAdvances,
+            );
+            const netPayableEgp = Math.round(pay.netPayable);
+            totalNetPayrollEgp += netPayableEgp;
+            totalDeductionsEgp += deductionsEgp;
+            row.overtimePayEgp = Math.round(pay.overtimePay);
+            row.deductionsEgp = deductionsEgp;
+            row.netPayableEgp = netPayableEgp;
+          }
+
+          return row;
+        });
+
+        byWorker.sort((a, b) => Number(b.totalHours) - Number(a.totalHours));
+        const workersWithAttendance = byWorker.filter((w) => Number(w.daysWorked) > 0);
+        const workersWithoutAttendance = byWorker
+          .filter((w) => Number(w.daysWorked) === 0)
+          .map((w) => String(w.name));
+
+        return {
+          scope: effectiveScope,
+          period: { fromDate: aYmd, toDate: bYmd },
+          summary: {
+            approvedStaffCount: approvedWorkers.length,
+            workersWithAttendanceCount: workersWithAttendance.length,
+            workersWithoutAttendance,
+            totalWorkdaysLogged,
+            totalHours: Math.round(totalHours * 10) / 10,
+            totalOnTimeDays,
+            totalLateArrivals,
+            totalApprovedOvertimeHours: Math.round((totalApprovedOtMins / 60) * 10) / 10,
+            ...(effectiveScope === "period_payroll"
+              ? { totalNetPayrollEgp, totalDeductionsEgp }
+              : {}),
+          },
+          byWorker,
+        };
+      }
+
+      if (effectiveScope === "today_attendance") {
         const sessions = store?.hrTodaySessions ?? [];
         return {
           dateCairo: ctx.todayCairoYmd,
@@ -1130,7 +1536,7 @@ export function createAdminAiToolExecutor(
         };
       }
 
-      if (scope === "pending_queue") {
+      if (effectiveScope === "pending_queue") {
         const pendingWorkers = (store?.hrWorkers ?? []).filter((w) => w.status === "pending");
         const pendingExceptions = (store?.hrExceptions ?? []).filter((e) => e.status === "pending");
         const pendingReimbursements = (store?.hrReimbursements ?? []).filter(
@@ -1146,7 +1552,7 @@ export function createAdminAiToolExecutor(
         };
       }
 
-      if (scope === "penalties_and_adjustments") {
+      if (effectiveScope === "penalties_and_adjustments") {
         return {
           penaltiesCount: (store?.hrPenalties ?? []).length,
           penalties: (store?.hrPenalties ?? []).slice(0, 30),
@@ -1159,6 +1565,306 @@ export function createAdminAiToolExecutor(
       return {
         hrSettings: ctx.hr?.hrSettings ?? null,
         policySummary: ctx.hr?.policySummary ?? "",
+      };
+    }
+
+    /* ── 7. get_client_portals (super_admin + ops_admin) ── */
+    if (name === "get_client_portals") {
+      if (!canOps) {
+        return { error: "Access denied: Client Portals are restricted to Operations and Super Admin." };
+      }
+      const filterText = strArg(args, "clientOrPortalName");
+      const statusFilter = strArg(args, "statusFilter").toLowerCase() || "all";
+
+      let portalsMap: Record<string, ClientRolloutPortal> = {
+        [ARC_DEFAULT_PORTAL.id]: ARC_DEFAULT_PORTAL,
+      };
+      if (firestore) {
+        const docSnap = await firestore.getDocument("settings/client_portals_v1").catch(() => null);
+        const rawPortals = docSnap?.data?.portals as Record<string, ClientRolloutPortal> | undefined;
+        if (rawPortals && typeof rawPortals === "object") {
+          portalsMap = { ...portalsMap, ...rawPortals };
+        }
+      }
+
+      let portals = Object.values(portalsMap);
+      if (filterText) {
+        portals = portals.filter((p) =>
+          fuzzyIncludes(`${p.id} ${p.clientCode} ${p.clientName} ${p.projectTitle}`, filterText),
+        );
+      }
+
+      return {
+        totalPortals: portals.length,
+        portals: portals.slice(0, 12).map((p) => {
+          const feed = Array.isArray(p.feedCalendar) ? p.feedCalendar : [];
+          const milestones = Array.isArray(p.milestones) ? p.milestones : [];
+          const stories = Array.isArray(p.dailyStories) ? p.dailyStories : [];
+          const campaigns = Array.isArray(p.paidCampaigns) ? p.paidCampaigns : [];
+
+          const matchesStatus = (s: string) => {
+            if (statusFilter === "all") return true;
+            const clean = s.toLowerCase();
+            if (statusFilter === "revision_requested") return clean.includes("revision");
+            if (statusFilter === "ready_for_review") return clean.includes("review") || clean.includes("wait");
+            if (statusFilter === "approved") return clean === "approved" || clean === "done" || clean === "published";
+            if (statusFilter === "delayed") return clean.includes("delay");
+            return true;
+          };
+
+          const filteredPosts = feed
+            .filter((item) => matchesStatus(item.publishStatus))
+            .slice(0, 15)
+            .map((item) => ({
+              id: item.id,
+              cycle: item.cycle,
+              contentName: item.contentName,
+              topicTitle: item.topicTitle || "",
+              publishDate: item.publishDate,
+              status: item.publishStatus,
+              clientComment: item.clientComment || null,
+            }));
+
+          const filteredMilestones = milestones
+            .filter((m) => matchesStatus(m.status))
+            .slice(0, 12)
+            .map((m) => ({
+              id: m.id,
+              cycle: m.cycle,
+              milestone: m.milestone,
+              status: m.status,
+              owner: m.owner,
+              endDate: m.endDate,
+              clientComment: m.clientComment || null,
+            }));
+
+          return {
+            id: p.id,
+            clientCode: p.clientCode,
+            clientName: p.clientName,
+            projectTitle: p.projectTitle,
+            accountManagerName: p.accountManagerName || null,
+            contractSigned: Boolean(p.contractSigned),
+            feedSummary: {
+              total: feed.length,
+              approvedOrPublished: feed.filter((x) => x.publishStatus === "Approved" || x.publishStatus === "Published" || x.publishStatus === "Scheduled").length,
+              readyForReview: feed.filter((x) => x.publishStatus === "Ready for Review").length,
+              revisionRequested: feed.filter((x) => x.publishStatus === "Revision Requested").length,
+            },
+            milestonesSummary: {
+              total: milestones.length,
+              done: milestones.filter((m) => m.status === "Done").length,
+              waitingClient: milestones.filter((m) => m.status === "Waiting Client").length,
+              delayed: milestones.filter((m) => m.status === "Delayed").length,
+            },
+            dailyStoriesCount: stories.length,
+            paidCampaignsCount: campaigns.length,
+            matchingFeedPosts: filteredPosts,
+            matchingMilestones: filteredMilestones,
+          };
+        }),
+      };
+    }
+
+    /* ── 8. search_submissions_and_leads (super_admin ONLY) ── */
+    if (name === "search_submissions_and_leads") {
+      if (ctx.role !== "super_admin") {
+        return { error: "Access denied: Client submissions and inbound leads are restricted to Super Admin." };
+      }
+      if (!firestore) {
+        return { error: "Firestore client unavailable for reading submissions." };
+      }
+      const statusArg = strArg(args, "status").toLowerCase();
+      const serviceArg = strArg(args, "service").toLowerCase();
+      const qArg = strArg(args, "query");
+      const lastDaysRaw = Number(args.lastDays);
+      let fromDate = normalizeYmdArg(strArg(args, "fromDate"));
+      let toDate = normalizeYmdArg(strArg(args, "toDate"));
+      const limit = Math.min(40, Math.max(1, numArg(args, "limit", 20)));
+
+      if (Number.isFinite(lastDaysRaw) && lastDaysRaw >= 1) {
+        toDate = toDate ?? ctx.todayCairoYmd;
+        fromDate = fromDate ?? shiftYmd(toDate, -(Math.min(365, Math.floor(lastDaysRaw)) - 1));
+      }
+      if (fromDate && !toDate) toDate = ctx.todayCairoYmd;
+
+      const rawDocs = await firestore.queryCollection("submissions", []).catch(() => []);
+      const mapped = rawDocs.map((d) => {
+        const data = d.data;
+        const subMs =
+          toMillisSafe(data.submittedAt as never) ??
+          toMillisSafe(data.timestamp as never) ??
+          toMillisSafe(data.createdAt as never) ??
+          0;
+        const submittedYmd = subMs ? sessionDateYmd({ startTime: { toDate: () => new Date(subMs) } }) : null;
+        const services = Array.isArray(data.services)
+          ? data.services.map((x) => String(x)).filter(Boolean)
+          : [];
+        return {
+          id: d.id,
+          fullName: strArg(data, "fullName") || "Unknown Lead",
+          company: strArg(data, "company") || "",
+          email: strArg(data, "email") || "",
+          phone: strArg(data, "phone") || "",
+          status: (strArg(data, "status") || "new").toLowerCase(),
+          services,
+          meetingDate: strArg(data, "meetingDate") || null,
+          meetingTime: strArg(data, "meetingTime") || null,
+          projectDescription: strArg(data, "projectDescription").slice(0, 260),
+          submittedAtMs: subMs,
+          submittedYmd,
+        };
+      });
+
+      const byStatus: Record<string, number> = {};
+      for (const item of mapped) {
+        byStatus[item.status] = (byStatus[item.status] ?? 0) + 1;
+      }
+
+      let filtered = mapped;
+      if (statusArg && statusArg !== "all") {
+        filtered = filtered.filter((s) => s.status === statusArg);
+      }
+      if (serviceArg) {
+        filtered = filtered.filter((s) =>
+          s.services.some((sv) => sv.toLowerCase().includes(serviceArg)),
+        );
+      }
+      if (fromDate || toDate) {
+        filtered = filtered.filter((s) => {
+          if (!s.submittedYmd) return false;
+          if (fromDate && s.submittedYmd < fromDate) return false;
+          if (toDate && s.submittedYmd > toDate) return false;
+          return true;
+        });
+      }
+      if (qArg) {
+        filtered = filtered.filter((s) =>
+          fuzzyIncludes(
+            `${s.fullName} ${s.company} ${s.email} ${s.phone} ${s.projectDescription} ${s.services.join(" ")}`,
+            qArg,
+          ),
+        );
+      }
+      filtered.sort((a, b) => b.submittedAtMs - a.submittedAtMs);
+
+      return {
+        totalSubmissions: mapped.length,
+        statusCounts: byStatus,
+        matchedCount: filtered.length,
+        leads: filtered.slice(0, limit),
+      };
+    }
+
+    /* ── 9. search_activity_logs (super_admin ONLY, Supabase-first with 0 Firestore reads) ── */
+    if (name === "search_activity_logs") {
+      if (ctx.role !== "super_admin") {
+        return { error: "Access denied: Activity logs are restricted to Super Admin." };
+      }
+      const actor = strArg(args, "actor");
+      const entity = strArg(args, "entity").toLowerCase();
+      const action = strArg(args, "action").toLowerCase();
+      const qArg = strArg(args, "query");
+      const lastDaysRaw = Number(args.lastDays);
+      let fromDate = normalizeYmdArg(strArg(args, "fromDate"));
+      let toDate = normalizeYmdArg(strArg(args, "toDate"));
+      const limit = Math.min(50, Math.max(1, numArg(args, "limit", 25)));
+
+      if (Number.isFinite(lastDaysRaw) && lastDaysRaw >= 1) {
+        toDate = toDate ?? ctx.todayCairoYmd;
+        fromDate = fromDate ?? shiftYmd(toDate, -(Math.min(365, Math.floor(lastDaysRaw)) - 1));
+      }
+      if (fromDate && !toDate) toDate = ctx.todayCairoYmd;
+
+      const sbRes = await queryActivityLogsFromSupabase({
+        q: qArg || undefined,
+        entityType: entity || undefined,
+        action: action || undefined,
+        actorEmail: actor && actor.includes("@") ? actor : undefined,
+        fromIso: fromDate ? new Date(cairoStartOfDayMs(fromDate)).toISOString() : undefined,
+        toIso: toDate ? new Date(cairoEndOfDayMs(toDate)).toISOString() : undefined,
+        limit: 80,
+        supabase: opts?.supabase,
+        env: opts?.env,
+        fetchImpl: opts?.fetchImpl,
+      });
+
+      if (sbRes.source === "supabase") {
+        let rows = sbRes.rows;
+        if (actor && !actor.includes("@")) {
+          const actorLow = actor.toLowerCase();
+          rows = rows.filter(
+            (r) =>
+              r.actor_email.toLowerCase().includes(actorLow) ||
+              (r.actor_role || "").toLowerCase().includes(actorLow),
+          );
+        }
+        return {
+          source: "supabase",
+          totalMatched: rows.length,
+          entries: rows.slice(0, limit).map((r) => ({
+            id: r.id,
+            action: r.action,
+            entity: r.entity_type,
+            entityId: r.entity_id,
+            label: r.label,
+            detail: r.detail,
+            actorEmail: r.actor_email,
+            actorRole: r.actor_role,
+            createdAt: r.created_at,
+          })),
+        };
+      }
+
+      // Fallback to Firestore `activityLog` if Supabase isn't configured
+      if (!firestore) {
+        return { source: "fallback", totalMatched: 0, entries: [] };
+      }
+      const docs = await firestore.queryCollection("activityLog", []).catch(() => []);
+      let entries = docs.map((d) => {
+        const data = d.data;
+        const ms = toMillisSafe(data.createdAt as never) ?? 0;
+        return {
+          id: d.id,
+          action: strArg(data, "action"),
+          entity: strArg(data, "entity"),
+          entityId: strArg(data, "entityId") || null,
+          label: strArg(data, "label"),
+          detail: strArg(data, "detail") || null,
+          actorEmail: strArg(data, "actorEmail"),
+          actorRole: null as string | null,
+          createdAt: ms ? new Date(ms).toISOString() : "",
+          ms,
+        };
+      });
+      if (entity && entity !== "all") entries = entries.filter((e) => e.entity.toLowerCase() === entity);
+      if (action && action !== "all") entries = entries.filter((e) => e.action.toLowerCase() === action);
+      if (actor) entries = entries.filter((e) => e.actorEmail.toLowerCase().includes(actor.toLowerCase()));
+      if (fromDate || toDate) {
+        const startMs = fromDate ? cairoStartOfDayMs(fromDate) : 0;
+        const endMs = toDate ? cairoEndOfDayMs(toDate) : Number.MAX_SAFE_INTEGER;
+        entries = entries.filter((e) => e.ms >= startMs && e.ms <= endMs);
+      }
+      if (qArg) {
+        entries = entries.filter((e) =>
+          fuzzyIncludes(`${e.label} ${e.detail ?? ""} ${e.actorEmail} ${e.entity}`, qArg),
+        );
+      }
+      entries.sort((a, b) => b.ms - a.ms);
+      return {
+        source: "firestore_fallback",
+        totalMatched: entries.length,
+        entries: entries.slice(0, limit).map((e) => ({
+          id: e.id,
+          action: e.action,
+          entity: e.entity,
+          entityId: e.entityId,
+          label: e.label,
+          detail: e.detail,
+          actorEmail: e.actorEmail,
+          actorRole: e.actorRole,
+          createdAt: e.createdAt,
+        })),
       };
     }
 

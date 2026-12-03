@@ -198,7 +198,7 @@ export default function TaskCheckpointNotificationCard({
   const stagePillText = isReturnedBySherif
     ? "Edits by Sherif"
     : isReminder
-      ? "2h Sherif Reminder"
+      ? "15m Sherif Reminder"
       : stage === "pending-approval"
         ? "Review by Sherif"
         : stage === "edit"

@@ -1537,10 +1537,14 @@ await test("hrPolicy2026.ts remains byte-identical with sibling worker repo when
   }
 });
 
-/* ─────────────────────────── [6] Round-15 2-Hour Sherif Review Reminders ─────────────────────────── */
-console.log("\n[6] Round-15: Automated 2-hour Review-by-Sherif task reminders & unconditional cron wiring");
+/* ─────────────────────────── [6] Round-15 15-Minute Sherif Review Reminders ─────────────────────────── */
+console.log("\n[6] Round-15: Automated 15-minute Review-by-Sherif task reminders & unconditional cron wiring");
 
-await test("reconcileSherifTaskReminders enforces 2h cadence, super_admin-only push, deterministic dedupe, slot-2 escalation, and bounce-back reset", async () => {
+await test("reconcileSherifTaskReminders enforces 15m cadence, waiting labels, super_admin-only push, deterministic dedupe, slot-2 escalation, and bounce-back reset", async () => {
+  assert.equal(taskRemindersMod.formatSherifWaitingLabel(15 * MIN), "15m");
+  assert.equal(taskRemindersMod.formatSherifWaitingLabel(60 * MIN), "1h");
+  assert.equal(taskRemindersMod.formatSherifWaitingLabel(75 * MIN), "1h 15m");
+
   const sentAtMs = cairoTime.cairoWallTimeToDate(2026, 11, 25, 11, 0, 0).getTime();
   const finishedAtMs = sentAtMs - 15 * MIN;
   const mockDb = createMockFirestore({
@@ -1587,26 +1591,29 @@ await test("reconcileSherifTaskReminders enforces 2h cadence, super_admin-only p
     return { sent: subs.length, failed: 0, goneEndpoints: [], errors: [] };
   };
 
-  // (a) Under 2h (1h59m) -> 0 reminders
+  // (a) Under 15m (14m) -> 0 reminders
   const sEarly = await taskRemindersMod.reconcileSherifTaskReminders({
     firestore: mockDb.client,
-    nowMs: sentAtMs + 119 * MIN,
+    nowMs: sentAtMs + 14 * MIN,
     sendWebPush: fakeSendPush,
   });
   assert.equal(sEarly.scanned, 1);
   assert.equal(sEarly.remindersSent, 0);
   assert.equal(pushCalls.length, 0);
 
-  // (b) At 2h05m -> slot 1 reminder created with full Checkpoint metadata, super_admin push ONLY
+  // (b) At 16m -> slot 1 reminder created with full Checkpoint metadata & 16m label, super_admin push ONLY
   const sSlot1 = await taskRemindersMod.reconcileSherifTaskReminders({
     firestore: mockDb.client,
-    nowMs: sentAtMs + 2 * HOUR + 5 * MIN,
+    nowMs: sentAtMs + 16 * MIN,
     sendWebPush: fakeSendPush,
   });
   assert.equal(sSlot1.remindersSent, 1);
   assert.equal(sSlot1.pushSent, 1);
+  assert.equal(sSlot1.details[0]?.minutesWaiting, 16);
+  assert.equal(sSlot1.details[0]?.slot, 1);
   assert.equal(pushCalls.length, 1);
   assert.deepEqual(pushCalls[0]!.endpoints, ["https://push.example/sherif-ios"], "MUST push super_admin ONLY");
+  assert.ok(pushCalls[0]!.payload.title.includes("16m waiting"), `Expected "16m waiting" in title, got "${pushCalls[0]!.payload.title}"`);
   assert.equal(pushCalls[0]!.payload.url, "/admin/tasks?task=t_rev_1");
 
   const expectedDedupe1 = taskRemindersMod.buildSherifReminderDedupeId("t_rev_1", sentAtMs, 1);
@@ -1621,10 +1628,10 @@ await test("reconcileSherifTaskReminders enforces 2h cadence, super_admin-only p
   assert.equal(notif1!.href, "/admin/tasks?task=t_rev_1");
   assert.ok(mockDb.store.get("tasks/t_rev_1")!.lastSherifReminderAt instanceof Date);
 
-  // (c) Re-run at 2h10m -> blocked by 115m min-gap (0 duplicates)
+  // (c) Re-run at 20m -> blocked by 14m min-gap (0 duplicates)
   const sRecent = await taskRemindersMod.reconcileSherifTaskReminders({
     firestore: mockDb.client,
-    nowMs: sentAtMs + 2 * HOUR + 10 * MIN,
+    nowMs: sentAtMs + 20 * MIN,
     sendWebPush: fakeSendPush,
   });
   assert.equal(sRecent.remindersSent, 0);
@@ -1635,26 +1642,29 @@ await test("reconcileSherifTaskReminders enforces 2h cadence, super_admin-only p
   mockDb.store.get("tasks/t_rev_1")!.lastSherifReminderAt = null;
   const sDeduped = await taskRemindersMod.reconcileSherifTaskReminders({
     firestore: mockDb.client,
-    nowMs: sentAtMs + 2 * HOUR + 15 * MIN,
+    nowMs: sentAtMs + 25 * MIN,
     sendWebPush: fakeSendPush,
   });
   assert.equal(sDeduped.remindersSent, 0);
   assert.equal(sDeduped.skippedAlreadyDeduped, 1);
   assert.equal(pushCalls.length, 1);
 
-  // (e) At 4h10m -> slot 2 fires cleanly
+  // (e) At 31m -> slot 2 fires cleanly (15m cadence)
   const sSlot2 = await taskRemindersMod.reconcileSherifTaskReminders({
     firestore: mockDb.client,
-    nowMs: sentAtMs + 4 * HOUR + 10 * MIN,
+    nowMs: sentAtMs + 31 * MIN,
     sendWebPush: fakeSendPush,
   });
   assert.equal(sSlot2.remindersSent, 1);
+  assert.equal(sSlot2.details[0]?.slot, 2);
+  assert.equal(sSlot2.details[0]?.minutesWaiting, 31);
   assert.equal(pushCalls.length, 2);
+  assert.ok(pushCalls[1]!.payload.title.includes("31m waiting"));
   const expectedDedupe2 = taskRemindersMod.buildSherifReminderDedupeId("t_rev_1", sentAtMs, 2);
   assert.ok(mockDb.store.has(`adminNotifications/${expectedDedupe2}`));
 
   // (f) Bounce-back reset: fresh sentToSherifReviewAt resets anchor & cadence cleanly
-  const resentAtMs = sentAtMs + 6 * HOUR;
+  const resentAtMs = sentAtMs + 1 * HOUR;
   mockDb.store.set("tasks/t_rev_1", {
     ...mockDb.store.get("tasks/t_rev_1")!,
     sentToSherifReviewAt: new Date(resentAtMs),
@@ -1662,13 +1672,13 @@ await test("reconcileSherifTaskReminders enforces 2h cadence, super_admin-only p
   });
   const sBounceEarly = await taskRemindersMod.reconcileSherifTaskReminders({
     firestore: mockDb.client,
-    nowMs: resentAtMs + 1 * HOUR,
+    nowMs: resentAtMs + 10 * MIN,
     sendWebPush: fakeSendPush,
   });
   assert.equal(sBounceEarly.remindersSent, 0);
   const sBounceSlot1 = await taskRemindersMod.reconcileSherifTaskReminders({
     firestore: mockDb.client,
-    nowMs: resentAtMs + 2 * HOUR + 5 * MIN,
+    nowMs: resentAtMs + 16 * MIN,
     sendWebPush: fakeSendPush,
   });
   assert.equal(sBounceSlot1.remindersSent, 1);

@@ -857,7 +857,7 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
         ),
       );
 
-      // Live Admin Fallback Shift Watchdog: triggers server-side shift reconciliation every 60s
+      // Live Admin Fallback Shift Watchdog: triggers server-side shift reconciliation every 2 min
       // using the signed-in HR/Super Admin's Firebase ID token (throttled across tabs via localStorage)
       const RECONCILE_THROTTLE_KEY = "mft.admin.lastShiftReconcileMs";
       const runReconcile = async () => {
@@ -866,7 +866,7 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
           const now = Date.now();
           try {
             const last = Number(localStorage.getItem(RECONCILE_THROTTLE_KEY) || "0");
-            if (now - last < 45_000) return;
+            if (now - last < 100_000) return;
             localStorage.setItem(RECONCILE_THROTTLE_KEY, String(now));
           } catch {
             /* ignore storage errors */
@@ -885,7 +885,7 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
         }
       };
       const initialTimer = window.setTimeout(() => void runReconcile(), 5_000);
-      const intervalId = window.setInterval(() => void runReconcile(), 60_000);
+      const intervalId = window.setInterval(() => void runReconcile(), 120_000);
       unsubs.push(() => {
         window.clearTimeout(initialTimer);
         window.clearInterval(intervalId);

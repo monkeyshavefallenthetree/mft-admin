@@ -784,7 +784,7 @@ await test("Gemini routes BOTH AQ. & AIza to generativelanguage.googleapis.com, 
   assert.equal(rAq.ok, true);
   assert.equal(rAq.provider, "gemini");
   assert.equal(rAq.model, "gemini-3-flash-preview");
-  assert.equal(aqCalls.length, 5);
+  assert.equal(aqCalls.length, 6);
   for (const c of aqCalls) {
     assert.ok(
       c.url.startsWith("https://generativelanguage.googleapis.com/v1beta/models/"),
@@ -793,7 +793,7 @@ await test("Gemini routes BOTH AQ. & AIza to generativelanguage.googleapis.com, 
     assert.equal(c.url.includes(aqKey), false, "API key MUST NEVER appear in URL");
     assert.equal(c.headers["x-goog-api-key"], aqKey);
   }
-  const previewBody = aqCalls[4]!.body as {
+  const previewBody = aqCalls[5]!.body as {
     generationConfig?: { thinkingConfig?: { thinkingBudget?: number }; maxOutputTokens?: number };
   };
   assert.equal(previewBody.generationConfig?.thinkingConfig?.thinkingBudget, 0);
@@ -2156,7 +2156,7 @@ await test("All 6 adminAiTools work on full non-truncated toolStore + vaultItems
   assert.match(slim, /edit\(AM Edit\):1/);
   assert.match(slim, /returnedBySherif:1/);
 
-  // Super Admin sees all 7 tools (including find_team_members)
+  // Super Admin sees all 10 tools (including Client Portals, Leads, Activity Logs)
   assert.deepEqual(
     adminAiTools.getAdminAiToolDefinitions("super_admin").map((t) => t.name),
     [
@@ -2167,6 +2167,9 @@ await test("All 6 adminAiTools work on full non-truncated toolStore + vaultItems
       "get_am_workspace_overview",
       "get_worker_details",
       "get_hr_and_payroll_summary",
+      "get_client_portals",
+      "search_submissions_and_leads",
+      "search_activity_logs",
     ],
   );
 

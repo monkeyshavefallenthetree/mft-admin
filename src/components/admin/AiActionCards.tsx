@@ -20,10 +20,13 @@ import {
   type AdminRole,
 } from "@/lib/admin/nav";
 import type {
+  AdminAiAddPayrollAdjustmentDraft,
   AdminAiAssignProjectAmDraft,
   AdminAiCreateProjectDraft,
   AdminAiCreateWorkspaceAccountDraft,
+  AdminAiEditTaskDetailsDraft,
   AdminAiReviewExceptionDraft,
+  AdminAiReviewReimbursementDraft,
   AdminAiReviewWorkerDraft,
   AdminAiUpdateTaskDraft,
 } from "@/lib/admin/adminAiTypes";
@@ -42,8 +45,17 @@ import {
   returnTaskWithFileEdits,
   sendTaskToSherifReview,
 } from "@/lib/admin/taskWorkflow";
-import type { TaskRow } from "@/components/admin/projects/types";
+import { sanitizeBriefItems, type TaskRow } from "@/components/admin/projects/types";
 import { computeAllowedShiftMs } from "@/lib/admin/shiftLifecycle";
+import {
+  addPayrollAdjustment,
+  approveReimbursementFinal,
+  approveReimbursementQuote,
+  rejectReimbursement,
+  type ReimbursementDoc,
+} from "@/lib/admin/hrSettings";
+import { isSelfOwnedHrRecord } from "@/lib/admin/staffSelfServiceLogic";
+import { cairoYmd } from "@/lib/admin/cairoTime";
 import { WORKSPACE_ACCOUNTS_COLLECTION, type WorkspaceAccount } from "@/lib/admin/workspace";
 import { createWorkspaceAccount, setProjectAccountManagers } from "@/lib/admin/workspaceStore";
 import { getAssigneeIds } from "@/components/admin/projects/types";
@@ -69,10 +81,13 @@ export interface AiActionWorkerOption {
 
 export type ExecutableAgentDraft =
   | AdminAiUpdateTaskDraft
+  | AdminAiEditTaskDetailsDraft
   | AdminAiCreateProjectDraft
   | AdminAiCreateWorkspaceAccountDraft
   | AdminAiAssignProjectAmDraft
   | AdminAiReviewExceptionDraft
+  | AdminAiReviewReimbursementDraft
+  | AdminAiAddPayrollAdjustmentDraft
   | AdminAiReviewWorkerDraft;
 
 interface Props {
@@ -566,7 +581,238 @@ export async function executeAgentActionDraft(params: {
     return { href: "/admin/exceptions", summary: `${draft.decision} ${workerName}'s ${exType}` };
   }
 
-  /* ── 6. REVIEW WORKER (APPROVE / REJECT — HR / SUPER) ── */
+  /* ── 6. EDIT TASK DETAILS (due date, priority, description, brief items, Sherif edit note, comment) ── */
+  if (draft.type === "edit_task_details") {
+    if (!canOps) throw new Error("Only Super Admin or Account Managers can edit task details.");
+    const taskRef = doc(db, "tasks", draft.taskId);
+    const snap = await getDoc(taskRef);
+    if (!snap.exists()) throw new Error("Task not found in Firestore.");
+    const data = snap.data();
+    const taskTitle = String(data.title || draft.taskTitle || "Task");
+    const projectId = typeof data.projectId === "string" ? data.projectId : undefined;
+    const projectName = typeof data.projectName === "string" ? data.projectName : null;
+
+    const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    const updatedParts: string[] = [];
+
+    if (draft.dueDate) {
+      patch.dueDate = new Date(`${draft.dueDate}T23:59:59+02:00`);
+      updatedParts.push(`due ${draft.dueDate}`);
+    }
+    if (draft.priority) {
+      patch.priority = draft.priority;
+      updatedParts.push(`priority=${draft.priority}`);
+    }
+    if (draft.description) {
+      patch.description = draft.description;
+      updatedParts.push("description");
+    }
+    if (draft.appendBriefItems && draft.appendBriefItems.length > 0) {
+      const existingBrief = sanitizeBriefItems(data.briefItems);
+      const nextBrief = sanitizeBriefItems([...existingBrief, ...draft.appendBriefItems]);
+      patch.briefItems = nextBrief;
+      updatedParts.push(`+${draft.appendBriefItems.length} brief item(s)`);
+    }
+
+    if (updatedParts.length > 0) {
+      await updateDoc(taskRef, patch);
+    }
+
+    if (draft.sherifEditNote?.trim()) {
+      await returnTaskWithFileEdits(db, {
+        task: { id: draft.taskId, ...data } as TaskRow,
+        projectName,
+        currentUser,
+        callerRole: role,
+        newEdits: [
+          {
+            fileName: draft.sherifEditFileName?.trim() || "Task Revision Note",
+            ...(draft.sherifEditFileLink ? { fileLink: draft.sherifEditFileLink } : {}),
+            notes: draft.sherifEditNote.trim(),
+          },
+        ],
+        targetStatus: "edit",
+      });
+      updatedParts.push("edit feedback logged");
+    }
+
+    if (draft.comment?.trim() && projectId) {
+      await sendProjectMessage(db, {
+        projectId,
+        projectName: projectName || "Project",
+        text: `[${taskTitle}] ${draft.comment.trim()}`,
+        senderUid: currentUser?.uid || actor.uid || "admin",
+        senderName: actor.name,
+        senderRole: "admin",
+        senderTitle: actor.role || role,
+        recipientWorkerIds: getAssigneeIds(data.assignedTo as string | string[] | undefined),
+        senderIsOpsAdmin: !isSuper,
+      }).catch(() => {});
+      updatedParts.push("comment posted");
+    }
+
+    void logActivity({
+      action: "updated",
+      entity: "task",
+      entityId: draft.taskId,
+      label: taskTitle,
+      detail: `${updatedParts.join(", ")} (Via MFT Super AI)`,
+    });
+    const openHref = isSuper
+      ? `/admin/tasks?task=${encodeURIComponent(draft.taskId)}`
+      : `/admin/workspace?tab=tasks&task=${encodeURIComponent(draft.taskId)}`;
+    return { href: openHref, summary: `Updated "${taskTitle}" (${updatedParts.join(", ") || "saved"})` };
+  }
+
+  /* ── 7. REVIEW REIMBURSEMENT (PRE-APPROVAL QUOTE / FINAL PAYOUT / REJECT) ── */
+  if (draft.type === "review_reimbursement") {
+    if (!canHr) throw new Error("Only Super Admin or HR Admin can review reimbursements.");
+    const rRef = doc(db, "reimbursements", draft.reimbursementId);
+    const rSnap = await getDoc(rRef);
+    if (!rSnap.exists()) throw new Error("Reimbursement claim not found.");
+    const rData = { id: rSnap.id, ...rSnap.data() } as ReimbursementDoc;
+    if (!isSuper && isSelfOwnedHrRecord(rData, currentUser?.uid, currentEmail)) {
+      throw new Error("HR Admin cannot review their own reimbursement claim. Super Admin must review it.");
+    }
+    const amt = Number(draft.amount ?? rData.invoiceAmount ?? rData.amount ?? 0);
+    const workerName = String(rData.workerName || draft.workerName || "Worker");
+    const note = draft.note?.trim() || "Reviewed via MFT Super AI";
+
+    if (draft.decision === "reject") {
+      await rejectReimbursement(rData, note, actor.email || actor.name);
+      if (rData.workerId) {
+        void sendExpoPushToWorkers(db, {
+          recipientUids: [rData.workerId],
+          title: "Reimbursement Claim Rejected",
+          body: `${rData.purpose || "Expense claim"} was rejected: ${note}`,
+          tab: "expenses",
+        }).catch(() => {});
+      }
+      void logActivity({
+        action: "rejected",
+        entity: "hr",
+        entityId: rData.id,
+        label: `Reimbursement rejected — ${workerName}`,
+        detail: note,
+      });
+      return { href: "/admin/reimbursements", summary: `Rejected reimbursement for ${workerName}` };
+    }
+
+    if (!(amt > 0)) throw new Error("Approved reimbursement amount must be greater than 0.");
+    if (draft.decision === "approve_quote") {
+      await approveReimbursementQuote(rData, amt, note, actor.email || actor.name);
+      if (rData.workerId) {
+        void sendExpoPushToWorkers(db, {
+          recipientUids: [rData.workerId],
+          title: "Purchase Quote Pre-Approved ✓",
+          body: `Approved EGP ${amt} for "${rData.purpose || "Purchase"}". Upload your final invoice after purchase.`,
+          tab: "expenses",
+        }).catch(() => {});
+      }
+      void logActivity({
+        action: "approved",
+        entity: "hr",
+        entityId: rData.id,
+        label: `Quote pre-approved — ${workerName}`,
+        detail: `EGP ${amt} (Via MFT Super AI)`,
+      });
+      return { href: "/admin/reimbursements", summary: `Pre-approved EGP ${amt} quote for ${workerName}` };
+    }
+
+    const payoutMethod = draft.payoutMethod === "instant_transfer" ? "instant_transfer" : "payroll";
+    await approveReimbursementFinal(
+      rData,
+      {
+        amount: amt,
+        note,
+        checklist: {},
+        overrideReason: note,
+        payoutMethod,
+      },
+      actor.email || actor.name,
+    );
+    if (rData.workerId) {
+      void sendExpoPushToWorkers(db, {
+        recipientUids: [rData.workerId],
+        title:
+          payoutMethod === "instant_transfer"
+            ? "تم اعتماد المصروف وتحويله فوراً ⚡"
+            : "تم اعتماد المصروف (ينزل مع المرتب) 📅",
+        body: `تم اعتماد ${amt} ج.م لـ "${rData.purpose || "مصروف"}"`,
+        tab: "expenses",
+      }).catch(() => {});
+    }
+    void notifyAdmins(db, {
+      targetRoles: ["super_admin", "hr_admin"],
+      category: "hr",
+      eventType: "reimbursement_approved",
+      title: `✅ Reimbursement Approved: ${workerName}`,
+      body: `EGP ${amt} (${payoutMethod}) approved by ${actor.name} via MFT Super AI.`,
+      href: "/admin/reimbursements",
+      actorUid: currentUser?.uid,
+      actorName: actor.name,
+    });
+    void logActivity({
+      action: "approved",
+      entity: "hr",
+      entityId: rData.id,
+      label: `Reimbursement approved — ${workerName}`,
+      detail: `EGP ${amt} -> ${payoutMethod}`,
+    });
+    return { href: "/admin/reimbursements", summary: `Approved EGP ${amt} reimbursement for ${workerName}` };
+  }
+
+  /* ── 8. ADD PAYROLL ADJUSTMENT (BONUS / DEDUCTION / ADVANCE / ALLOWANCE) ── */
+  if (draft.type === "add_payroll_adjustment") {
+    if (!canHr) throw new Error("Only Super Admin or HR Admin can record payroll adjustments.");
+    if (!(draft.amount > 0)) throw new Error("Adjustment amount must be greater than 0.");
+    const workerName =
+      draft.workerName ||
+      approvedWorkers.find((w) => w.id === draft.workerId)?.name ||
+      draft.workerId;
+    const adjDate = draft.date || cairoYmd();
+    const adjId = await addPayrollAdjustment(
+      {
+        workerId: draft.workerId,
+        type: draft.adjustmentType,
+        amount: draft.amount,
+        date: adjDate,
+        reason: draft.reason.trim(),
+        status: "applied",
+      },
+      actor.email || actor.name,
+    );
+    void sendExpoPushToWorkers(db, {
+      recipientUids: [draft.workerId],
+      title: `Payroll ${draft.adjustmentType} recorded`,
+      body: `EGP ${draft.amount} (${draft.adjustmentType}) on ${adjDate}: ${draft.reason}`,
+      tab: "exceptions",
+    }).catch(() => {});
+    void notifyAdmins(db, {
+      targetRoles: ["super_admin", "hr_admin"],
+      category: "hr",
+      eventType: "payroll_adjustment_added",
+      title: `💳 Payroll ${draft.adjustmentType}: ${workerName}`,
+      body: `EGP ${draft.amount} on ${adjDate} — ${draft.reason} (by ${actor.name})`,
+      href: "/admin/hr",
+      actorUid: currentUser?.uid,
+      actorName: actor.name,
+      entityId: adjId,
+    });
+    void logActivity({
+      action: "created",
+      entity: "hr",
+      entityId: adjId,
+      label: `${draft.adjustmentType} EGP ${draft.amount} — ${workerName}`,
+      detail: draft.reason,
+    });
+    return {
+      href: "/admin/hr",
+      summary: `Recorded ${draft.adjustmentType} (EGP ${draft.amount}) for ${workerName}`,
+    };
+  }
+
+  /* ── 9. REVIEW WORKER (APPROVE / REJECT — HR / SUPER) ── */
   if (!canHr) throw new Error("Only Super Admin or HR Admin can approve or reject worker accounts.");
   const wRef = doc(db, "workers", draft.workerId);
   const wSnap = await getDoc(wRef);
@@ -683,7 +929,48 @@ export default function AiActionCard({
       : "approved",
   );
   const [reviewNote, setReviewNote] = useState(
-    draft.type === "review_exception" ? draft.reviewNote ?? "" : "",
+    draft.type === "review_exception"
+      ? draft.reviewNote ?? ""
+      : draft.type === "review_reimbursement"
+        ? draft.note ?? ""
+        : "",
+  );
+
+  // State for new drafts (`edit_task_details`, `review_reimbursement`, `add_payroll_adjustment`)
+  const [editDueDate, setEditDueDate] = useState(
+    draft.type === "edit_task_details" ? draft.dueDate ?? "" : "",
+  );
+  const [editPrio, setEditPrio] = useState<string>(
+    draft.type === "edit_task_details" ? draft.priority ?? "" : "",
+  );
+  const [editSherifNote, setEditSherifNote] = useState(
+    draft.type === "edit_task_details" ? draft.sherifEditNote ?? "" : "",
+  );
+  const [editComment, setEditComment] = useState(
+    draft.type === "edit_task_details" ? draft.comment ?? "" : "",
+  );
+
+  const [reimbDecision, setReimbDecision] = useState<AdminAiReviewReimbursementDraft["decision"]>(
+    draft.type === "review_reimbursement" ? draft.decision : "approve_final",
+  );
+  const [reimbAmount, setReimbAmount] = useState<string>(
+    draft.type === "review_reimbursement" && draft.amount != null ? String(draft.amount) : "",
+  );
+  const [reimbPayout, setReimbPayout] = useState<"payroll" | "instant_transfer">(
+    draft.type === "review_reimbursement" ? draft.payoutMethod ?? "payroll" : "payroll",
+  );
+
+  const [adjType, setAdjType] = useState<AdminAiAddPayrollAdjustmentDraft["adjustmentType"]>(
+    draft.type === "add_payroll_adjustment" ? draft.adjustmentType : "bonus",
+  );
+  const [adjAmount, setAdjAmount] = useState<string>(
+    draft.type === "add_payroll_adjustment" ? String(draft.amount) : "",
+  );
+  const [adjDate, setAdjDate] = useState<string>(
+    draft.type === "add_payroll_adjustment" ? draft.date ?? cairoYmd() : cairoYmd(),
+  );
+  const [adjReason, setAdjReason] = useState<string>(
+    draft.type === "add_payroll_adjustment" ? draft.reason : "",
   );
 
   const toggleAm = (email: string) => {
@@ -736,6 +1023,35 @@ export default function AiActionCard({
         reviewNote: reviewNote.trim() || undefined,
       };
     }
+    if (draft.type === "edit_task_details") {
+      return {
+        ...draft,
+        dueDate: editDueDate.trim() || undefined,
+        priority: (editPrio || undefined) as AdminAiEditTaskDetailsDraft["priority"],
+        sherifEditNote: editSherifNote.trim() || undefined,
+        comment: editComment.trim() || undefined,
+      };
+    }
+    if (draft.type === "review_reimbursement") {
+      const n = Number(reimbAmount);
+      return {
+        ...draft,
+        decision: reimbDecision,
+        amount: Number.isFinite(n) && n > 0 ? n : draft.amount,
+        payoutMethod: reimbPayout,
+        note: reviewNote.trim() || undefined,
+      };
+    }
+    if (draft.type === "add_payroll_adjustment") {
+      const n = Number(adjAmount);
+      return {
+        ...draft,
+        adjustmentType: adjType,
+        amount: Number.isFinite(n) && n > 0 ? n : draft.amount,
+        date: adjDate.trim() || undefined,
+        reason: adjReason.trim() || draft.reason,
+      };
+    }
     return {
       ...draft,
       decision,
@@ -766,10 +1082,13 @@ export default function AiActionCard({
 
   const headerMap: Record<ExecutableAgentDraft["type"], { label: string; color: string; cta: string }> = {
     update_task: { label: "Confirmed Action · Update Task", color: "text-amber-700 dark:text-amber-400", cta: "Confirm Task Update" },
+    edit_task_details: { label: "Confirmed Action · Edit Task Details", color: "text-amber-700 dark:text-amber-400", cta: "Save Task Changes" },
     create_project: { label: "Confirmed Action · Create Project", color: "text-sky-700 dark:text-sky-400", cta: "Create Project" },
     create_workspace_account: { label: "Confirmed Action · Add Account", color: "text-violet-700 dark:text-violet-400", cta: "Create Account" },
     assign_project_am: { label: "Confirmed Action · Assign Project AM", color: "text-indigo-700 dark:text-indigo-400", cta: "Save Project AMs" },
     review_exception: { label: "Confirmed Action · Review Exception", color: "text-emerald-700 dark:text-emerald-400", cta: decision === "approved" ? "Approve Exception" : "Reject Exception" },
+    review_reimbursement: { label: "Confirmed Action · Review Reimbursement", color: "text-emerald-700 dark:text-emerald-400", cta: reimbDecision === "reject" ? "Reject Reimbursement" : reimbDecision === "approve_quote" ? "Pre-Approve Quote" : "Approve & Pay" },
+    add_payroll_adjustment: { label: "Confirmed Action · Payroll Adjustment", color: "text-sky-700 dark:text-sky-400", cta: "Record Payroll Adjustment" },
     review_worker: { label: "Confirmed Action · Review Worker", color: "text-emerald-700 dark:text-emerald-400", cta: decision === "approved" ? "Approve Worker" : "Reject Worker" },
   };
   const meta = headerMap[draft.type];
@@ -1056,6 +1375,175 @@ export default function AiActionCard({
               disabled={done || busy}
               onChange={(e) => setReviewNote(e.target.value)}
               placeholder="Review note (optional)"
+              className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+            />
+          </>
+        )}
+
+        {draft.type === "edit_task_details" && (
+          <>
+            <p className="font-semibold text-zinc-900 dark:text-white">
+              {draft.taskTitle || draft.taskId}
+            </p>
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="date"
+                value={editDueDate}
+                disabled={done || busy}
+                onChange={(e) => setEditDueDate(e.target.value)}
+                className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+              />
+              <select
+                value={editPrio}
+                disabled={done || busy}
+                onChange={(e) => setEditPrio(e.target.value)}
+                className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+              >
+                <option value="">Keep priority</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="urgent">Urgent</option>
+              </select>
+            </div>
+            {(editSherifNote || draft.sherifEditNote !== undefined) && (
+              <input
+                type="text"
+                value={editSherifNote}
+                disabled={done || busy}
+                onChange={(e) => setEditSherifNote(e.target.value)}
+                placeholder="Edit / revision feedback note"
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+              />
+            )}
+            {(editComment || draft.comment !== undefined) && (
+              <input
+                type="text"
+                value={editComment}
+                disabled={done || busy}
+                onChange={(e) => setEditComment(e.target.value)}
+                placeholder="Task chat comment"
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+              />
+            )}
+          </>
+        )}
+
+        {draft.type === "review_reimbursement" && (
+          <>
+            <p className="font-semibold text-zinc-900 dark:text-white">
+              {draft.workerName || "Worker"} ·{" "}
+              <span className="font-code text-[11px] uppercase text-zinc-500">
+                {draft.reimbursementType || "expense"}
+              </span>
+              {draft.purpose ? ` · ${draft.purpose}` : ""}
+            </p>
+            <div className="flex gap-1.5">
+              {(
+                [
+                  ...(draft.stage === "pre_approval" && draft.reimbursementType === "purchase"
+                    ? ([{ id: "approve_quote", label: "Pre-Approve Quote" }] as const)
+                    : []),
+                  { id: "approve_final", label: "Approve Payout" },
+                  { id: "reject", label: "Reject" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={done || busy}
+                  onClick={() => setReimbDecision(opt.id)}
+                  className={`flex-1 rounded-lg border py-1 text-[10.5px] font-semibold cursor-pointer ${
+                    reimbDecision === opt.id
+                      ? opt.id === "reject"
+                        ? "border-red-600 bg-red-600 text-white"
+                        : "border-emerald-600 bg-emerald-600 text-white"
+                      : "border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {reimbDecision !== "reject" && (
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  step="0.01"
+                  value={reimbAmount}
+                  disabled={done || busy}
+                  onChange={(e) => setReimbAmount(e.target.value)}
+                  placeholder="Amount (EGP)"
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+                />
+                {reimbDecision === "approve_final" && (
+                  <select
+                    value={reimbPayout}
+                    disabled={done || busy}
+                    onChange={(e) => setReimbPayout(e.target.value as "payroll" | "instant_transfer")}
+                    className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+                  >
+                    <option value="payroll">With Monthly Payroll</option>
+                    <option value="instant_transfer">Instant Transfer</option>
+                  </select>
+                )}
+              </div>
+            )}
+            <input
+              type="text"
+              value={reviewNote}
+              disabled={done || busy}
+              onChange={(e) => setReviewNote(e.target.value)}
+              placeholder="Note / reason (optional)"
+              className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+            />
+          </>
+        )}
+
+        {draft.type === "add_payroll_adjustment" && (
+          <>
+            <p className="font-semibold text-zinc-900 dark:text-white">
+              {draft.workerName || draft.workerId}
+            </p>
+            <div className="grid grid-cols-3 gap-1.5">
+              <select
+                value={adjType}
+                disabled={done || busy}
+                onChange={(e) =>
+                  setAdjType(e.target.value as AdminAiAddPayrollAdjustmentDraft["adjustmentType"])
+                }
+                className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+              >
+                <option value="bonus">Bonus</option>
+                <option value="deduction">Deduction</option>
+                <option value="advance">Advance</option>
+                <option value="allowance">Allowance</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                step="0.01"
+                value={adjAmount}
+                disabled={done || busy}
+                onChange={(e) => setAdjAmount(e.target.value)}
+                placeholder="EGP"
+                className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+              />
+              <input
+                type="date"
+                value={adjDate}
+                disabled={done || busy}
+                onChange={(e) => setAdjDate(e.target.value)}
+                className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
+              />
+            </div>
+            <input
+              type="text"
+              value={adjReason}
+              disabled={done || busy}
+              onChange={(e) => setAdjReason(e.target.value)}
+              placeholder="Reason"
               className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
             />
           </>

@@ -473,14 +473,142 @@ export function shiftYmd(ymd: string, deltaDays: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
+const NAMED_MONTH_MAP: Record<string, number> = {
+  // Arabic (normalized: أ/إ/آ -> ا, ة -> ه)
+  يناير: 1,
+  فبراير: 2,
+  مارس: 3,
+  ابريل: 4,
+  مايو: 5,
+  يونيو: 6,
+  يونيه: 6,
+  يوليو: 7,
+  يوليه: 7,
+  اغسطس: 8,
+  سبتمبر: 9,
+  اكتوبر: 10,
+  نوفمبر: 11,
+  ديسمبر: 12,
+  // English
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+const MONTH_NAME_ALTERNATION = Object.keys(NAMED_MONTH_MAP)
+  .sort((a, b) => b.length - a.length)
+  .join("|");
+
+function toValidatedYmd(year: number, month: number, day: number): string | null {
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) return null;
+  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
+  if (!Number.isInteger(day) || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() + 1 !== month ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+function resolveDayMonthRange(
+  day1: number,
+  month1: number,
+  explicitYear1: number | undefined,
+  day2: number,
+  month2: number,
+  explicitYear2: number | undefined,
+  todayYmd: string,
+): ParsedDateRange | null {
+  const todayYear = Number(todayYmd.slice(0, 4));
+  const y2 = explicitYear2 ?? explicitYear1 ?? todayYear;
+  let y1 = explicitYear1 ?? y2;
+
+  if (!explicitYear1 && !explicitYear2 && (month1 > month2 || (month1 === month2 && day1 > day2))) {
+    y1 = y2 - 1;
+  }
+
+  let fromDate = toValidatedYmd(y1, month1, day1);
+  let toDate = toValidatedYmd(y2, month2, day2);
+  if (!fromDate || !toDate) return null;
+
+  const futureCutoff = shiftYmd(todayYmd, 14);
+  if (!explicitYear1 && !explicitYear2 && toDate > futureCutoff) {
+    const shiftedFrom = toValidatedYmd(y1 - 1, month1, day1);
+    const shiftedTo = toValidatedYmd(y2 - 1, month2, day2);
+    if (shiftedFrom && shiftedTo) {
+      fromDate = shiftedFrom;
+      toDate = shiftedTo;
+    }
+  }
+
+  const [a, b] = fromDate <= toDate ? [fromDate, toDate] : [toDate, fromDate];
+  return {
+    fromDate: a,
+    toDate: b,
+    label: `${a} → ${b}`,
+  };
+}
+
+function resolveFullMonthRange(
+  month: number,
+  explicitYear: number | undefined,
+  todayYmd: string,
+): ParsedDateRange | null {
+  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
+  const todayYear = Number(todayYmd.slice(0, 4));
+  let year = explicitYear ?? todayYear;
+  let start = toValidatedYmd(year, month, 1);
+  if (!start) return null;
+
+  if (!explicitYear && start > shiftYmd(todayYmd, 14)) {
+    year -= 1;
+    start = toValidatedYmd(year, month, 1);
+    if (!start) return null;
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const end = toValidatedYmd(year, month, lastDay);
+  if (!end) return null;
+  const clampedEnd = end > todayYmd && year === todayYear && month === Number(todayYmd.slice(5, 7)) ? todayYmd : end;
+  return {
+    fromDate: start,
+    toDate: clampedEnd,
+    label: `${start} → ${clampedEnd}`,
+  };
+}
+
 /**
  * Parse natural bilingual date filters from user prompts or voice transcripts:
+ * - "من 25 شهر 10 لحد 25 شهر 11" / "من 25/10 لحد 25/11" / "من 25 أكتوبر إلى 25 نوفمبر"
+ * - "from Oct 25 to Nov 25" / "25 Oct - 25 Nov" / "شهر 11" / "in November"
  * - "آخر 10 أيام" / "اخر 10 ايام" / "آخر 10 تيم" (STT slip) / "آخر عشر أيام"
  * - "last 10 days" / "past 7 days" / "within 14 days"
- * - "النهارده" / "اليوم" / "today"
- * - "امبارح" / "امس" / "yesterday"
- * - "آخر أسبوع" / "last week" / "آخر أسبوعين" / "last 2 weeks"
- * - "الشهر ده" / "هذا الشهر" / "this month" / "آخر شهر" / "last month"
+ * - "النهارده" / "اليوم" / "today" / "امبارح" / "yesterday"
+ * - "آخر أسبوع" / "last week" / "الشهر ده" / "this month" / "آخر شهر" / "last month"
  * - Explicit ranges: "2026-11-01 to 2026-11-15" / "من 2026-11-01 لـ 2026-11-15"
  */
 export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDateRange | null {
@@ -489,7 +617,7 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
   const digitsNorm = normalizeDigits(text);
   // 1. Explicit YYYY-MM-DD range
   const explicitRange =
-    /(\d{4}-\d{2}-\d{2})\s*(?:to|until|through|thru|even|حتى|الي|إلى|لـ|ل|[-–])\s*(\d{4}-\d{2}-\d{2})/i.exec(
+    /(\d{4}-\d{2}-\d{2})\s*(?:to|until|through|thru|even|حتى|الي|إلى|لحد|لـ|ل|[-–→])\s*(\d{4}-\d{2}-\d{2})/i.exec(
       digitsNorm,
     );
   if (explicitRange) {
@@ -505,6 +633,60 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
 
   const norm = normalizeBilingualText(text);
   if (!norm) return null;
+
+  // 1b. Day + "شهر" + MonthNumber ranges ("من 25 شهر 10 لحد 25 شهر 11")
+  const dayShahrRangeRe =
+    /(?:يوم\s+)?(\d{1,2})\s*(?:في\s+)?(?:من\s+)?(?:شهر|الشهر)\s*(\d{1,2})(?:\s*(?:سنه)?\s*(\d{4}))?\s*(?:حتى|الي|لحد|ل|[-–]|to|until|through)\s*(?:يوم\s+)?(\d{1,2})\s*(?:في\s+)?(?:من\s+)?(?:شهر|الشهر)\s*(\d{1,2})(?:\s*(?:سنه)?\s*(\d{4}))?/i;
+  const dayShahrMatch = dayShahrRangeRe.exec(norm);
+  if (dayShahrMatch) {
+    const res = resolveDayMonthRange(
+      Number(dayShahrMatch[1]),
+      Number(dayShahrMatch[2]),
+      dayShahrMatch[3] ? Number(dayShahrMatch[3]) : undefined,
+      Number(dayShahrMatch[4]),
+      Number(dayShahrMatch[5]),
+      dayShahrMatch[6] ? Number(dayShahrMatch[6]) : undefined,
+      todayYmd,
+    );
+    if (res) return res;
+  }
+
+  // 1c. Numeric DD/MM or DD-MM ranges ("من 25/10 لحد 25/11", "25/10/2026 - 25/11/2026")
+  const slashRangeRe =
+    /(?<!\d)(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?\s*(?:حتى|الى|إلى|لحد|لـ|ل|[-–]|to|until|through)\s*(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?(?!\d)/i;
+  const slashMatch = slashRangeRe.exec(digitsNorm);
+  if (slashMatch) {
+    const res = resolveDayMonthRange(
+      Number(slashMatch[1]),
+      Number(slashMatch[2]),
+      slashMatch[3] ? Number(slashMatch[3]) : undefined,
+      Number(slashMatch[4]),
+      Number(slashMatch[5]),
+      slashMatch[6] ? Number(slashMatch[6]) : undefined,
+      todayYmd,
+    );
+    if (res) return res;
+  }
+
+  // 1d. Named month ranges ("من 25 أكتوبر إلى 25 نوفمبر", "from Oct 25 to Nov 25", "25 Oct - 25 Nov")
+  const namedPoint = `(?:(?:يوم\\s+)?(\\d{1,2})\\s+(?:من\\s+)?(${MONTH_NAME_ALTERNATION})|(${MONTH_NAME_ALTERNATION})\\s+(\\d{1,2}))(?:\\s*,?\\s*(\\d{4}))?`;
+  const namedRangeRe = new RegExp(
+    `${namedPoint}\\s*(?:حتى|الي|لحد|ل|[-–]|to|until|through)\\s*${namedPoint}`,
+    "i",
+  );
+  const namedMatch = namedRangeRe.exec(norm);
+  if (namedMatch) {
+    const d1 = Number(namedMatch[1] || namedMatch[4]);
+    const m1 = NAMED_MONTH_MAP[(namedMatch[2] || namedMatch[3] || "").toLowerCase()];
+    const y1 = namedMatch[5] ? Number(namedMatch[5]) : undefined;
+    const d2 = Number(namedMatch[6] || namedMatch[9]);
+    const m2 = NAMED_MONTH_MAP[(namedMatch[7] || namedMatch[8] || "").toLowerCase()];
+    const y2 = namedMatch[10] ? Number(namedMatch[10]) : undefined;
+    if (m1 && m2) {
+      const res = resolveDayMonthRange(d1, m1, y1, d2, m2, y2, todayYmd);
+      if (res) return res;
+    }
+  }
 
   // 2. Numeric "last N days" / "آخر N أيام" (including Egyptian Whisper slip "تيم" for "أيام")
   const numericEn = /\b(?:last|past|within|recent)\s+(\d{1,3})\s+days?\b/i.exec(norm);
@@ -600,6 +782,27 @@ export function parseDateRangeFromText(text: string, todayYmd: string): ParsedDa
     };
   }
 
+  // 5b. Single explicit month ("شهر 11", "شهر نوفمبر", "في اكتوبر", "in November")
+  const singleShahrNum = /(?<!\d\s+)(?:شهر|الشهر)\s+(\d{1,2})(?:\s*(?:سنه)?\s*(\d{4}))?\b/.exec(norm);
+  if (singleShahrNum) {
+    const m = Number(singleShahrNum[1]);
+    const y = singleShahrNum[2] ? Number(singleShahrNum[2]) : undefined;
+    const res = resolveFullMonthRange(m, y, todayYmd);
+    if (res) return res;
+  }
+  const singleNamedMonth = new RegExp(
+    `(?:في|خلال|شهر|الشهر|for|in|during|month(?:\\s+of)?)\\s+(${MONTH_NAME_ALTERNATION})(?:\\s+(\\d{4}))?(?:\\s|$)`,
+    "i",
+  ).exec(norm);
+  if (singleNamedMonth) {
+    const m = NAMED_MONTH_MAP[singleNamedMonth[1].toLowerCase()];
+    const y = singleNamedMonth[2] ? Number(singleNamedMonth[2]) : undefined;
+    if (m) {
+      const res = resolveFullMonthRange(m, y, todayYmd);
+      if (res) return res;
+    }
+  }
+
   // 6. Yesterday / Today
   if (/\byesterday\b/.test(norm) || /\b(?:امبارح|امس)\b/.test(norm)) {
     const yest = shiftYmd(todayYmd, -1);
@@ -681,4 +884,64 @@ export function filterTasksByDateWindow<
       t.activityDates.length > 0 ? t.activityDates : t.dueYmd !== "—" ? [t.dueYmd] : [];
     return candidates.some((d) => d >= window.fromDate && d <= window.toDate);
   });
+}
+
+/** Formats a resolved report date window cleanly without duplicating `YYYY-MM-DD → YYYY-MM-DD`. */
+export function formatReportPeriodLabel(
+  window: ResolvedReportDateWindow | null,
+  fallbackLabel: string,
+): string {
+  if (!window) return fallbackLabel;
+  const cleanLabel = window.label.trim();
+  const rangeStr = `${window.fromDate} → ${window.toDate}`;
+  if (
+    cleanLabel === rangeStr ||
+    (cleanLabel.includes(window.fromDate) && cleanLabel.includes(window.toDate))
+  ) {
+    return cleanLabel;
+  }
+  return `${cleanLabel} · ${rangeStr}`;
+}
+
+/**
+ * Resolves a human-readable Project name for any task, inferring from known project names
+ * when legacy Firestore tasks lack `projectId` or `projectName`.
+ */
+export function resolveTaskProjectName(
+  projectId: string | null | undefined,
+  rawProjectName: string,
+  taskTitle: string,
+  projectNameById: Map<string, string>,
+  allProjects: Array<{ name: string }>,
+): string {
+  const byId = projectId ? (projectNameById.get(projectId) || "").trim() : "";
+  if (byId) return byId;
+  const trimmedRaw = rawProjectName.trim();
+  if (trimmedRaw) return trimmedRaw;
+
+  const titleLower = taskTitle.toLowerCase();
+  const titleTokens = new Set(titleLower.split(/[^a-z0-9\u0600-\u06ff]+/).filter(Boolean));
+  const sortedProjects = [...allProjects]
+    .filter((p) => p.name.trim().length >= 2)
+    .sort((a, b) => b.name.length - a.name.length);
+
+  for (const p of sortedProjects) {
+    const clean = p.name.trim();
+    const low = clean.toLowerCase();
+    if (low.length <= 4) {
+      if (titleTokens.has(low)) return clean;
+    } else if (titleLower.includes(low)) {
+      return clean;
+    }
+  }
+
+  for (const p of sortedProjects) {
+    const clean = p.name.trim();
+    const firstWord = clean.toLowerCase().split(/\s+/)[0] || "";
+    if ((/^\d{2,}$/.test(firstWord) || firstWord.length >= 4) && titleTokens.has(firstWord)) {
+      return clean;
+    }
+  }
+
+  return "General";
 }

@@ -62,6 +62,8 @@ const activityHandler = await import("../src/lib/server/adminActivityHandler.ts"
 const vaultSyncHandler = await import("../src/lib/server/adminVaultSyncHandler.ts");
 const adminAiContext = await import("../src/lib/server/adminAiContext.ts");
 const adminAiTools = await import("../src/lib/server/adminAiTools.ts");
+const aiChatMemory = await import("../src/lib/admin/aiChatMemory.ts");
+const adminAiHandler = await import("../src/lib/server/adminAiHandler.ts");
 const backfill = await import("./backfill-supabase-hybrid.mts");
 
 let passed = 0;
@@ -776,6 +778,168 @@ await test("6. Security & migration compliance: RLS policies enabled, vercel.jso
     assert.equal(content.includes("SUPABASE_SERVICE_ROLE_KEY"), false, `${fp} must not reference service_role key`);
     assert.equal(content.includes("@supabase/supabase-js"), false, `${fp} must not import Supabase client directly`);
   }
+});
+
+await test("7. Per-chat memory isolation, Super Admin worker memory audit access, and Firestore write-throttle guards", async () => {
+  // 7a. Per-chat memory extraction & isolation between two separate chats
+  const memChatA = aiChatMemory.extractChatSessionMemory(
+    [
+      { role: "user", content: "Remember that Silk Meadow uses Cairo deadline format", createdAt: 1000 },
+      { role: "user", content: "Show tasks from 25 شهر 10 لحد 25 شهر 11", createdAt: 2000 },
+    ],
+    null,
+    "2026-12-03",
+  );
+  const memChatB = aiChatMemory.extractChatSessionMemory(
+    [{ role: "user", content: "What is the late policy under HR-POL-2026?", createdAt: 3000 }],
+    null,
+    "2026-12-03",
+  );
+  assert.ok(memChatA.facts.some((f) => f.includes("Silk Meadow")));
+  assert.equal(memChatA.activeDateRange?.fromDate, "2026-10-25");
+  assert.equal(memChatA.activeDateRange?.toDate, "2026-11-25");
+  assert.equal(memChatB.activeDateRange ?? null, null, "Separate chat must NOT inherit Chat A's date range");
+  assert.equal(aiChatMemory.formatChatMemoryForPrompt(memChatB).includes("Silk Meadow"), false);
+
+  // 7b. Sessions handler stores & returns memory and allows ONLY super_admin to query app=worker
+  const sb = createMockSupabase({
+    ai_chat_sessions: [
+      {
+        id: "wrk_mem_1",
+        app: "worker",
+        owner_uid: "uid_worker",
+        owner_email: "esraa@mft.com",
+        owner_name: "Esraa Dawood",
+        role: "marketing",
+        title: "Worker Task Focus",
+        message_count: 2,
+        flagged_count: 0,
+        last_preview: "Remember to prioritize ARC calendar",
+        memory_summary: "Topics: My Tasks · Context: Remember to prioritize ARC calendar",
+        memory: {
+          summary: "Topics: My Tasks · Context: Remember to prioritize ARC calendar",
+          facts: ["Remember to prioritize ARC calendar"],
+          pinnedNotes: ["Focus on Q4 campaigns"],
+          activeTopics: ["My Tasks"],
+          updatedAt: 5000,
+        },
+        messages: [
+          { id: "wm1", role: "user", content: "Remember to prioritize ARC calendar", createdAt: 4000 },
+          { id: "wm2", role: "assistant", content: "Got it, focusing on ARC calendar.", createdAt: 5000 },
+        ],
+        created_at: new Date(4000).toISOString(),
+        updated_at: new Date(5000).toISOString(),
+      },
+    ],
+  });
+
+  const authFetch = createAuthMockFetch();
+  const env = {
+    NEXT_PUBLIC_FIREBASE_API_KEY: "test-key",
+    SUPABASE_URL: "https://qjvuzkuzmczhgzpamhaz.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "sb_secret_test_key_0001",
+  };
+
+  // ops_admin trying allTeam=1&app=worker must ONLY see own admin sessions (never worker chat)
+  const rOps = await sessionsHandler.handleAdminAiSessionsGet({
+    authHeader: `Bearer ${TOK_OPS}`,
+    searchParams: new URLSearchParams("allTeam=1&app=worker"),
+    deps: { fetchImpl: authFetch, env, supabase: sb.client },
+  });
+  assert.equal(rOps.status, 200);
+  assert.equal((rOps.body.sessions as unknown[]).length, 0, "ops_admin must never see worker chats");
+
+  // super_admin querying allTeam=1&app=worker gets worker chat WITH saved memory
+  const rSuperWorkers = await sessionsHandler.handleAdminAiSessionsGet({
+    authHeader: `Bearer ${TOK_SUPER}`,
+    searchParams: new URLSearchParams("allTeam=1&app=worker"),
+    deps: { fetchImpl: authFetch, env, supabase: sb.client },
+  });
+  assert.equal(rSuperWorkers.status, 200);
+  const workerSessions = rSuperWorkers.body.sessions as Array<{
+    id: string;
+    app: string;
+    memorySummary?: string;
+    memory?: { facts: string[]; pinnedNotes?: string[] };
+  }>;
+  assert.equal(workerSessions.length, 1);
+  assert.equal(workerSessions[0]?.app, "worker");
+  assert.ok(workerSessions[0]?.memorySummary?.includes("ARC calendar"));
+  assert.ok(workerSessions[0]?.memory?.pinnedNotes?.includes("Focus on Q4 campaigns"));
+
+  // Save & explicit reset memory via POST /api/ai/admin/sessions
+  const rPostSave = await sessionsHandler.handleAdminAiSessionsPost({
+    authHeader: `Bearer ${TOK_OPS}`,
+    body: {
+      id: "adm_mem_1",
+      title: "Report Memory Test",
+      memory: memChatA,
+      messages: [{ id: "am1", role: "user", content: "Show tasks from 25 شهر 10 لحد 25 شهر 11", createdAt: 2000 }],
+    },
+    deps: { fetchImpl: authFetch, env, supabase: sb.client },
+  });
+  assert.equal(rPostSave.status, 200);
+  const storedAdm = sb.state.tables.ai_chat_sessions.find((r) => r.id === "adm_mem_1");
+  assert.ok(String(storedAdm?.memory_summary || "").includes("2026-10-25"));
+
+  const rPostReset = await sessionsHandler.handleAdminAiSessionsPost({
+    authHeader: `Bearer ${TOK_OPS}`,
+    body: {
+      id: "adm_mem_1",
+      memory: null,
+      messages: [{ id: "am1", role: "user", content: "Show tasks from 25 شهر 10 لحد 25 شهر 11", createdAt: 2000 }],
+    },
+    deps: { fetchImpl: authFetch, env, supabase: sb.client },
+  });
+  assert.equal(rPostReset.status, 200);
+  const storedAfterReset = sb.state.tables.ai_chat_sessions.find((r) => r.id === "adm_mem_1");
+  assert.equal(storedAfterReset?.memory_summary, "");
+
+  // 7c. adminAiHandler inherits activeDateRange from sessionMemory when raw history scrolled past it
+  const aiFirestore = createTrackingFirestore({});
+  const rAiFollowUp = await adminAiHandler.handleAdminAiPost(
+    `Bearer ${TOK_SUPER}`,
+    {
+      message: "طب ك hr و حضور",
+      history: [{ role: "assistant", content: "Sure, let me know what you need." }],
+      sessionMemory: memChatA,
+    },
+    {
+      fetchImpl: authFetch,
+      env: { NEXT_PUBLIC_FIREBASE_API_KEY: "test-key" },
+      firestore: aiFirestore.client,
+      nowMs: Date.parse("2026-12-03T12:00:00.000Z"),
+    },
+  );
+  assert.equal(rAiFollowUp.status, 200);
+  const aiDrafts = (rAiFollowUp.body.drafts as Array<{ type: string; startDate?: string; endDate?: string }>) ?? [];
+  assert.ok(
+    aiDrafts.some(
+      (d) =>
+        d.type === "generate_report" &&
+        d.startDate === "2026-10-25" &&
+        d.endDate === "2026-11-25",
+    ),
+    `Expected generate_report draft to inherit 2026-10-25..2026-11-25 from sessionMemory, got ${JSON.stringify(aiDrafts)}`,
+  );
+
+  // 7d. Static checks: migration DDL & reduced Firestore write intervals
+  const memSql = fs.readFileSync(
+    path.join(rootDir, "supabase/migrations/20261203000002_ai_chat_memory.sql"),
+    "utf8",
+  );
+  assert.ok(memSql.includes("memory_summary") && memSql.includes("memory jsonb"));
+  assert.equal(/\bdrop\b/i.test(memSql), false, "Additive migration must contain zero DROP statements");
+
+  const staffShiftCode = fs.readFileSync(
+    path.join(srcDir, "components/admin/shift/StaffShiftManager.tsx"),
+    "utf8",
+  );
+  assert.ok(staffShiftCode.includes("300_000"), "StaffShiftManager periodic sync must be throttled to 300_000ms");
+  assert.equal(staffShiftCode.includes("}, 60_000);"), false);
+
+  const badgesCode = fs.readFileSync(path.join(srcDir, "lib/admin/useAdminBadges.ts"), "utf8");
+  assert.ok(badgesCode.includes("120_000"), "useAdminBadges reconcile watchdog must run at >= 120_000ms");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failures.length} failed.`);

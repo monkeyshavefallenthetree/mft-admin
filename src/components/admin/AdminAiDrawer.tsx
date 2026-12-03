@@ -43,6 +43,11 @@ import {
   upsertLocalAdminSession,
   type SavedAiChatSession,
 } from "@/lib/admin/aiChatStorage";
+import {
+  buildSessionMemorySignature,
+  extractChatSessionMemory,
+  type ChatSessionMemory,
+} from "@/lib/admin/aiChatMemory";
 import AiReportCard from "@/components/admin/AiReportCard";
 import AiActionCard, {
   executeAgentActionDraft,
@@ -98,10 +103,13 @@ const MAX_PERSISTED_TURNS = 30;
 function isExecutableAgentDraft(d: AdminAiDraft): d is ExecutableAgentDraft {
   return (
     d.type === "update_task" ||
+    d.type === "edit_task_details" ||
     d.type === "create_project" ||
     d.type === "create_workspace_account" ||
     d.type === "assign_project_am" ||
     d.type === "review_exception" ||
+    d.type === "review_reimbursement" ||
+    d.type === "add_payroll_adjustment" ||
     d.type === "review_worker"
   );
 }
@@ -1256,18 +1264,25 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
   const [approvedWorkers, setApprovedWorkers] = useState<AiWorkerOption[]>([]);
   const [executingAllMsgId, setExecutingAllMsgId] = useState<string | null>(null);
 
-  // Saved multi-session archive + Problem review state
+  // Saved multi-session archive, per-chat isolated memory & Problem review state
   const [activeSessionId, setActiveSessionId] = useState<string>(() => createNewSessionId("adm"));
   const [activeSessionCreatedAt, setActiveSessionCreatedAt] = useState<number>(() => Date.now());
   const [savedSessions, setSavedSessions] = useState<SavedAiChatSession[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [historyFilter, setHistoryFilter] = useState<"all" | "flagged">("all");
-  const [historyScope, setHistoryScope] = useState<"mine" | "team">("mine");
+  const [historyScope, setHistoryScope] = useState<"mine" | "workers" | "all">("mine");
   const [historySearch, setHistorySearch] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);
   const [openToolsMsgIds, setOpenToolsMsgIds] = useState<Record<string, boolean>>({});
   const [openFeedbackMsgIds, setOpenFeedbackMsgIds] = useState<Record<string, boolean>>({});
   const [feedbackDraftNotes, setFeedbackDraftNotes] = useState<Record<string, string>>({});
+  const [loadedSessionMemory, setLoadedSessionMemory] = useState<ChatSessionMemory | null>(null);
+  const [sessionPinnedNotes, setSessionPinnedNotes] = useState<string[]>([]);
+  const [memoryOffset, setMemoryOffset] = useState(0);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryNoteInput, setMemoryNoteInput] = useState("");
+  const [inspectingForeignSession, setInspectingForeignSession] = useState<SavedAiChatSession | null>(null);
+  const lastCloudSyncedSigRef = useRef<string>("");
 
   // Voice Assistant state (Egyptian Arabic مصري default + Server AI Voice [Whisper + Gemini] + Neural TTS)
   const [dialect, setDialect] = useState<AdminAiDialect>("ar-EG");
@@ -1315,7 +1330,37 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
 
   const quickPrompts = useMemo(() => quickPromptsFor(role, pathname), [role, pathname]);
 
-  // Persistent Chat Memory (local multi-session archive + Firestore sync)
+  const activeSessionMemory = useMemo<ChatSessionMemory | null>(() => {
+    if (inspectingForeignSession) {
+      if (inspectingForeignSession.memory) return inspectingForeignSession.memory;
+      if (inspectingForeignSession.messages.length > 0) {
+        return extractChatSessionMemory(inspectingForeignSession.messages);
+      }
+      return null;
+    }
+    const baseMemory: ChatSessionMemory = {
+      summary: loadedSessionMemory?.summary || "",
+      facts: loadedSessionMemory?.facts ?? [],
+      pinnedNotes: sessionPinnedNotes,
+      activeTopics: loadedSessionMemory?.activeTopics ?? [],
+      activeDateRange: loadedSessionMemory?.activeDateRange ?? null,
+      updatedAt: loadedSessionMemory?.updatedAt ?? activeSessionCreatedAt,
+    };
+    const slice = messages.slice(memoryOffset);
+    if (slice.length === 0) {
+      return sessionPinnedNotes.length > 0 || loadedSessionMemory ? baseMemory : null;
+    }
+    return extractChatSessionMemory(slice, baseMemory);
+  }, [
+    inspectingForeignSession,
+    loadedSessionMemory,
+    sessionPinnedNotes,
+    activeSessionCreatedAt,
+    messages,
+    memoryOffset,
+  ]);
+
+  // Persistent Chat Memory (local multi-session archive + Supabase sync)
   useEffect(() => {
     if (!open) return;
     const uid = auth.currentUser?.uid;
@@ -1327,9 +1372,15 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     setSavedSessions(localSessions);
     if (localSessions.length > 0 && messages.length === 0) {
       const latest = localSessions[0];
+      const latestMsgs = (latest.messages as UiMessage[]).slice(-MAX_PERSISTED_TURNS);
+      const lastM = latestMsgs[latestMsgs.length - 1];
+      lastCloudSyncedSigRef.current = `${latest.id}|${latestMsgs.length}|${lastM?.id ?? ""}|${lastM?.feedback ?? ""}|${lastM?.feedbackNote ?? ""}|${buildSessionMemorySignature(latest.memory)}`;
       setActiveSessionId(latest.id);
       setActiveSessionCreatedAt(latest.createdAt || Date.now());
-      setMessages((latest.messages as UiMessage[]).slice(-MAX_PERSISTED_TURNS));
+      setLoadedSessionMemory(latest.memory ?? null);
+      setSessionPinnedNotes(latest.memory?.pinnedNotes ?? []);
+      setMemoryOffset(0);
+      setMessages(latestMsgs);
     }
 
     // Hydrate cloud archive asynchronously so sessions follow the admin across devices
@@ -1350,8 +1401,9 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     })();
   }, [open, role, messages.length]);
 
-  // Auto-save active session locally + sync to Firestore (debounced) whenever messages change
+  // Auto-save active OWN session locally + sync to Supabase ONLY when dirty (never overwrites inspected worker sessions!)
   useEffect(() => {
+    if (inspectingForeignSession) return;
     const uid = auth.currentUser?.uid;
     const key = getStorageKey(uid, role);
     if (!uid || !key || loadedStorageKeyRef.current !== key) return;
@@ -1363,6 +1415,18 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
       const trimmed = messages.slice(-MAX_PERSISTED_TURNS);
       localStorage.setItem(key, JSON.stringify(trimmed));
 
+      const existingMemBase: ChatSessionMemory | null =
+        loadedSessionMemory || sessionPinnedNotes.length > 0
+          ? {
+              summary: loadedSessionMemory?.summary || "",
+              facts: loadedSessionMemory?.facts ?? [],
+              pinnedNotes: sessionPinnedNotes,
+              activeTopics: loadedSessionMemory?.activeTopics ?? [],
+              activeDateRange: loadedSessionMemory?.activeDateRange ?? null,
+              updatedAt: loadedSessionMemory?.updatedAt ?? activeSessionCreatedAt,
+            }
+          : null;
+
       const sessionObj = buildSavedSessionObject({
         id: activeSessionId,
         ownerUid: uid,
@@ -1370,6 +1434,8 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         ownerName: auth.currentUser?.displayName ?? undefined,
         role,
         createdAt: activeSessionCreatedAt,
+        existingMemory: existingMemBase,
+        memoryOverride: activeSessionMemory,
         messages: trimmed.map((m) => ({
           id: m.id,
           role: m.role,
@@ -1401,14 +1467,30 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
       });
 
+      const lastM = trimmed[trimmed.length - 1];
+      const nextSig = `${activeSessionId}|${trimmed.length}|${lastM?.id ?? ""}|${lastM?.feedback ?? ""}|${lastM?.feedbackNote ?? ""}|${buildSessionMemorySignature(sessionObj.memory)}`;
+      if (nextSig === lastCloudSyncedSigRef.current) {
+        return;
+      }
+
       const timer = window.setTimeout(() => {
+        lastCloudSyncedSigRef.current = nextSig;
         void saveAdminAiSessionToCloud(sessionObj);
-      }, 600);
+      }, 650);
       return () => window.clearTimeout(timer);
     } catch {
       /* ignore quota errors */
     }
-  }, [messages, role, activeSessionId, activeSessionCreatedAt]);
+  }, [
+    inspectingForeignSession,
+    messages,
+    role,
+    activeSessionId,
+    activeSessionCreatedAt,
+    loadedSessionMemory,
+    sessionPinnedNotes,
+    activeSessionMemory,
+  ]);
 
   // Dynamic domain prompt hints (all project & approved team names + roles) for high-accuracy Gemini/Whisper STT
   const voiceHints = useMemo(() => {
@@ -1757,6 +1839,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         return;
       }
 
+      if (inspectingForeignSession) return;
       const res = await fetch("/api/ai/admin", {
         method: "POST",
         headers: {
@@ -1769,6 +1852,8 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           pathname,
           dialect,
           voiceMode: fromVoice || handsFree,
+          sessionId: activeSessionId,
+          ...(activeSessionMemory ? { sessionMemory: activeSessionMemory } : {}),
         }),
       });
 
@@ -2051,11 +2136,20 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
 
   const handleStartNewChat = () => {
     stopAllVoiceActivity();
+    lastCloudSyncedSigRef.current = "";
+    setInspectingForeignSession(null);
+    setLoadedSessionMemory(null);
+    setSessionPinnedNotes([]);
+    setMemoryOffset(0);
+    setMemoryNoteInput("");
+    setMemoryOpen(false);
     setMessages([]);
     setActiveSessionId(createNewSessionId("adm"));
     setActiveSessionCreatedAt(Date.now());
     setOpenToolsMsgIds({});
     setOpenFeedbackMsgIds({});
+    setShowHistory(false);
+    setShowSetup(false);
     const key = getStorageKey(auth.currentUser?.uid, role);
     if (key) {
       try {
@@ -2068,24 +2162,64 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
 
   const handleLoadSavedSession = (session: SavedAiChatSession) => {
     stopAllVoiceActivity();
+    const uid = auth.currentUser?.uid ?? "";
+    const isForeign = Boolean(session.ownerUid && uid && session.ownerUid !== uid);
+    const sliced = (session.messages as UiMessage[]).slice(-MAX_PERSISTED_TURNS);
+    const lastM = sliced[sliced.length - 1];
+    lastCloudSyncedSigRef.current = `${session.id}|${sliced.length}|${lastM?.id ?? ""}|${lastM?.feedback ?? ""}|${lastM?.feedbackNote ?? ""}|${buildSessionMemorySignature(session.memory)}`;
+
+    setInspectingForeignSession(isForeign ? session : null);
     setActiveSessionId(session.id);
     setActiveSessionCreatedAt(session.createdAt || Date.now());
-    setMessages((session.messages as UiMessage[]).slice(-MAX_PERSISTED_TURNS));
+    setLoadedSessionMemory(session.memory ?? null);
+    setSessionPinnedNotes(session.memory?.pinnedNotes ?? []);
+    setMemoryOffset(0);
+    setMemoryOpen(isForeign);
+    setMessages(sliced);
     setShowHistory(false);
     setShowSetup(false);
   };
 
-  const handleRefreshHistory = async (nextScope: "mine" | "team" = historyScope) => {
+  const handleAddMemoryNote = () => {
+    const clean = memoryNoteInput.replace(/\s+/g, " ").trim().slice(0, 180);
+    if (!clean || inspectingForeignSession) return;
+    setSessionPinnedNotes((prev) => {
+      const exists = prev.some((n) => n.toLowerCase() === clean.toLowerCase());
+      if (exists) return prev;
+      return [clean, ...prev].slice(0, 8);
+    });
+    setMemoryNoteInput("");
+    toast.success("Pinned to this chat's memory");
+  };
+
+  const handleRemovePinnedMemoryNote = (idx: number) => {
+    if (inspectingForeignSession) return;
+    setSessionPinnedNotes((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleClearSessionMemory = () => {
+    if (inspectingForeignSession) return;
+    setLoadedSessionMemory(null);
+    setSessionPinnedNotes([]);
+    setMemoryOffset(messages.length);
+    toast.success("Memory cleared for this chat");
+  };
+
+  const handleRefreshHistory = async (nextScope: "mine" | "workers" | "all" = historyScope) => {
     const uid = auth.currentUser?.uid;
     if (!uid) return;
     setHistoryLoading(true);
     try {
       const localList = loadLocalAdminSessions(uid, role);
+      const isSuper = role === "super_admin";
       const cloudList = await listAdminAiSessionsFromCloud(uid, {
-        allTeam: role === "super_admin" && nextScope === "team",
+        allTeam: isSuper && nextScope !== "mine",
+        appFilter: isSuper && nextScope === "workers" ? "worker" : "all",
       });
       const mergedMap = new Map<string, SavedAiChatSession>();
-      for (const s of localList) mergedMap.set(s.id, s);
+      if (nextScope !== "workers") {
+        for (const s of localList) mergedMap.set(s.id, s);
+      }
       for (const s of cloudList) {
         const existing = mergedMap.get(s.id);
         if (!existing || s.updatedAt > existing.updatedAt) {
@@ -2282,16 +2416,14 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
             >
               🕘 History{savedSessions.length > 0 ? ` (${savedSessions.length})` : ""}
             </button>
-            {messages.length > 0 && (
-              <button
-                type="button"
-                onClick={handleStartNewChat}
-                className="rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/10 hover:text-white cursor-pointer"
-                title="Save current chat to History & start a fresh conversation"
-              >
-                + New
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleStartNewChat}
+              className="rounded-lg bg-red-600/90 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-500 cursor-pointer"
+              title="Start a brand-new isolated chat with fresh memory"
+            >
+              + New Chat
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -2382,21 +2514,31 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                   {historyFilter === "flagged" ? "⚠ Flagged Only" : "Filter: All"}
                 </button>
                 {role === "super_admin" && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = historyScope === "mine" ? "team" : "mine";
-                      setHistoryScope(next);
-                      void handleRefreshHistory(next);
-                    }}
-                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
-                      historyScope === "team"
-                        ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300"
-                        : "bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
-                    }`}
-                  >
-                    {historyScope === "team" ? "All Team" : "My Chats"}
-                  </button>
+                  <div className="inline-flex items-center rounded-md border border-zinc-200 bg-white p-0.5 dark:border-zinc-700 dark:bg-zinc-950">
+                    {(
+                      [
+                        { id: "mine", label: "My Chats" },
+                        { id: "workers", label: "Workers" },
+                        { id: "all", label: "All Team" },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setHistoryScope(tab.id);
+                          void handleRefreshHistory(tab.id);
+                        }}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+                          historyScope === tab.id
+                            ? "bg-indigo-600 text-white"
+                            : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
               <div className="flex items-center gap-2">
@@ -2438,11 +2580,18 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                     if (historyScope === "mine" && s.ownerUid !== (auth.currentUser?.uid ?? "")) {
                       return false;
                     }
+                    if (historyScope === "workers" && s.app !== "worker") {
+                      return false;
+                    }
                     if (historyFilter === "flagged" && (s.flaggedCount ?? 0) === 0) return false;
                     if (!q) return true;
                     const hay = [
                       s.title,
+                      s.ownerName ?? "",
                       s.ownerEmail ?? "",
+                      s.memorySummary ?? "",
+                      ...(s.memory?.facts ?? []),
+                      ...(s.memory?.pinnedNotes ?? []),
                       ...s.messages.map((m) => `${m.content} ${m.feedbackNote ?? ""}`),
                     ]
                       .join(" ")
@@ -2455,13 +2604,18 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                       <p className="py-2 text-center text-[11px] text-zinc-500">
                         {historyFilter === "flagged"
                           ? "No flagged issues recorded yet."
-                          : "No matching saved chats."}
+                          : historyScope === "workers"
+                            ? "No worker chats found yet."
+                            : "No matching saved chats."}
                       </p>
                     );
                   }
 
                   return filtered.map((s) => {
                     const isCurrent = s.id === activeSessionId;
+                    const memFactCount =
+                      (s.memory?.facts?.length ?? 0) + (s.memory?.pinnedNotes?.length ?? 0);
+                    const memSnippet = s.memorySummary || s.memory?.summary || "";
                     return (
                       <div
                         key={s.id}
@@ -2477,9 +2631,23 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                           className="min-w-0 flex-1 text-left cursor-pointer"
                         >
                           <div className="flex items-center gap-1.5">
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.2 font-code text-[9px] font-bold uppercase ${
+                                s.app === "worker"
+                                  ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
+                                  : "bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300"
+                              }`}
+                            >
+                              {s.app === "worker" ? "Worker" : "Admin"}
+                            </span>
                             <span className="truncate font-semibold text-zinc-900 dark:text-zinc-100">
                               {s.title}
                             </span>
+                            {memFactCount > 0 && (
+                              <span className="shrink-0 rounded-full bg-violet-100 px-1.5 py-0.2 font-code text-[9px] font-semibold text-violet-800 dark:bg-violet-900/40 dark:text-violet-300">
+                                🧠 {memFactCount}
+                              </span>
+                            )}
                             {(s.flaggedCount ?? 0) > 0 && (
                               <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.2 font-code text-[9px] font-bold text-amber-800">
                                 ⚠ {s.flaggedCount}
@@ -2488,8 +2656,17 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                           </div>
                           <p className="mt-0.5 truncate text-[10px] text-zinc-500">
                             {new Date(s.updatedAt).toLocaleString()} · {s.messageCount} msgs
-                            {s.ownerEmail && s.ownerUid !== auth.currentUser?.uid ? ` · ${s.ownerEmail}` : ""}
+                            {s.ownerName
+                              ? ` · ${s.ownerName}${s.ownerEmail ? ` (${s.ownerEmail})` : ""}`
+                              : s.ownerEmail
+                                ? ` · ${s.ownerEmail}`
+                                : ""}
                           </p>
+                          {memSnippet && (
+                            <p className="mt-0.5 truncate text-[10px] text-violet-700 dark:text-violet-300">
+                              🧠 {memSnippet}
+                            </p>
+                          )}
                         </button>
                         {(s.ownerUid === auth.currentUser?.uid || role === "super_admin") && (
                           <button
@@ -2507,6 +2684,149 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                 })()
               )}
             </div>
+          </div>
+        )}
+
+        {/* Read-Only Audit Banner (when Super Admin inspects another user's or worker's chat) */}
+        {inspectingForeignSession && (
+          <div className="flex items-center justify-between gap-2 border-b border-amber-300/80 bg-amber-50 px-4 py-2 text-xs text-amber-950 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-100">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="rounded bg-amber-200 px-1.5 py-0.5 font-code text-[9px] font-bold uppercase text-amber-900 dark:bg-amber-800 dark:text-amber-100">
+                  {inspectingForeignSession.app === "worker" ? "Worker Chat" : "Team Chat"}
+                </span>
+                <span className="truncate font-semibold">
+                  {inspectingForeignSession.ownerName || inspectingForeignSession.ownerEmail || inspectingForeignSession.ownerUid}
+                </span>
+              </div>
+              <p className="truncate text-[10px] opacity-80">
+                Read-Only Audit Preview · View transcript & saved chat memory
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleStartNewChat}
+              className="shrink-0 rounded-lg bg-zinc-900 px-2.5 py-1 text-[10.5px] font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 cursor-pointer"
+            >
+              + New Chat
+            </button>
+          </div>
+        )}
+
+        {/* Per-Chat Isolated Memory Bar */}
+        {!showHistory && (
+          <div className="border-b border-zinc-200/80 bg-zinc-50/70 px-4 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setMemoryOpen((v) => !v)}
+                className="flex min-w-0 items-center gap-1.5 text-left text-[11px] font-semibold text-zinc-700 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white cursor-pointer"
+              >
+                <span>🧠 Chat Memory</span>
+                <span className="rounded-full bg-violet-100 px-1.5 py-0.2 font-code text-[9.5px] font-bold text-violet-800 dark:bg-violet-900/50 dark:text-violet-300">
+                  {(activeSessionMemory?.facts.length ?? 0) +
+                    (activeSessionMemory?.pinnedNotes?.length ?? 0)}
+                </span>
+                {activeSessionMemory?.activeDateRange && (
+                  <span className="truncate rounded bg-sky-100 px-1.5 py-0.2 font-code text-[9px] font-semibold text-sky-800 dark:bg-sky-900/40 dark:text-sky-300">
+                    {activeSessionMemory.activeDateRange.fromDate} → {activeSessionMemory.activeDateRange.toDate}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMemoryOpen((v) => !v)}
+                className="text-[10.5px] font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+              >
+                {memoryOpen ? "Hide" : "Inspect"}
+              </button>
+            </div>
+            {memoryOpen && (
+              <div className="mt-2 space-y-2 border-t border-zinc-200/70 pt-2 dark:border-zinc-800">
+                <p className="text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                  {activeSessionMemory?.summary
+                    ? activeSessionMemory.summary
+                    : "Isolated memory for this chat only. Ask questions or pin a note below to keep it active throughout this chat."}
+                </p>
+                {activeSessionMemory?.pinnedNotes && activeSessionMemory.pinnedNotes.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="font-code text-[9.5px] font-semibold uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                      Pinned Notes
+                    </p>
+                    {activeSessionMemory.pinnedNotes.map((note, idx) => (
+                      <div
+                        key={`pin-${idx}`}
+                        className="flex items-center justify-between gap-2 rounded-md border border-violet-200/80 bg-violet-50/70 px-2 py-1 text-[10.5px] text-violet-950 dark:border-violet-800/60 dark:bg-violet-950/30 dark:text-violet-200"
+                      >
+                        <span className="min-w-0 break-words">{note}</span>
+                        {!inspectingForeignSession && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePinnedMemoryNote(idx)}
+                            className="shrink-0 text-[11px] font-bold text-violet-500 hover:text-red-600 cursor-pointer"
+                            title="Remove pinned note"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {activeSessionMemory?.facts && activeSessionMemory.facts.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="font-code text-[9.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Remembered Context
+                    </p>
+                    <ul className="max-h-24 space-y-1 overflow-y-auto pr-1 text-[10.5px] text-zinc-700 dark:text-zinc-300">
+                      {activeSessionMemory.facts.map((fact, idx) => (
+                        <li
+                          key={`fact-${idx}`}
+                          className="rounded border border-zinc-200/70 bg-white px-2 py-1 dark:border-zinc-800 dark:bg-zinc-950"
+                        >
+                          {fact}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {!inspectingForeignSession && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={memoryNoteInput}
+                      onChange={(e) => setMemoryNoteInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddMemoryNote();
+                        }
+                      }}
+                      maxLength={180}
+                      placeholder="Remember a preference or fact for this chat…"
+                      className="flex-1 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[10.5px] text-zinc-800 placeholder:text-zinc-400 focus:border-violet-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+                    />
+                    <button
+                      type="button"
+                      disabled={!memoryNoteInput.trim()}
+                      onClick={handleAddMemoryNote}
+                      className="rounded-md bg-violet-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-violet-700 disabled:opacity-40 cursor-pointer"
+                    >
+                      Save
+                    </button>
+                    {activeSessionMemory && (
+                      <button
+                        type="button"
+                        onClick={handleClearSessionMemory}
+                        className="rounded-md border border-zinc-300 px-2 py-1 text-[10px] font-semibold text-zinc-600 hover:border-red-300 hover:text-red-600 dark:border-zinc-700 dark:text-zinc-300 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -2882,7 +3202,27 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           )}
         </div>
 
-        {/* Voice Assistant Toolbar + Input Composer */}
+        {/* Voice Assistant Toolbar + Input Composer (hidden during read-only worker audit inspection) */}
+        {inspectingForeignSession ? (
+          <div className="border-t border-zinc-200/80 bg-zinc-50 px-4 py-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/90">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                Read-only inspection of{" "}
+                <strong className="text-zinc-900 dark:text-zinc-100">
+                  {inspectingForeignSession.ownerName || inspectingForeignSession.ownerEmail || "team member"}
+                </strong>
+                &apos;s chat.
+              </p>
+              <button
+                type="button"
+                onClick={handleStartNewChat}
+                className="shrink-0 rounded-lg bg-red-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-red-700 cursor-pointer"
+              >
+                + Start My Own Chat
+              </button>
+            </div>
+          </div>
+        ) : (
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -3106,6 +3446,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
             <span>Role-scoped · Confirmed writes only</span>
           </p>
         </form>
+        )}
       </aside>
     </div>
   );

@@ -17,6 +17,11 @@ import type {
   AdminAiToolCallDiagnostic,
 } from "@/lib/admin/adminAiTypes";
 import type { AdminRole } from "@/lib/admin/nav";
+import {
+  extractChatSessionMemory,
+  sanitizeChatSessionMemory,
+  type ChatSessionMemory,
+} from "@/lib/admin/aiChatMemory";
 
 export const AI_CHAT_SESSIONS_COLLECTION = "aiChatSessions";
 const MAX_LOCAL_SESSIONS = 40;
@@ -56,6 +61,8 @@ export interface SavedAiChatSession {
   messageCount: number;
   flaggedCount: number;
   lastPreview: string;
+  memorySummary?: string;
+  memory?: ChatSessionMemory | null;
   messages: SavedAiChatMessage[];
 }
 
@@ -104,6 +111,8 @@ export function buildSavedSessionObject(params: {
   ownerName?: string;
   role: AdminRole;
   createdAt?: number;
+  existingMemory?: ChatSessionMemory | null;
+  memoryOverride?: ChatSessionMemory | null;
   messages: SavedAiChatMessage[];
 }): SavedAiChatSession {
   const trimmedMessages = params.messages.slice(-MAX_MESSAGES_PER_SESSION);
@@ -114,6 +123,10 @@ export function buildSavedSessionObject(params: {
   const lastPreview = lastMsg
     ? lastMsg.content.replace(/\s+/g, " ").trim().slice(0, 120)
     : "";
+  const memory =
+    params.memoryOverride !== undefined
+      ? params.memoryOverride
+      : extractChatSessionMemory(trimmedMessages, params.existingMemory);
 
   return stripUndefinedDeep({
     id: params.id,
@@ -128,6 +141,8 @@ export function buildSavedSessionObject(params: {
     messageCount: trimmedMessages.length,
     flaggedCount,
     lastPreview,
+    memorySummary: memory?.summary ?? "",
+    memory: memory ?? null,
     messages: trimmedMessages,
   });
 }
@@ -249,7 +264,7 @@ export async function saveAdminAiSessionToCloud(session: SavedAiChatSession): Pr
 
 export async function listAdminAiSessionsFromCloud(
   ownerUid: string,
-  opts?: { allTeam?: boolean; q?: string; flaggedOnly?: boolean },
+  opts?: { allTeam?: boolean; appFilter?: "all" | "admin" | "worker"; q?: string; flaggedOnly?: boolean },
 ): Promise<SavedAiChatSession[]> {
   if (!ownerUid) return [];
 
@@ -259,6 +274,7 @@ export async function listAdminAiSessionsFromCloud(
       if (token) {
         const sp = new URLSearchParams();
         if (opts?.allTeam) sp.set("allTeam", "1");
+        if (opts?.appFilter && opts.appFilter !== "all") sp.set("app", opts.appFilter);
         if (opts?.flaggedOnly) sp.set("flaggedOnly", "1");
         if (opts?.q?.trim()) sp.set("q", opts.q.trim());
         const qs = sp.toString();
@@ -299,6 +315,11 @@ export async function listAdminAiSessionsFromCloud(
     snap.forEach((d) => {
       const data = d.data() as Partial<SavedAiChatSession>;
       if (!data || !Array.isArray(data.messages)) return;
+      const mem = sanitizeChatSessionMemory(data.memory);
+      const memSummary =
+        typeof data.memorySummary === "string" && data.memorySummary.trim()
+          ? data.memorySummary.trim()
+          : mem?.summary;
       items.push({
         id: d.id,
         app: data.app === "worker" ? "worker" : "admin",
@@ -312,6 +333,8 @@ export async function listAdminAiSessionsFromCloud(
         messageCount: Number(data.messageCount ?? data.messages.length),
         flaggedCount: Number(data.flaggedCount ?? 0),
         lastPreview: String(data.lastPreview ?? ""),
+        ...(memSummary ? { memorySummary: memSummary } : {}),
+        ...(mem ? { memory: mem } : {}),
         messages: data.messages as SavedAiChatMessage[],
       });
     });

@@ -191,3 +191,80 @@ export async function queryClientVaultIndex(opts: {
     return { configured: true, rows: null };
   }
 }
+
+export interface ActivityLogSearchRow {
+  id: string;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  label: string;
+  detail: string | null;
+  actor_email: string;
+  actor_uid: string | null;
+  actor_role: string | null;
+  created_at: string;
+}
+
+/**
+ * Queries `public.activity_logs` for Super Admin AI audit investigations (0 Firestore reads on hit).
+ */
+export async function queryActivityLogsFromSupabase(opts: {
+  q?: string;
+  entityType?: string;
+  action?: string;
+  actorEmail?: string;
+  fromIso?: string;
+  toIso?: string;
+  limit?: number;
+  supabase?: SupabaseClient | null;
+  env?: SupabaseServerEnv;
+  fetchImpl?: typeof fetch;
+} = {}): Promise<{ configured: boolean; source: "supabase" | "fallback"; rows: ActivityLogSearchRow[] }> {
+  const sb = getSupabaseServerClient({
+    env: opts.env,
+    fetchImpl: opts.fetchImpl,
+    clientOverride: opts.supabase,
+  });
+  if (!sb) {
+    return { configured: false, source: "fallback", rows: [] };
+  }
+
+  try {
+    let q = sb
+      .from("activity_logs")
+      .select("id, action, entity_type, entity_id, label, detail, actor_email, actor_uid, actor_role, created_at");
+
+    const entityType = opts.entityType?.trim();
+    if (entityType && entityType !== "all") q = q.eq("entity_type", entityType);
+
+    const action = opts.action?.trim();
+    if (action && action !== "all") q = q.eq("action", action);
+
+    const actorEmail = opts.actorEmail?.trim().toLowerCase();
+    if (actorEmail) q = q.eq("actor_email", actorEmail);
+
+    if (opts.fromIso) q = q.gte("created_at", opts.fromIso);
+
+    const rawQ = opts.q?.trim();
+    if (rawQ) {
+      const safe = sanitizeIlikeQuery(rawQ);
+      if (safe) {
+        q = q.or(`label.ilike.%${safe}%,detail.ilike.%${safe}%,actor_email.ilike.%${safe}%`);
+      }
+    }
+
+    const maxRows = Math.min(100, Math.max(1, Math.round(opts.limit ?? 40)));
+    const { data, error } = await q.order("created_at", { ascending: false }).limit(maxRows);
+    if (error || !Array.isArray(data)) {
+      return { configured: true, source: "fallback", rows: [] };
+    }
+
+    let rows = data as ActivityLogSearchRow[];
+    if (opts.toIso) {
+      rows = rows.filter((r) => !r.created_at || r.created_at <= opts.toIso!);
+    }
+    return { configured: true, source: "supabase", rows };
+  } catch {
+    return { configured: true, source: "fallback", rows: [] };
+  }
+}

@@ -116,7 +116,10 @@ export type AdminAiReportType =
   | "payroll"
   | "exceptions_reimbursements"
   | "projects_tasks"
-  | "am_workload";
+  | "am_workload"
+  | "executive_overview"
+  | "worker_scorecard"
+  | "client_leads_portals";
 
 export type AdminAiReportPeriod = "today" | "week" | "cycle" | "month" | "all";
 
@@ -148,6 +151,44 @@ export interface AdminAiHrNoticeDraft {
   language: "ar" | "en";
 }
 
+export interface AdminAiReviewReimbursementDraft {
+  type: "review_reimbursement";
+  reimbursementId: string;
+  decision: "approve_quote" | "approve_final" | "reject";
+  workerId?: string;
+  workerName?: string;
+  reimbursementType?: "outdoor" | "purchase";
+  stage?: string;
+  amount?: number;
+  payoutMethod?: "payroll" | "instant_transfer";
+  purpose?: string;
+  note?: string;
+}
+
+export interface AdminAiEditTaskDetailsDraft {
+  type: "edit_task_details";
+  taskId: string;
+  taskTitle?: string;
+  dueDate?: string;
+  priority?: "low" | "medium" | "high" | "urgent";
+  description?: string;
+  appendBriefItems?: Array<{ title: string; link?: string; description?: string }>;
+  sherifEditNote?: string;
+  sherifEditFileName?: string;
+  sherifEditFileLink?: string;
+  comment?: string;
+}
+
+export interface AdminAiAddPayrollAdjustmentDraft {
+  type: "add_payroll_adjustment";
+  workerId: string;
+  workerName?: string;
+  adjustmentType: "bonus" | "deduction" | "advance" | "allowance";
+  amount: number;
+  date?: string;
+  reason: string;
+}
+
 export type AdminAiDraft =
   | AdminAiCreateTaskDraft
   | AdminAiUpdateTaskDraft
@@ -159,7 +200,10 @@ export type AdminAiDraft =
   | AdminAiSendHrAlertDraft
   | AdminAiGenerateReportDraft
   | AdminAiClientReplyDraft
-  | AdminAiHrNoticeDraft;
+  | AdminAiHrNoticeDraft
+  | AdminAiReviewReimbursementDraft
+  | AdminAiEditTaskDetailsDraft
+  | AdminAiAddPayrollAdjustmentDraft;
 
 export interface AdminAiProviderInfo {
   id: "custom" | "opencode" | "groq" | "gemini" | "openrouter";

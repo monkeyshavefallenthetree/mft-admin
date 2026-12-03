@@ -1,12 +1,12 @@
 /**
- * Automated 2-Hour "Review by Sherif" Task Reminder Engine.
+ * Automated 15-Minute "Review by Sherif" Task Reminder Engine.
  *
  * Scans tasks currently in `status == "pending-approval"` (single equality query,
  * zero composite indexes required) and sends idempotent bell + Web Push reminders
- * to Sherif (`super_admin`) every 2 hours until reviewed.
+ * to Sherif (`super_admin`) every 15 minutes until reviewed.
  *
  * Invoked unconditionally from `/api/cron/reconcile-shifts` (both Vercel Cron and
- * the 60s Admin Dashboard watchdog), NEVER gated behind `activeSessions.length > 0`.
+ * the Admin Dashboard watchdog), NEVER gated behind `activeSessions.length > 0`.
  */
 
 import { toMillisSafe, type ShiftDateLike } from "@/lib/admin/shiftLifecycle";
@@ -19,13 +19,22 @@ import {
   type WebPushPayload,
 } from "@/lib/server/pushTransport";
 
-export const SHERIF_REVIEW_REMINDER_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
-export const SHERIF_REVIEW_REMINDER_MIN_GAP_MS = 115 * 60 * 1000; // 115 min anti-skew guard
+export const SHERIF_REVIEW_REMINDER_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+export const SHERIF_REVIEW_REMINDER_MIN_GAP_MS = 14 * 60 * 1000; // 14 min anti-skew guard
+
+export function formatSherifWaitingLabel(elapsedMs: number): string {
+  const totalMinutes = Math.max(15, Math.floor(elapsedMs / 60_000));
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const remMins = totalMinutes % 60;
+  return remMins === 0 ? `${hours}h` : `${hours}h ${remMins}m`;
+}
 
 export interface SherifTaskReminderDetail {
   taskId: string;
   taskTitle: string;
   slot: number;
+  minutesWaiting: number;
   hoursWaiting: number;
   dedupeId: string;
   notified: boolean;
@@ -198,7 +207,9 @@ export async function reconcileSherifTaskReminders(
       toMillisSafe(t.submittedForEditAt as ShiftDateLike) ??
       reviewSinceMs;
     const finishedAtIso = finishedMs ? new Date(finishedMs).toISOString() : null;
-    const hoursWaiting = Math.max(2, Math.floor(elapsedMs / 3_600_000));
+    const minutesWaiting = Math.max(15, Math.floor(elapsedMs / 60_000));
+    const hoursWaiting = Number((minutesWaiting / 60).toFixed(2));
+    const waitingLabel = formatSherifWaitingLabel(elapsedMs);
     const href = `/admin/tasks?task=${encodeURIComponent(taskDoc.id)}`;
 
     const metaBits = [
@@ -207,7 +218,7 @@ export async function reconcileSherifTaskReminders(
       workerNames.length > 0 ? `Team: ${workerNames.join(", ")}` : "",
     ].filter(Boolean);
 
-    const title = `⏰ Review by Sherif (${hoursWaiting}h waiting): ${taskTitle}`;
+    const title = `⏰ Review by Sherif (${waitingLabel} waiting): ${taskTitle}`;
     const body = `${metaBits.length > 0 ? `${metaBits.join(" · ")} — ` : ""}Waiting for Sherif's final approval. Tap to open task.`;
 
     try {
@@ -250,6 +261,7 @@ export async function reconcileSherifTaskReminders(
         taskId: taskDoc.id,
         taskTitle,
         slot,
+        minutesWaiting,
         hoursWaiting,
         dedupeId,
         notified: true,

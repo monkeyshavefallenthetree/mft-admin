@@ -4,6 +4,10 @@
  * can exercise the full request lifecycle (auth, rate limit, role isolation, fallback, sanitization).
  */
 
+import {
+  formatChatMemoryForPrompt,
+  sanitizeChatSessionMemory,
+} from "@/lib/admin/aiChatMemory";
 import type {
   AdminAiChatResponse,
   AdminAiDialect,
@@ -29,6 +33,7 @@ import {
 import {
   buildAdminSystemPrompt,
   parseAgentDraftsFromPrompt,
+  resolveConversationContextCarryover,
   runAdminAiLocal,
   sanitizeAdminAiActions,
   sanitizeAdminAiDrafts,
@@ -37,6 +42,19 @@ import {
   createFirestoreRestClient,
   type ServerFirestoreClient,
 } from "@/lib/server/firestoreRest";
+
+function detectDeepAnalyticalQuery(message: string): boolean {
+  const clean = message.trim();
+  if (clean.length >= 110) return true;
+  return (
+    /\b(executive|comprehensive|compare|comparison|audit|full\s*report|combined|scorecard|activity\s*log|client\s*portal|leads?|submissions?|both|everything|all\s*departments)\b/i.test(
+      clean,
+    ) ||
+    /(تقرير\s*شامل|ملخص\s*تنفيذي|تقرير\s*متكامل|تقرير\s*عام|قارن|مقارنة|تحليل|كل\s*حاجة|الكل|مين\s*عدل|مين\s*غير|سجل\s*النشاط|بورتال|ليدز|طلبات\s*العملاء|تقييم\s*موظف)/.test(
+      clean,
+    )
+  );
+}
 
 const MAX_MESSAGE_CHARS = 2_000;
 const MAX_HISTORY_TURNS = 12;
@@ -216,8 +234,33 @@ export async function handleAdminAiPost(
     fetchImpl: deps.fetchImpl,
   });
 
+  const carryover = resolveConversationContextCarryover(message, history, ctx.todayCairoYmd);
+  const sessionMemory = sanitizeChatSessionMemory(bodyObj.sessionMemory);
+  const sessionMemoryBlock = formatChatMemoryForPrompt(sessionMemory);
+  const effectiveInheritedRange =
+    carryover.inheritedDateRange ??
+    (sessionMemory?.activeDateRange
+      ? {
+          fromDate: sessionMemory.activeDateRange.fromDate,
+          toDate: sessionMemory.activeDateRange.toDate,
+          label:
+            sessionMemory.activeDateRange.label ||
+            `${sessionMemory.activeDateRange.fromDate} → ${sessionMemory.activeDateRange.toDate}`,
+        }
+      : null);
+
+  const activeContextHint =
+    !carryover.currentDateRange && effectiveInheritedRange
+      ? `Inherited active date window from recent turn: ${effectiveInheritedRange.fromDate} → ${effectiveInheritedRange.toDate} (${effectiveInheritedRange.label}). Treat short follow-up questions about HR, attendance, payroll, tasks, or workload as scoped to THIS exact date range (call get_hr_and_payroll_summary with scope="period_attendance" or "period_payroll" and fromDate="${effectiveInheritedRange.fromDate}", toDate="${effectiveInheritedRange.toDate}", or search_tasks with that window, AND include startDate="${effectiveInheritedRange.fromDate}" and endDate="${effectiveInheritedRange.toDate}" on any generate_report draft).`
+      : undefined;
+
   const serializedContext = serializeAdminContext(ctx, 7_200);
-  const systemPrompt = buildAdminSystemPrompt(authRes.role, serializedContext, { dialect, voiceMode });
+  const systemPrompt = buildAdminSystemPrompt(authRes.role, serializedContext, {
+    dialect,
+    voiceMode,
+    activeContextHint,
+    sessionMemoryBlock: sessionMemoryBlock || undefined,
+  });
 
   const providers = getConfiguredAiProviders(deps.env);
   const anyExternalConfigured = providers.some((p) => p.configured);
@@ -232,15 +275,28 @@ export async function handleAdminAiPost(
     return baseExecuteTool(name, args);
   };
 
+  const memoryFallbackHistory: AdminAiHistoryTurn[] =
+    !carryover.inheritedDateRange && sessionMemory?.activeDateRange
+      ? [
+          {
+            role: "user",
+            content: `${sessionMemory.activeDateRange.fromDate} → ${sessionMemory.activeDateRange.toDate}`,
+          },
+          ...history,
+        ]
+      : history;
+
+  const isDeepQuery = detectDeepAnalyticalQuery(message);
   const gatewayRes = await callAiGatewayWithTools(
     {
       systemPrompt,
       messages: [...history, { role: "user", content: message }],
       tools,
       executeTool,
-      maxToolRounds: 3,
-      maxTokens: 2_048,
+      maxToolRounds: isDeepQuery ? 5 : 4,
+      maxTokens: isDeepQuery ? 3_072 : 2_048,
       temperature: 0.25,
+      reasoningTier: isDeepQuery ? "deep" : "standard",
     },
     {
       fetchImpl: deps.fetchImpl,
@@ -251,13 +307,20 @@ export async function handleAdminAiPost(
   if (gatewayRes.ok && gatewayRes.text) {
     const { cleanReply, parsed } = extractMftActionsBlock(gatewayRes.text);
     let sanitizedActions = sanitizeAdminAiActions(parsed?.actions, authRes.role);
-    let sanitizedDrafts = sanitizeAdminAiDrafts(parsed?.drafts, parsed?.draft, authRes.role, ctx, message);
+    let sanitizedDrafts = sanitizeAdminAiDrafts(
+      parsed?.drafts,
+      parsed?.draft,
+      authRes.role,
+      ctx,
+      message,
+      memoryFallbackHistory,
+    );
 
     // CRITICAL FALLBACK: If the user asked for task(s), reports, projects, accounts, or approvals
     // and the external LLM replied in plain text (or with malformed JSON) without emitting valid
     // structured draft(s), synthesize the confirmed interactive card(s) automatically!
     if (sanitizedDrafts.length === 0) {
-      sanitizedDrafts = parseAgentDraftsFromPrompt(message, ctx);
+      sanitizedDrafts = parseAgentDraftsFromPrompt(message, ctx, memoryFallbackHistory);
       if (sanitizedDrafts.length > 0 && sanitizedActions.length === 0) {
         const firstDraft = sanitizedDrafts[0];
         const fallbackHref =
@@ -303,8 +366,15 @@ export async function handleAdminAiPost(
     );
   }
 
-  const localRes = runAdminAiLocal(message, ctx, { dialect, voiceMode });
-  const localDrafts = sanitizeAdminAiDrafts(localRes.drafts, localRes.draft, authRes.role, ctx, message);
+  const localRes = runAdminAiLocal(message, ctx, { dialect, voiceMode, history: memoryFallbackHistory });
+  const localDrafts = sanitizeAdminAiDrafts(
+    localRes.drafts,
+    localRes.draft,
+    authRes.role,
+    ctx,
+    message,
+    memoryFallbackHistory,
+  );
   const payload: AdminAiChatResponse = {
     ok: true,
     reply: localRes.reply,

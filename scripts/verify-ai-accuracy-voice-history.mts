@@ -44,24 +44,28 @@ import type { AdminAiWorkspaceContext } from "../src/lib/server/adminAiContext.t
 const {
   bilingualFuzzyMatch,
   filterTasksByDateWindow,
+  formatReportPeriodLabel,
   matchRoleKeywords,
   parseDateRangeFromText,
   resolveReportDateWindow,
+  resolveTaskProjectName,
   scoreBilingualMatch,
 } = await import("../src/lib/admin/bilingualMatch.ts");
-const { createAdminAiToolExecutor } = await import("../src/lib/server/adminAiTools.ts");
+const { createAdminAiToolExecutor, getAdminAiToolDefinitions } = await import("../src/lib/server/adminAiTools.ts");
 const {
   parseAgentDraftsFromPrompt,
+  resolveConversationContextCarryover,
   sanitizeAdminAiDraft,
   sanitizeAdminAiDrafts,
 } = await import("../src/lib/server/adminAiLocal.ts");
+const { handleAdminAiPost } = await import("../src/lib/server/adminAiHandler.ts");
 const { transcribeAudioBuffer } = await import("../src/lib/server/audioTranscribe.ts");
 const {
   GEMINI_TTS_MODELS,
   clearAudioTtsCache,
   synthesizeSpeechBuffer,
 } = await import("../src/lib/server/audioTts.ts");
-const { GEMINI_DEFAULT_MODELS } = await import("../src/lib/server/aiGateway.ts");
+const { GEMINI_DEEP_MODELS, GEMINI_DEFAULT_MODELS, callAiGatewayWithTools } = await import("../src/lib/server/aiGateway.ts");
 
 let passed = 0;
 const failures: string[] = [];
@@ -503,6 +507,612 @@ await test("6. firestore.rules & Admin/Worker UI drawers wire saved multi-sessio
     assert.match(workerDrawer, /Hands-Free/);
     assert.match(workerDrawer, /mft_worker_ai_v1_/);
   }
+});
+
+/* ─── Suite 7: Bilingual Month/Shahr Ranges, Multi-Turn Carryover, Period HR Tools & Report Card ─── */
+
+await test("7a. parseDateRangeFromText handles Egyptian شهر ranges, DD/MM, Arabic/EN named months & single month", () => {
+  const today = "2026-12-03";
+  assert.deepEqual(
+    parseDateRangeFromText("اديني ريبورت للناس الي اشتغلت من 25 شهر 10 لحد 25 شهر 11", today),
+    { fromDate: "2026-10-25", toDate: "2026-11-25", label: "2026-10-25 → 2026-11-25" },
+  );
+  assert.deepEqual(parseDateRangeFromText("من 25/10 لحد 25/11", today), {
+    fromDate: "2026-10-25",
+    toDate: "2026-11-25",
+    label: "2026-10-25 → 2026-11-25",
+  });
+  assert.deepEqual(parseDateRangeFromText("من 25 أكتوبر إلى 25 نوفمبر", today), {
+    fromDate: "2026-10-25",
+    toDate: "2026-11-25",
+    label: "2026-10-25 → 2026-11-25",
+  });
+  assert.deepEqual(parseDateRangeFromText("from Oct 25 to Nov 25", today), {
+    fromDate: "2026-10-25",
+    toDate: "2026-11-25",
+    label: "2026-10-25 → 2026-11-25",
+  });
+  assert.deepEqual(parseDateRangeFromText("تقرير شهر 11", today), {
+    fromDate: "2026-11-01",
+    toDate: "2026-11-30",
+    label: "2026-11-01 → 2026-11-30",
+  });
+  // Year rollover when asking in Feb 2026 about Oct 25 -> Nov 25
+  assert.deepEqual(parseDateRangeFromText("من 25 شهر 10 لحد 25 شهر 11", "2026-02-05"), {
+    fromDate: "2025-10-25",
+    toDate: "2025-11-25",
+    label: "2025-10-25 → 2025-11-25",
+  });
+});
+
+await test("7b. Multi-turn carryover & RBAC: Turn 2 'طب ك hr و حضور' inherits 2026-10-25..2026-11-25 for super_admin & blocks ops_admin", async () => {
+  const history = [
+    { role: "user" as const, content: "اديني ريبورت للناس الي اشتغلت من 25 شهر 10 لحد 25 شهر 11" },
+    { role: "assistant" as const, content: "تقرير إنجاز المهام للفترة 2026-10-25 → 2026-11-25 جاهز." },
+  ];
+
+  const carry = resolveConversationContextCarryover("طب ك hr و حضور", history, "2026-12-03");
+  assert.equal(carry.isFollowUp, true);
+  assert.equal(carry.inheritedDateRange?.fromDate, "2026-10-25");
+  assert.equal(carry.inheritedDateRange?.toDate, "2026-11-25");
+
+  const superCtx: AdminAiWorkspaceContext = {
+    role: "super_admin",
+    actorEmail: "admin@mft.com",
+    pathname: "/admin",
+    todayCairoYmd: "2026-12-03",
+    cairoTimeLabel: "15:30 Cairo",
+    toolStore: { projects: [], tasks: [], workspaceAccounts: [], approvedRoster: [] },
+  };
+  const drafts = parseAgentDraftsFromPrompt("طب ك hr و حضور", superCtx, history);
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0]?.type, "generate_report");
+  if (drafts[0]?.type === "generate_report") {
+    assert.equal(drafts[0].reportType, "attendance");
+    assert.equal(drafts[0].startDate, "2026-10-25");
+    assert.equal(drafts[0].endDate, "2026-11-25");
+  }
+
+  // ops_admin MUST NOT receive HR attendance draft on follow-up
+  const opsCtx: AdminAiWorkspaceContext = {
+    role: "ops_admin",
+    actorEmail: "doaa@mft.com",
+    pathname: "/admin/workspace",
+    todayCairoYmd: "2026-12-03",
+    cairoTimeLabel: "15:30 Cairo",
+    toolStore: { projects: [], tasks: [], workspaceAccounts: [], approvedRoster: [] },
+  };
+  assert.equal(parseAgentDraftsFromPrompt("طب ك hr و حضور", opsCtx, history).length, 0);
+
+  // Full handleAdminAiPost local fallback test carrying over Turn 2 history
+  const tokSuper = "eyJhbGciOiJSUzI1NiJ9.mock-super-token-history-001";
+  const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = String(input);
+    if (u.includes("identitytoolkit.googleapis.com/v1/accounts:lookup")) {
+      const parsed = JSON.parse(String(init?.body || "{}")) as { idToken?: string };
+      if (parsed.idToken === tokSuper) {
+        return new Response(JSON.stringify({ users: [{ localId: "uid_s", email: "admin@mft.com" }] }), { status: 200 });
+      }
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+  const postRes = await handleAdminAiPost(
+    `Bearer ${tokSuper}`,
+    {
+      message: "طب ك hr و حضور",
+      history,
+      dialect: "ar-EG",
+    },
+    {
+      fetchImpl: mockFetch,
+      env: {},
+      nowMs: Date.parse("2026-12-03T13:30:00.000Z"),
+      firestore: {
+        async getDocument() {
+          return null;
+        },
+        async queryCollection() {
+          return [];
+        },
+        async patchDocument() {
+          return true;
+        },
+      },
+    },
+  );
+  assert.equal(postRes.status, 200);
+  const body = postRes.body as { draft?: { type?: string; reportType?: string; startDate?: string; endDate?: string } };
+  assert.equal(body.draft?.type, "generate_report");
+  assert.equal(body.draft?.reportType, "attendance");
+  assert.equal(body.draft?.startDate, "2026-10-25");
+  assert.equal(body.draft?.endDate, "2026-11-25");
+});
+
+await test("7c. get_hr_and_payroll_summary (period_attendance & period_payroll) aggregates exact range metrics & enforces RBAC", async () => {
+  const hrCtx: AdminAiWorkspaceContext = {
+    role: "super_admin",
+    actorEmail: "admin@mft.com",
+    pathname: "/admin",
+    todayCairoYmd: "2026-12-03",
+    cairoTimeLabel: "15:30 Cairo",
+    toolStore: {
+      projects: [],
+      tasks: [],
+      workspaceAccounts: [],
+      approvedRoster: [],
+      hrWorkers: [
+        {
+          id: "w_esraa",
+          name: "Esraa Dawood",
+          email: "esraa@mft.com",
+          department: "marketing",
+          role: "specialist",
+          status: "approved",
+          hireDate: "2025-01-01",
+          systemStartDate: "2025-01-01",
+          hourlyRate: 100,
+          expectedSalary: 17600,
+          employmentType: "full-time",
+        },
+        {
+          id: "w_sylvia",
+          name: "Sylvia Guirguis",
+          email: "sylvia@mft.com",
+          department: "design",
+          role: "designer",
+          status: "approved",
+          hireDate: "2025-01-01",
+          systemStartDate: "2025-01-01",
+          hourlyRate: 120,
+          expectedSalary: 21120,
+          employmentType: "full-time",
+        },
+      ],
+      hrExceptions: [
+        {
+          id: "ex_ot_1",
+          workerId: "w_esraa",
+          workerName: "Esraa Dawood",
+          type: "overtime",
+          status: "approved",
+          date: "2026-11-10",
+          minutes: 120,
+        },
+        {
+          id: "ex_out",
+          workerId: "w_esraa",
+          workerName: "Esraa Dawood",
+          type: "overtime",
+          status: "approved",
+          date: "2026-12-01",
+          minutes: 180,
+        },
+      ],
+      hrReimbursements: [],
+      hrPenalties: [],
+      hrPayrollAdjustments: [],
+    },
+  };
+
+  const mockFirestore = {
+    async getDocument() {
+      return null;
+    },
+    async queryCollection(collectionId: string) {
+      if (collectionId !== "workSessions") return [];
+      return [
+        {
+          id: "w_esraa_2026-11-10",
+          path: "workSessions/w_esraa_2026-11-10",
+          data: {
+            workerId: "w_esraa",
+            date: "2026-11-10",
+            startTime: "2026-11-10T08:15:00.000Z", // 10:15 Cairo (on-time)
+            endTime: "2026-11-10T18:15:00.000Z",   // 20:15 Cairo (8h base + 2h OT)
+            totalWorkTime: 36_000_000,
+            workedMinutes: 600,
+          },
+        },
+        {
+          id: "w_esraa_2026-11-12",
+          path: "workSessions/w_esraa_2026-11-12",
+          data: {
+            workerId: "w_esraa",
+            date: "2026-11-12",
+            startTime: "2026-11-12T09:30:00.000Z", // 11:30 Cairo (late after 11:00)
+            endTime: "2026-11-12T17:30:00.000Z",
+            totalWorkTime: 28_800_000,
+            workedMinutes: 480,
+          },
+        },
+        {
+          id: "w_esraa_2026-12-02",
+          path: "workSessions/w_esraa_2026-12-02",
+          data: {
+            workerId: "w_esraa",
+            date: "2026-12-02", // outside Nov 25 cutoff!
+            startTime: "2026-12-02T08:00:00.000Z",
+            endTime: "2026-12-02T16:00:00.000Z",
+            totalWorkTime: 28_800_000,
+            workedMinutes: 480,
+          },
+        },
+      ];
+    },
+    async patchDocument() {
+      return true;
+    },
+  };
+
+  const execSuper = createAdminAiToolExecutor(hrCtx, mockFirestore);
+  const attRes = (await execSuper("get_hr_and_payroll_summary", {
+    scope: "period_attendance",
+    fromDate: "2026-10-25",
+    toDate: "2026-11-25",
+  })) as {
+    period: { fromDate: string; toDate: string };
+    summary: { workersWithAttendanceCount: number; workersWithoutAttendance: string[]; totalWorkdaysLogged: number; totalApprovedOvertimeHours: number };
+    byWorker: Array<{ name: string; daysWorked: number; onTimeDays: number; lateDays: number; approvedOvertimeHours: number }>;
+  };
+
+  assert.equal(attRes.period.fromDate, "2026-10-25");
+  assert.equal(attRes.period.toDate, "2026-11-25");
+  assert.equal(attRes.summary.workersWithAttendanceCount, 1);
+  assert.deepEqual(attRes.summary.workersWithoutAttendance, ["Sylvia Guirguis"]);
+  assert.equal(attRes.summary.totalWorkdaysLogged, 2);
+  assert.equal(attRes.summary.totalApprovedOvertimeHours, 2);
+  const esraaRow = attRes.byWorker.find((r) => r.name === "Esraa Dawood")!;
+  assert.equal(esraaRow.daysWorked, 2);
+  assert.equal(esraaRow.onTimeDays, 1);
+  assert.equal(esraaRow.lateDays, 1);
+  assert.equal(esraaRow.approvedOvertimeHours, 2);
+
+  const payRes = (await execSuper("get_hr_and_payroll_summary", {
+    scope: "period_payroll",
+    fromDate: "2026-11-10",
+    toDate: "2026-11-10",
+    workerNameOrId: "Esraa",
+  })) as {
+    summary: { totalNetPayrollEgp?: number };
+    byWorker: Array<{ name: string; netPayableEgp?: number; overtimePayEgp?: number }>;
+  };
+  assert.equal(payRes.byWorker.length, 1);
+  assert.ok((payRes.summary.totalNetPayrollEgp ?? 0) > 0);
+  const esraaPay = payRes.byWorker[0]!;
+  assert.equal(esraaPay.name, "Esraa Dawood");
+  assert.ok((esraaPay.netPayableEgp ?? 0) > 0);
+  assert.ok((esraaPay.overtimePayEgp ?? 0) > 0);
+
+  const opsExec = createAdminAiToolExecutor(
+    { ...hrCtx, role: "ops_admin", actorEmail: "doaa@mft.com" },
+    mockFirestore,
+  );
+  const opsDenied = (await opsExec("get_hr_and_payroll_summary", {
+    scope: "period_attendance",
+    fromDate: "2026-10-25",
+    toDate: "2026-11-25",
+  })) as { error?: string };
+  assert.ok(opsDenied.error?.includes("restricted"));
+});
+
+await test("7d. Report period label deduplication & legacy project attribution work cleanly", () => {
+  assert.equal(
+    formatReportPeriodLabel(
+      { fromDate: "2026-10-25", toDate: "2026-11-25", label: "2026-10-25 → 2026-11-25" },
+      "Live",
+    ),
+    "2026-10-25 → 2026-11-25",
+  );
+  assert.equal(
+    formatReportPeriodLabel(
+      { fromDate: "2026-11-24", toDate: "2026-12-03", label: "Last 10 days" },
+      "Live",
+    ),
+    "Last 10 days · 2026-11-24 → 2026-12-03",
+  );
+
+  const projMap = new Map([
+    ["p_mm", "Money Makers"],
+    ["p_mft", "MFT"],
+    ["p_67", "67 Studio"],
+    ["p_sm", "Silk Meadow"],
+  ]);
+  const projs = Array.from(projMap.values()).map((name) => ({ name }));
+  assert.equal(resolveTaskProjectName(null, "", "MONEY MAKERS | Design Requirements", projMap, projs), "Money Makers");
+  assert.equal(resolveTaskProjectName(null, "", "DESIENG CLANDER MFT", projMap, projs), "MFT");
+  assert.equal(resolveTaskProjectName(null, "", "CLANDER 67", projMap, projs), "67 Studio");
+  assert.equal(resolveTaskProjectName(null, "", "Random Internal Check", projMap, projs), "General");
+});
+
+/* ─── Suite 8: Full-System Tools, New Action Drafts, Executive Reports & Deep Routing ─── */
+
+await test("8a. Smart model routing keeps gemini-3.8-flash first, promotes gemini-2.5-flash/pro before lite, and supports 5 tool rounds", async () => {
+  assert.equal(GEMINI_DEFAULT_MODELS[0], "gemini-3.8-flash");
+  assert.equal(GEMINI_DEFAULT_MODELS[1], "gemini-2.5-flash");
+  assert.equal(GEMINI_DEEP_MODELS[0], "gemini-3.8-flash");
+  assert.equal(GEMINI_DEEP_MODELS[1], "gemini-2.5-pro");
+
+  const calledUrls: string[] = [];
+  let roundCounter = 0;
+  const gwRes = await callAiGatewayWithTools(
+    {
+      systemPrompt: "Sys",
+      messages: [{ role: "user", content: "Compare everything" }],
+      tools: [{ name: "ping", description: "Ping", parameters: { type: "object", properties: {} } }],
+      executeTool: async () => ({ pong: ++roundCounter }),
+      maxToolRounds: 5,
+      reasoningTier: "deep",
+    },
+    {
+      env: { GEMINI_API_KEY: "AIza_deep_test" },
+      fetchImpl: async (input) => {
+        const u = String(input);
+        calledUrls.push(u);
+        if (u.includes("gemini-3.8-flash")) {
+          return new Response(JSON.stringify({ error: "busy" }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: "Deep Pro synthesis ready." }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    },
+  );
+  assert.equal(gwRes.ok, true);
+  assert.equal(gwRes.model, "gemini-2.5-pro");
+  assert.ok(calledUrls.some((u) => u.includes("gemini-2.5-pro")));
+});
+
+await test("8b. Full-system read tools (client portals, submissions, Supabase activity logs) enforce strict RBAC", async () => {
+  assert.equal(getAdminAiToolDefinitions("super_admin").length, 10);
+  assert.equal(getAdminAiToolDefinitions("ops_admin").some((t) => t.name === "get_client_portals"), true);
+  assert.equal(getAdminAiToolDefinitions("ops_admin").some((t) => t.name === "search_submissions_and_leads"), false);
+  assert.equal(getAdminAiToolDefinitions("ops_admin").some((t) => t.name === "search_activity_logs"), false);
+  assert.equal(getAdminAiToolDefinitions("hr_admin").some((t) => t.name === "get_client_portals"), false);
+
+  const mockFirestore = {
+    async getDocument(docPath: string) {
+      if (docPath === "settings/client_portals_v1") {
+        return {
+          id: "client_portals_v1",
+          path: docPath,
+          data: {
+            portals: {
+              arc: {
+                id: "arc",
+                clientCode: "ARC",
+                clientName: "ARC Brand",
+                projectTitle: "ARC 3-Month Rollout",
+                accountManagerName: "Doaa",
+                contractSigned: true,
+                feedCalendar: [
+                  { id: "fp1", cycle: "Cycle 01", contentName: "Post 1", publishDate: "2026-12-01", publishStatus: "Approved" },
+                  { id: "fp2", cycle: "Cycle 01", contentName: "Post 2", publishDate: "2026-12-03", publishStatus: "Revision Requested", clientComment: "Fix logo" },
+                ],
+                milestones: [
+                  { id: "ms1", cycle: "Cycle 01", milestone: "Shoot", status: "Done", owner: "Agency", endDate: "2026-12-02" },
+                ],
+                dailyStories: [],
+                paidCampaigns: [],
+              },
+            },
+          },
+        };
+      }
+      return null;
+    },
+    async queryCollection(col: string) {
+      if (col === "submissions") {
+        return [
+          {
+            id: "sub_1",
+            path: "submissions/sub_1",
+            data: {
+              fullName: "Nour El-Din",
+              company: "Cairo Roasters",
+              email: "nour@cairo.eg",
+              status: "new",
+              services: ["branding", "media-buying"],
+              submittedAt: new Date("2026-12-01T10:00:00Z"),
+              projectDescription: "Need full launch campaign.",
+            },
+          },
+        ];
+      }
+      return [];
+    },
+  };
+
+  const mockSb = {
+    from() {
+      const chain: Record<string, unknown> = {
+        select: () => chain,
+        eq: () => chain,
+        gte: () => chain,
+        or: () => chain,
+        order: () => chain,
+        limit: async () => ({
+          data: [
+            {
+              id: "act_1",
+              action: "approved",
+              entity_type: "task",
+              entity_id: "t1",
+              label: "ARC Hero Reel",
+              detail: "Completed by Sherif",
+              actor_email: "admin@mft.com",
+              actor_uid: "u_super",
+              actor_role: "super_admin",
+              created_at: "2026-12-02T14:00:00.000Z",
+            },
+          ],
+          error: null,
+        }),
+      };
+      return chain;
+    },
+  };
+
+  const baseCtx = {
+    role: "super_admin" as const,
+    actorUid: "u_super",
+    actorEmail: "admin@mft.com",
+    todayCairoYmd: "2026-12-03",
+    cairoTimeLabel: "17:00",
+    toolStore: {
+      tasks: [],
+      projects: [],
+      workspaceAccounts: [],
+      approvedRoster: [],
+    },
+  } as unknown as AdminAiWorkspaceContext;
+
+  const execSuper = createAdminAiToolExecutor(baseCtx, mockFirestore, {
+    supabase: mockSb as never,
+  });
+
+  const portalRes = (await execSuper("get_client_portals", { clientOrPortalName: "ARC" })) as {
+    totalPortals: number;
+    portals: Array<{ id: string; feedSummary: { revisionRequested: number; approvedOrPublished: number } }>;
+  };
+  assert.equal(portalRes.totalPortals, 1);
+  assert.equal(portalRes.portals[0]?.feedSummary.revisionRequested, 1);
+  assert.equal(portalRes.portals[0]?.feedSummary.approvedOrPublished, 1);
+
+  const leadsRes = (await execSuper("search_submissions_and_leads", { status: "new" })) as {
+    totalSubmissions: number;
+    leads: Array<{ company: string }>;
+  };
+  assert.equal(leadsRes.totalSubmissions, 1);
+  assert.equal(leadsRes.leads[0]?.company, "Cairo Roasters");
+
+  const actRes = (await execSuper("search_activity_logs", { actor: "admin@mft.com" })) as {
+    source: string;
+    totalMatched: number;
+    entries: Array<{ label: string }>;
+  };
+  assert.equal(actRes.source, "supabase");
+  assert.equal(actRes.totalMatched, 1);
+  assert.equal(actRes.entries[0]?.label, "ARC Hero Reel");
+
+  const execOps = createAdminAiToolExecutor(
+    { ...baseCtx, role: "ops_admin", actorEmail: "doaa@mft.com" },
+    mockFirestore,
+    { supabase: mockSb as never },
+  );
+  const opsDeniedLeads = (await execOps("search_submissions_and_leads", {})) as { error?: string };
+  assert.ok(opsDeniedLeads.error?.includes("restricted"));
+  const opsDeniedLogs = (await execOps("search_activity_logs", {})) as { error?: string };
+  assert.ok(opsDeniedLogs.error?.includes("restricted"));
+});
+
+await test("8c. New confirmed drafts (reimbursement, task edits, payroll adjustments) & executive report RBAC validate cleanly", () => {
+  const ctx = {
+    role: "super_admin" as const,
+    actorUid: "u_super",
+    actorEmail: "admin@mft.com",
+    todayCairoYmd: "2026-12-03",
+    cairoTimeLabel: "17:00",
+    ops: {
+      projectsTotal: 1,
+      activeProjects: [{ id: "p1", name: "ARC", client: "ARC" }],
+      accountsTotal: 1,
+      openTasks: 1,
+      inProgressCount: 1,
+      editCount: 0,
+      pendingApprovalCount: 0,
+      pendingApprovalTasks: [],
+      overdueTasks: [],
+      openTasksList: [],
+      newSubmissionsCount: 1,
+      clientPortalsCount: 1,
+    },
+    hr: {
+      approvedWorkersCount: 1,
+      approvedRoster: [{ id: "w_esraa", name: "Esraa Dawood", department: "marketing", role: "member", emailPrefix: "esraa" }],
+      liveOnlineWorkers: [],
+      lateTodayWorkers: [],
+      idleTodayWorkers: [],
+      pendingExceptionsCount: 0,
+      pendingExceptions: [],
+      pendingReimbursementsCount: 1,
+      pendingWorkersCount: 0,
+      pendingWorkers: [],
+      hrSettings: { standardHours: 8, lateCutoffTime: "11:00" },
+      policySummary: "",
+    },
+    toolStore: {
+      tasks: [
+        {
+          id: "t_arc_1",
+          title: "ARC Monthly Reel",
+          description: "",
+          status: "in-progress",
+          priority: "medium",
+          department: "video",
+          dueDate: "2026-12-05",
+          assignedTo: ["w_esraa"],
+          assignedWorkerNames: ["Esraa Dawood"],
+          projectId: "p1",
+          projectName: "ARC",
+          briefItems: [],
+          submissions: [],
+          edits: [],
+          returnedBySherif: false,
+        },
+      ],
+      projects: [],
+      workspaceAccounts: [],
+      approvedRoster: [{ id: "w_esraa", name: "Esraa Dawood", department: "marketing", role: "member", emailPrefix: "esraa" }],
+      hrReimbursements: [
+        {
+          id: "rm_1",
+          workerId: "w_esraa",
+          workerName: "Esraa Dawood",
+          type: "outdoor",
+          stage: "review",
+          amount: 180,
+          date: "2026-12-02",
+          purpose: "Uber to client shoot",
+        },
+      ],
+    },
+  } as unknown as AdminAiWorkspaceContext;
+
+  // Natural-language payroll bonus draft
+  const bonusDrafts = parseAgentDraftsFromPrompt("ضيف بونص 500 جنيه لـ Esraa عشان حملة ARC", ctx);
+  assert.equal(bonusDrafts[0]?.type, "add_payroll_adjustment");
+  if (bonusDrafts[0]?.type === "add_payroll_adjustment") {
+    assert.equal(bonusDrafts[0].workerId, "w_esraa");
+    assert.equal(bonusDrafts[0].adjustmentType, "bonus");
+    assert.equal(bonusDrafts[0].amount, 500);
+  }
+
+  // Natural-language reimbursement approval draft
+  const reimbDrafts = parseAgentDraftsFromPrompt("Approve reimbursement for Esraa", ctx);
+  assert.equal(reimbDrafts[0]?.type, "review_reimbursement");
+
+  // Natural-language task detail edit draft (due date without triggering create_task!)
+  const taskEditDrafts = parseAgentDraftsFromPrompt("Change due date of ARC Monthly Reel to 2026-12-10", ctx);
+  assert.equal(taskEditDrafts.length, 1);
+  assert.equal(taskEditDrafts[0]?.type, "edit_task_details");
+  if (taskEditDrafts[0]?.type === "edit_task_details") {
+    assert.equal(taskEditDrafts[0].taskId, "t_arc_1");
+    assert.equal(taskEditDrafts[0].dueDate, "2026-12-10");
+  }
+
+  // Strict RBAC on new drafts & reports
+  assert.equal(sanitizeAdminAiDraft({ type: "edit_task_details", taskId: "t_arc_1", dueDate: "2026-12-10" }, "hr_admin", ctx), null);
+  assert.equal(sanitizeAdminAiDraft({ type: "add_payroll_adjustment", workerId: "w_esraa", adjustmentType: "bonus", amount: 200, reason: "test" }, "ops_admin", ctx), null);
+  assert.equal(sanitizeAdminAiDraft({ type: "review_reimbursement", reimbursementId: "rm_1", decision: "approve_final" }, "ops_admin", ctx), null);
+
+  assert.equal(sanitizeAdminAiDraft({ type: "generate_report", reportType: "executive_overview" }, "super_admin", ctx)?.type, "generate_report");
+  assert.equal(sanitizeAdminAiDraft({ type: "generate_report", reportType: "client_leads_portals" }, "super_admin", ctx)?.type, "generate_report");
+  assert.equal(sanitizeAdminAiDraft({ type: "generate_report", reportType: "executive_overview" }, "ops_admin", ctx), null);
+  assert.equal(sanitizeAdminAiDraft({ type: "generate_report", reportType: "client_leads_portals" }, "hr_admin", ctx), null);
+  assert.equal(sanitizeAdminAiDraft({ type: "generate_report", reportType: "worker_scorecard", filterWorkerId: "w_esraa" }, "ops_admin", ctx)?.type, "generate_report");
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

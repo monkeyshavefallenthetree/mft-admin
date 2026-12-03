@@ -9,6 +9,10 @@
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  extractChatSessionMemory,
+  sanitizeChatSessionMemory,
+} from "@/lib/admin/aiChatMemory";
 import type { SavedAiChatMessage, SavedAiChatSession } from "@/lib/admin/aiChatStorage";
 import { verifyAdminAiRequest, type AdminAiAuthDeps } from "@/lib/server/adminAiAuth";
 import {
@@ -40,6 +44,8 @@ interface DbSessionRow {
   message_count: number;
   flagged_count: number;
   last_preview: string;
+  memory_summary?: string | null;
+  memory?: unknown;
   messages: unknown;
   created_at: string;
   updated_at: string;
@@ -63,6 +69,11 @@ function mapDbRowToSession(row: DbSessionRow): SavedAiChatSession {
     row.updated_at,
     messages[messages.length - 1]?.createdAt ?? createdAt,
   );
+  const memory = sanitizeChatSessionMemory(row.memory);
+  const memorySummary =
+    typeof row.memory_summary === "string" && row.memory_summary.trim()
+      ? row.memory_summary.trim()
+      : memory?.summary;
   return {
     id: String(row.id),
     app: row.app === "worker" ? "worker" : "admin",
@@ -78,6 +89,8 @@ function mapDbRowToSession(row: DbSessionRow): SavedAiChatSession {
       : messages.length,
     flaggedCount: Number.isFinite(row.flagged_count) ? Number(row.flagged_count) : 0,
     lastPreview: String(row.last_preview || ""),
+    ...(memorySummary ? { memorySummary } : {}),
+    ...(memory ? { memory } : {}),
     messages,
   };
 }
@@ -157,6 +170,9 @@ export async function handleAdminAiSessionsGet(params: {
   const wantAllTeam = allTeamParam === "1" || allTeamParam === "true";
   // ONLY super_admin can audit other team members' sessions
   const allTeam = wantAllTeam && auth.role === "super_admin";
+  const rawAppFilter = String(params.searchParams.get("app") || "").trim().toLowerCase();
+  const appFilter =
+    allTeam && (rawAppFilter === "worker" || rawAppFilter === "admin") ? rawAppFilter : null;
   const flaggedOnly =
     params.searchParams.get("flaggedOnly") === "1" ||
     params.searchParams.get("flaggedOnly") === "true";
@@ -168,11 +184,13 @@ export async function handleAdminAiSessionsGet(params: {
     let q = sb
       .from("ai_chat_sessions")
       .select(
-        "id, app, owner_uid, owner_email, owner_name, role, title, message_count, flagged_count, last_preview, messages, created_at, updated_at",
+        "id, app, owner_uid, owner_email, owner_name, role, title, message_count, flagged_count, last_preview, memory_summary, memory, messages, created_at, updated_at",
       );
 
     if (!allTeam) {
       q = q.eq("owner_uid", auth.uid).eq("app", "admin");
+    } else if (appFilter) {
+      q = q.eq("app", appFilter);
     }
     if (flaggedOnly) {
       q = q.gt("flagged_count", 0);
@@ -316,11 +334,30 @@ export async function handleAdminAiSessionsPost(params: {
         : auth.role;
     const sessionApp = existing?.app === "worker" && auth.role === "super_admin" ? "worker" : "admin";
 
+    const explicitMemoryReset =
+      rec.memory === null ||
+      (rec.memory !== undefined &&
+        typeof rec.memory === "object" &&
+        !Array.isArray(rec.memory) &&
+        Object.keys(rec.memory as Record<string, unknown>).length === 0);
+    const incomingMemory = explicitMemoryReset ? undefined : sanitizeChatSessionMemory(rec.memory);
+    const derivedMemory = explicitMemoryReset
+      ? null
+      : extractChatSessionMemory(messages, incomingMemory);
+    const memorySummary = explicitMemoryReset
+      ? ""
+      : typeof rec.memorySummary === "string" && rec.memorySummary.trim()
+        ? rec.memorySummary.trim().slice(0, 500)
+        : (derivedMemory?.summary ?? "").slice(0, 500);
+
     const searchText = buildBilingualSearchText([
       derivedTitle,
       lastPreview,
       ownerName,
       ownerEmail,
+      memorySummary,
+      ...(derivedMemory?.facts ?? []),
+      ...(derivedMemory?.pinnedNotes ?? []),
       ...messages.map((m) => `${m.content} ${m.feedbackNote || ""}`),
     ]);
 
@@ -336,6 +373,8 @@ export async function handleAdminAiSessionsPost(params: {
         message_count: messages.length,
         flagged_count: flaggedCount,
         last_preview: lastPreview,
+        memory_summary: memorySummary,
+        memory: derivedMemory ?? {},
         messages,
         search_text: searchText,
         created_at: new Date(createdAtMs).toISOString(),

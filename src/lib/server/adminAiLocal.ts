@@ -27,6 +27,7 @@ import {
   parseDateRangeFromText,
   scoreBilingualMatch,
   workerHasRequestedRole,
+  type ParsedDateRange,
 } from "@/lib/admin/bilingualMatch";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
 import type {
@@ -34,6 +35,7 @@ import type {
   AdminAiCreateTaskDraft,
   AdminAiDialect,
   AdminAiDraft,
+  AdminAiHistoryTurn,
   AdminAiReportPeriod,
   AdminAiReportType,
 } from "@/lib/admin/adminAiTypes";
@@ -56,15 +58,24 @@ const HR_REPORT_TYPES = new Set<AdminAiReportType>([
   "exceptions_reimbursements",
 ]);
 const OPS_REPORT_TYPES = new Set<AdminAiReportType>(["projects_tasks", "am_workload"]);
+const SUPER_ONLY_REPORT_TYPES = new Set<AdminAiReportType>([
+  "executive_overview",
+  "client_leads_portals",
+]);
+const VALID_REIMBURSEMENT_DECISIONS = new Set(["approve_quote", "approve_final", "reject"]);
+const VALID_ADJUSTMENT_TYPES = new Set(["bonus", "deduction", "advance", "allowance"]);
 const MAX_BATCH_DRAFTS = 8;
 
 const DRAFT_ROLE_ALLOWLIST: Record<AdminAiDraft["type"], AdminRole[]> = {
   create_task: ["super_admin", "ops_admin"],
   update_task: ["super_admin", "ops_admin"],
+  edit_task_details: ["super_admin", "ops_admin"],
   create_project: ["super_admin", "ops_admin"],
   create_workspace_account: ["super_admin", "ops_admin"],
   assign_project_am: ["super_admin"],
   review_exception: ["super_admin", "hr_admin"],
+  review_reimbursement: ["super_admin", "hr_admin"],
+  add_payroll_adjustment: ["super_admin", "hr_admin"],
   review_worker: ["super_admin", "hr_admin"],
   send_hr_alert: ["super_admin", "hr_admin", "ops_admin"],
   generate_report: ["super_admin", "hr_admin", "ops_admin"],
@@ -164,6 +175,33 @@ function normalizeDraftType(raw: unknown): AdminAiDraft["type"] | null {
   if (clean === "hr_notice_draft" || clean === "hr_notice") {
     return "hr_notice_draft";
   }
+  if (
+    clean === "review_reimbursement" ||
+    clean === "approve_reimbursement" ||
+    clean === "reject_reimbursement" ||
+    clean === "reimbursement_review"
+  ) {
+    return "review_reimbursement";
+  }
+  if (
+    clean === "edit_task_details" ||
+    clean === "edit_task" ||
+    clean === "add_sherif_edit" ||
+    clean === "task_comment" ||
+    clean === "update_task_details"
+  ) {
+    return "edit_task_details";
+  }
+  if (
+    clean === "add_payroll_adjustment" ||
+    clean === "payroll_adjustment" ||
+    clean === "add_bonus" ||
+    clean === "add_deduction" ||
+    clean === "bonus" ||
+    clean === "deduction"
+  ) {
+    return "add_payroll_adjustment";
+  }
   return null;
 }
 
@@ -238,14 +276,60 @@ function normalizeReportType(raw: unknown, fallbackText = ""): AdminAiReportType
     return "am_workload";
   }
 
+  if (
+    clean === "executive_overview" ||
+    clean === "executive" ||
+    clean === "comprehensive" ||
+    clean === "combined"
+  ) {
+    return "executive_overview";
+  }
+  if (clean === "worker_scorecard" || clean === "scorecard" || clean === "employee_scorecard") {
+    return "worker_scorecard";
+  }
+  if (
+    clean === "client_leads_portals" ||
+    clean === "leads_portals" ||
+    clean === "client_portals" ||
+    clean === "leads" ||
+    clean === "submissions"
+  ) {
+    return "client_leads_portals";
+  }
+
   const probe = `${clean} ${fallbackText}`.toLowerCase();
+  if (
+    /\b(executive\s*(?:overview|summary|report)|comprehensive\s*report|full\s*company\s*report|combined\s*report|scorecard\s+and)\b/i.test(
+      probe,
+    ) ||
+    /(تقرير\s*(?:شامل|تنفيذي|متكامل|عام)|ملخص\s*تنفيذي|كل\s*حاجة)/.test(fallbackText)
+  ) {
+    return "executive_overview";
+  }
+  if (
+    /\b(scorecard|worker\s+(?:scorecard|report|performance)|employee\s+(?:report|evaluation))\b/i.test(
+      probe,
+    ) ||
+    /(تقييم\s*موظف|تقرير\s*(?:موظف|أداء)|ملف\s*أداء)/.test(fallbackText)
+  ) {
+    return "worker_scorecard";
+  }
+  if (
+    /\b(leads?\s*report|submissions?\s*report|client\s*portals?\s*report)\b/i.test(probe) ||
+    /(تقرير\s*(?:الليدز|طلبات\s*العملاء|البورتال|بورتال\s*العملاء))/.test(fallbackText)
+  ) {
+    return "client_leads_portals";
+  }
   if (/\b(payroll|salary|salaries|deduction|paycheck)\b/i.test(probe) || /(مرتب|مرتبات|رواتب|كشف المرتبات|الخصومات)/.test(fallbackText)) {
     return "payroll";
   }
   if (/\b(exception|reimbursement|expense|overtime|leave)\b/i.test(probe) || /(استثناء|استثناءات|مصاريف|عهدة|اوفرتايم|أوفرتايم|إجازات|اجازات|أذونات|اذونات)/.test(fallbackText)) {
     return "exceptions_reimbursements";
   }
-  if (/\b(attendance|clock[\s-]*in|sessions?|late|hours)\b/i.test(probe) || /(حضور|انصراف|غياب|تأخير|شيفت|شيفتات|جلسات)/.test(fallbackText)) {
+  if (
+    /\b(attendance|clock[\s-]*in|sessions?|late|hours|hr)\b/i.test(probe) ||
+    /(حضور|انصراف|غياب|تأخير|شيفت|شيفتات|جلسات|موارد\s*بشرية|ك\s*hr|كـ\s*hr|التزام)/.test(fallbackText)
+  ) {
     return "attendance";
   }
   if (/\b(workload|account\s*manager|who\s*assigned|am\s*report|shared\s*accounts?)\b/i.test(probe) || /(اكونت\s*مانجر|أكونت\s*مانجر|مدير.*حساب|مين\s*(شغال|عمل|كلف)|حجم\s*الشغل|توزيع\s*الشغل)/.test(fallbackText)) {
@@ -818,6 +902,70 @@ export function sanitizeAdminAiActions(rawActions: unknown, role: AdminRole): Ad
   return out;
 }
 
+export interface ConversationContextCarryover {
+  currentDateRange: ParsedDateRange | null;
+  inheritedDateRange: ParsedDateRange | null;
+  isFollowUp: boolean;
+  wasReportConversation: boolean;
+}
+
+/**
+ * Resolves inherited date-range & report continuity from recent chat history turns
+ * so short follow-ups (e.g. "طب ك hr و حضور", "what about payroll?", "نفس الفترة كـ HR")
+ * seamlessly retain the active period instead of resetting to today.
+ */
+export function resolveConversationContextCarryover(
+  message: string,
+  history: AdminAiHistoryTurn[] | undefined,
+  todayCairoYmd: string,
+): ConversationContextCarryover {
+  const currentDateRange = todayCairoYmd
+    ? parseDateRangeFromText(message, todayCairoYmd)
+    : null;
+  const trimmed = message.trim();
+  const q = trimmed.toLowerCase();
+
+  const recentTurns = Array.isArray(history) ? history.slice(-6) : [];
+  let inheritedDateRange: ParsedDateRange | null = null;
+  if (todayCairoYmd) {
+    for (let i = recentTurns.length - 1; i >= 0; i -= 1) {
+      const turnText = recentTurns[i]?.content ?? "";
+      const found = parseDateRangeFromText(turnText, todayCairoYmd);
+      if (found) {
+        inheritedDateRange = found;
+        break;
+      }
+    }
+  }
+
+  const wasReportConversation = recentTurns.some((t) =>
+    /(report|ريبورت|تقرير|live\s*report|\d{4}-\d{2}-\d{2}\s*[→\-to]+\s*\d{4}-\d{2}-\d{2})/i.test(
+      t.content || "",
+    ),
+  );
+
+  const hasExplicitFollowUpCue =
+    /^(?:طب|طيب|وبالنسبة|بالنسبة|وكمان|كمان|نفس\s*الفترة|عليها|عنها|وماذا|what\s+about|how\s+about|and\s+(?:for|what|how)|same\s+period|now\s+for)\b/i.test(
+      q,
+    ) ||
+    /(?:نفس\s*الفترة|نفس\s*المدة|نفس\s*التاريخ|same\s+period|same\s+dates|كـ?\s*hr|وحضور|والحضور|والمرتبات)/i.test(
+      trimmed,
+    );
+
+  const shortDomainSwitch =
+    trimmed.length <= 75 &&
+    normalizeReportType("", trimmed) !== null &&
+    !currentDateRange &&
+    recentTurns.length > 0;
+
+  return {
+    currentDateRange,
+    inheritedDateRange,
+    isFollowUp: hasExplicitFollowUpCue || shortDomainSwitch,
+    wasReportConversation,
+  };
+}
+
 /**
  * Strictly validates a proposed confirmed-action draft against the caller's role & schema,
  * tolerating common LLM field aliases while enforcing strict `ops_admin` project/account ownership.
@@ -827,6 +975,7 @@ export function sanitizeAdminAiDraft(
   role: AdminRole,
   ctx?: AdminAiWorkspaceContext,
   fallbackPromptText?: string,
+  history?: AdminAiHistoryTurn[],
 ): AdminAiDraft | null {
   if (!rawDraft || typeof rawDraft !== "object" || Array.isArray(rawDraft)) return null;
   const rec = rawDraft as Record<string, unknown>;
@@ -1278,7 +1427,8 @@ export function sanitizeAdminAiDraft(
   if (type === "generate_report") {
     const reportType = normalizeReportType(rec.reportType ?? rec.kind ?? rec.category, String(rec.title ?? ""));
     if (!reportType) return null;
-    // Strict report RBAC: ops_admin NEVER runs HR reports; hr_admin NEVER runs Ops reports!
+    // Strict report RBAC:
+    if (SUPER_ONLY_REPORT_TYPES.has(reportType) && role !== "super_admin") return null;
     if (role === "ops_admin" && HR_REPORT_TYPES.has(reportType)) return null;
     if (role === "hr_admin" && OPS_REPORT_TYPES.has(reportType)) return null;
 
@@ -1309,6 +1459,19 @@ export function sanitizeAdminAiDraft(
         startDate = parsedRange.fromDate;
         endDate = parsedRange.toDate;
         if (parsedRange.lastDays) lastDays = parsedRange.lastDays;
+      } else if (history && history.length > 0) {
+        const carryover = resolveConversationContextCarryover(
+          fallbackPromptText ?? "",
+          history,
+          ctx.todayCairoYmd,
+        );
+        if (carryover.inheritedDateRange && (carryover.isFollowUp || carryover.wasReportConversation)) {
+          startDate = carryover.inheritedDateRange.fromDate;
+          endDate = carryover.inheritedDateRange.toDate;
+          if (carryover.inheritedDateRange.lastDays) {
+            lastDays = carryover.inheritedDateRange.lastDays;
+          }
+        }
       }
     }
 
@@ -1414,6 +1577,191 @@ export function sanitizeAdminAiDraft(
     return { type: "hr_notice_draft", title, body, ...(policyClause ? { policyClause } : {}), language };
   }
 
+  if (type === "review_reimbursement") {
+    const allReimbs = ctx?.toolStore?.hrReimbursements ?? [];
+    const rawId = typeof (rec.reimbursementId ?? rec.id) === "string" ? String(rec.reimbursementId ?? rec.id).trim() : "";
+    const rawWorkerName = typeof (rec.workerName ?? rec.name) === "string" ? String(rec.workerName ?? rec.name).trim() : "";
+
+    let matched = rawId ? allReimbs.find((r) => r.id === rawId) ?? null : null;
+    if (!matched && rawWorkerName) {
+      const lw = rawWorkerName.toLowerCase();
+      matched =
+        allReimbs.find(
+          (r) =>
+            (r.stage === "pre_approval" || r.stage === "review") &&
+            r.workerName.toLowerCase().includes(lw),
+        ) ??
+        allReimbs.find((r) => r.workerName.toLowerCase().includes(lw)) ??
+        null;
+    }
+
+    const reimbursementId = matched?.id ?? (ctx?.hr ? "" : rawId);
+    if (!reimbursementId) return null;
+
+    const targetWorkerId = matched?.workerId || (typeof rec.workerId === "string" ? rec.workerId.trim() : "") || undefined;
+    if (role === "hr_admin" && ctx?.actorUid && targetWorkerId && targetWorkerId === ctx.actorUid) {
+      return null;
+    }
+
+    const rawDecision = typeof rec.decision === "string" ? rec.decision.trim().toLowerCase() : "";
+    let decision: "approve_quote" | "approve_final" | "reject";
+    if (VALID_REIMBURSEMENT_DECISIONS.has(rawDecision)) {
+      decision = rawDecision as "approve_quote" | "approve_final" | "reject";
+    } else if (rawDecision === "reject" || rawDecision === "rejected") {
+      decision = "reject";
+    } else {
+      decision = matched?.stage === "pre_approval" && matched?.type === "purchase" ? "approve_quote" : "approve_final";
+    }
+
+    const rawAmount = Number(rec.amount ?? matched?.invoiceAmount ?? matched?.amount);
+    const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? Math.round(rawAmount * 100) / 100 : undefined;
+    const payoutMethod = rec.payoutMethod === "instant_transfer" ? "instant_transfer" : "payroll";
+    const note = typeof (rec.note ?? rec.reviewNote ?? rec.reason) === "string"
+      ? String(rec.note ?? rec.reviewNote ?? rec.reason).trim().slice(0, 400) || undefined
+      : undefined;
+
+    return {
+      type: "review_reimbursement",
+      reimbursementId,
+      decision,
+      ...(targetWorkerId ? { workerId: targetWorkerId } : {}),
+      workerName: matched?.workerName ?? (rawWorkerName || undefined),
+      reimbursementType: (matched?.type === "purchase" || rec.reimbursementType === "purchase") ? "purchase" : "outdoor",
+      stage: matched?.stage ?? (typeof rec.stage === "string" ? rec.stage : undefined),
+      ...(amount ? { amount } : {}),
+      payoutMethod,
+      purpose: matched?.purpose ?? (typeof rec.purpose === "string" ? rec.purpose.slice(0, 140) : undefined),
+      ...(note ? { note } : {}),
+    };
+  }
+
+  if (type === "edit_task_details") {
+    const toolTasks = ctx?.toolStore?.tasks ?? [];
+    const pool = [
+      ...(ctx?.ops?.pendingApprovalTasks ?? []),
+      ...(ctx?.ops?.openTasksList ?? []),
+      ...(ctx?.ops?.overdueTasks ?? []),
+    ];
+    const rawTaskId = typeof (rec.taskId ?? rec.id) === "string" ? String(rec.taskId ?? rec.id).trim() : "";
+    const rawTaskTitle = typeof (rec.taskTitle ?? rec.title) === "string" ? String(rec.taskTitle ?? rec.title).trim() : "";
+    const matchedToolTask =
+      (rawTaskId ? toolTasks.find((t) => t.id === rawTaskId) : undefined) ??
+      (rawTaskTitle ? toolTasks.find((t) => t.title.toLowerCase().includes(rawTaskTitle.toLowerCase())) : undefined) ??
+      null;
+    const matchedPoolTask = matchedToolTask
+      ? null
+      : (rawTaskId ? pool.find((t) => t.id === rawTaskId) : undefined) ??
+        (rawTaskTitle ? pool.find((t) => t.title.toLowerCase().includes(rawTaskTitle.toLowerCase())) : undefined) ??
+        null;
+
+    const taskId = matchedToolTask?.id ?? matchedPoolTask?.id ?? (ctx?.ops ? "" : rawTaskId);
+    if (!taskId) return null;
+
+    const dueDate =
+      typeof rec.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.dueDate.trim())
+        ? rec.dueDate.trim()
+        : undefined;
+    const prioRaw = typeof rec.priority === "string" ? rec.priority.trim().toLowerCase() : "";
+    const priority = VALID_TASK_PRIORITIES.has(prioRaw)
+      ? (prioRaw as "low" | "medium" | "high" | "urgent")
+      : undefined;
+    const description =
+      typeof rec.description === "string" && rec.description.trim()
+        ? rec.description.trim().slice(0, 1200)
+        : undefined;
+    const appendBriefItems = Array.isArray(rec.appendBriefItems)
+      ? rec.appendBriefItems
+          .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
+          .map((b) => {
+            const title = typeof b.title === "string" ? b.title.trim().slice(0, 120) : "";
+            const link =
+              typeof b.link === "string" && /^https?:\/\//i.test(b.link.trim())
+                ? b.link.trim().slice(0, 500)
+                : undefined;
+            const desc = typeof b.description === "string" ? b.description.trim().slice(0, 300) : undefined;
+            return title ? { title, ...(link ? { link } : {}), ...(desc ? { description: desc } : {}) } : null;
+          })
+          .filter((x): x is { title: string; link?: string; description?: string } => x !== null)
+          .slice(0, 6)
+      : undefined;
+    const sherifEditNote =
+      typeof (rec.sherifEditNote ?? rec.editNote) === "string" &&
+      String(rec.sherifEditNote ?? rec.editNote).trim()
+        ? String(rec.sherifEditNote ?? rec.editNote).trim().slice(0, 600)
+        : undefined;
+    const sherifEditFileName =
+      typeof rec.sherifEditFileName === "string" && rec.sherifEditFileName.trim()
+        ? rec.sherifEditFileName.trim().slice(0, 120)
+        : undefined;
+    const sherifEditFileLink =
+      typeof rec.sherifEditFileLink === "string" && /^https?:\/\//i.test(rec.sherifEditFileLink.trim())
+        ? rec.sherifEditFileLink.trim().slice(0, 500)
+        : undefined;
+    const comment =
+      typeof rec.comment === "string" && rec.comment.trim()
+        ? rec.comment.trim().slice(0, 800)
+        : undefined;
+
+    if (
+      !dueDate &&
+      !priority &&
+      !description &&
+      (!appendBriefItems || appendBriefItems.length === 0) &&
+      !sherifEditNote &&
+      !comment
+    ) {
+      return null;
+    }
+
+    return {
+      type: "edit_task_details",
+      taskId,
+      taskTitle: matchedToolTask?.title ?? matchedPoolTask?.title ?? (rawTaskTitle || undefined),
+      ...(dueDate ? { dueDate } : {}),
+      ...(priority ? { priority } : {}),
+      ...(description ? { description } : {}),
+      ...(appendBriefItems && appendBriefItems.length > 0 ? { appendBriefItems } : {}),
+      ...(sherifEditNote ? { sherifEditNote } : {}),
+      ...(sherifEditFileName ? { sherifEditFileName } : {}),
+      ...(sherifEditFileLink ? { sherifEditFileLink } : {}),
+      ...(comment ? { comment } : {}),
+    };
+  }
+
+  if (type === "add_payroll_adjustment") {
+    const resolved = resolveWorkerMatchesFromRaw(rec.workerId ?? rec.workerName, roster, Boolean(ctx));
+    const workerId = resolved.ids[0] ?? "";
+    if (!workerId) return null;
+
+    const rawAdjType = typeof (rec.adjustmentType ?? rec.kind) === "string"
+      ? String(rec.adjustmentType ?? rec.kind).trim().toLowerCase()
+      : "bonus";
+    const adjustmentType = (
+      VALID_ADJUSTMENT_TYPES.has(rawAdjType) ? rawAdjType : "bonus"
+    ) as "bonus" | "deduction" | "advance" | "allowance";
+    const amountRaw = Number(rec.amount);
+    if (!Number.isFinite(amountRaw) || amountRaw <= 0 || amountRaw > 500_000) return null;
+    const amount = Math.round(amountRaw * 100) / 100;
+    const date =
+      typeof rec.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.date.trim())
+        ? rec.date.trim()
+        : ctx?.todayCairoYmd ?? new Date().toISOString().slice(0, 10);
+    const reason =
+      typeof rec.reason === "string" && rec.reason.trim()
+        ? rec.reason.trim().slice(0, 300)
+        : "Approved payroll adjustment";
+
+    return {
+      type: "add_payroll_adjustment",
+      workerId,
+      workerName: resolved.names[0] ?? (typeof rec.workerName === "string" ? rec.workerName.trim() : undefined),
+      adjustmentType,
+      amount,
+      date,
+      reason,
+    };
+  }
+
   return null;
 }
 
@@ -1426,6 +1774,7 @@ export function sanitizeAdminAiDrafts(
   role: AdminRole,
   ctx?: AdminAiWorkspaceContext,
   fallbackPromptText?: string,
+  history?: AdminAiHistoryTurn[],
 ): AdminAiDraft[] {
   const candidates: unknown[] = [];
   if (Array.isArray(rawDrafts)) candidates.push(...rawDrafts);
@@ -1434,7 +1783,7 @@ export function sanitizeAdminAiDrafts(
   const out: AdminAiDraft[] = [];
   const seen = new Set<string>();
   for (const item of candidates) {
-    const clean = sanitizeAdminAiDraft(item, role, ctx, fallbackPromptText);
+    const clean = sanitizeAdminAiDraft(item, role, ctx, fallbackPromptText, history);
     if (!clean) continue;
     const key =
       clean.type === "create_task"
@@ -1713,6 +2062,7 @@ export function parseTaskDraftsFromPrompt(
 export function parseAgentDraftsFromPrompt(
   message: string,
   ctx: AdminAiWorkspaceContext,
+  history?: AdminAiHistoryTurn[],
 ): AdminAiDraft[] {
   const trimmed = message.trim();
   if (!trimmed) return [];
@@ -1722,7 +2072,10 @@ export function parseAgentDraftsFromPrompt(
   const canHr = role === "super_admin" || role === "hr_admin";
   const out: AdminAiDraft[] = [];
 
-  // 1. Report generation intent
+  const carryover = resolveConversationContextCarryover(trimmed, history, ctx.todayCairoYmd);
+  const directType = normalizeReportType("", trimmed);
+
+  // 1. Report generation intent (explicit request OR follow-up domain switch in a report/dated conversation)
   const asksReport =
     /\b(generate|build|create|make|export|prepare|download|give\s+me|show\s+me|pull)\b[^.!?\n]{0,50}\b(report|csv|pdf|sheet|ledger)\b/i.test(
       q,
@@ -1730,41 +2083,65 @@ export function parseAgentDraftsFromPrompt(
     /\b(attendance|payroll|projects?|tasks?|workload|exceptions?|reimbursements?)\s+(?:breakdown\s+)?report\b/i.test(
       q,
     ) ||
-    /(طلعلي|طلع|اعمللي|اعملي|جهزلي|جهز|صدر|تصدير|عايز|عاوز|هات|اعرض)\s*.{0,35}?(تقرير|شيت|كشف\s*مرتبات|ملف\s*اكسيل|excel|csv|pdf)/i.test(
+    /(طلعلي|طلع|اديني|إديني|اعمللي|اعملي|جهزلي|جهز|صدر|تصدير|عايز|عاوز|هات|اعرض)\s*.{0,40}?(تقرير|ريبورت|شيت|كشف\s*مرتبات|ملف\s*اكسيل|excel|csv|pdf)/i.test(
       trimmed,
     ) ||
-    /(تقرير)\s+(الحضور|المرتبات|الرواتب|المشاريع|المهام|التاسكات|الشغل|الاستثناءات|المصاريف|الاكونت|الأكونت|الاداء|الأداء)/.test(
+    /(تقرير|ريبورت)\s+(?:عن\s+|لـ?\s*|بخصوص\s+)?(الحضور|المرتبات|الرواتب|المشاريع|المهام|التاسكات|الناس|الشغل|الاستثناءات|المصاريف|الاكونت|الأكونت|الاداء|الأداء)/.test(
       trimmed,
-    );
+    ) ||
+    (carryover.isFollowUp &&
+      (carryover.wasReportConversation || Boolean(carryover.inheritedDateRange)) &&
+      directType !== null);
 
   if (asksReport) {
-    let reportType = normalizeReportType("", trimmed);
+    let reportType = directType;
     if (!reportType) {
       reportType = role === "hr_admin" ? "attendance" : "projects_tasks";
     }
     // Check role compatibility — never emit forbidden report draft
     const allowedReport =
       role === "super_admin" ||
+      reportType === "worker_scorecard" ||
       (role === "hr_admin" && HR_REPORT_TYPES.has(reportType)) ||
       (role === "ops_admin" && OPS_REPORT_TYPES.has(reportType));
     if (allowedReport) {
       const period = normalizeReportPeriod("", trimmed);
-      const parsedDate = parseDateRangeFromText(trimmed, ctx.todayCairoYmd);
+      const parsedDate = carryover.currentDateRange ?? carryover.inheritedDateRange;
       const amFilter = resolveAmEmailsFromRaw(trimmed)[0];
       const matchedProj = canOps ? matchProjectInContext(undefined, undefined, trimmed, ctx) : null;
+      const matchedWorker =
+        reportType === "worker_scorecard"
+          ? matchWorkersInText(trimmed, getAllRoster(ctx)).ids[0]
+          : undefined;
+      const reportTitleMap: Record<AdminAiReportType, string> = {
+        attendance: "HR Attendance & Hours Report",
+        payroll: "Payroll Summary Report (HR-POL-2026)",
+        exceptions_reimbursements: "Exceptions & Reimbursements Report",
+        projects_tasks: "Projects & Tasks Delivery Report",
+        am_workload: "Account Manager Workload Report",
+        executive_overview: "Executive Operations & HR Overview",
+        worker_scorecard: "Team Member Performance Scorecard",
+        client_leads_portals: "Client Leads & Rollout Portals Report",
+      };
+      const generatedTitle = parsedDate
+        ? `${reportTitleMap[reportType]} (${parsedDate.label})`
+        : undefined;
       const draft = sanitizeAdminAiDraft(
         {
           type: "generate_report",
           reportType,
           period,
+          ...(generatedTitle ? { title: generatedTitle } : {}),
           ...(parsedDate?.lastDays ? { lastDays: parsedDate.lastDays } : {}),
           ...(parsedDate ? { startDate: parsedDate.fromDate, endDate: parsedDate.toDate } : {}),
           ...(amFilter ? { filterAmEmail: amFilter } : {}),
           ...(matchedProj ? { filterProjectId: matchedProj.id } : {}),
+          ...(matchedWorker ? { filterWorkerId: matchedWorker } : {}),
         },
         role,
         ctx,
         trimmed,
+        history,
       );
       if (draft) out.push(draft);
     }
@@ -2009,8 +2386,131 @@ export function parseAgentDraftsFromPrompt(
     }
   }
 
+  // 7b. Approve / Reject Pending Reimbursement (HR / Super Admin)
+  if (
+    canHr &&
+    ctx.toolStore?.hrReimbursements &&
+    (/\b(approve|accept|reject|deny|decline)\b[^.!?\n]{0,45}\b(reimbursement|expense|claim|quote)\b/i.test(
+      q,
+    ) ||
+      /(وافق|اعتمد|اقبل|ارفض|رفض)\s*(على\s*)?(طلب\s*)?(مصروف|مصاريف|عهدة|استرداد|مأمورية)/.test(
+        trimmed,
+      ))
+  ) {
+    const pendingReimbs = ctx.toolStore.hrReimbursements.filter(
+      (r) => r.stage === "pre_approval" || r.stage === "review",
+    );
+    const matchedR =
+      pendingReimbs.find((r) => containsToken(q, r.workerName.toLowerCase())) ??
+      pendingReimbs[0];
+    if (matchedR) {
+      const isReject = /\b(reject|deny|decline)\b/i.test(q) || /(ارفض|رفض)/.test(trimmed);
+      const decision = isReject
+        ? "reject"
+        : matchedR.stage === "pre_approval" && matchedR.type === "purchase"
+          ? "approve_quote"
+          : "approve_final";
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "review_reimbursement",
+          reimbursementId: matchedR.id,
+          workerId: matchedR.workerId,
+          workerName: matchedR.workerName,
+          reimbursementType: matchedR.type,
+          stage: matchedR.stage,
+          amount: matchedR.invoiceAmount ?? matchedR.amount,
+          payoutMethod: /\binstant\b|فوري/i.test(trimmed) ? "instant_transfer" : "payroll",
+          purpose: matchedR.purpose,
+          decision,
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 7c. Add Payroll Adjustment (Bonus / Deduction / Advance / Allowance — HR / Super Admin)
+  if (
+    canHr &&
+    (/\b(add|give|apply|record|grant)\b[^.!?\n]{0,45}\b(bonus|deduction|penalty|advance|allowance)\b/i.test(
+      q,
+    ) ||
+      /(?:ضيف|أضف|اضف|ادي|اعمل|سجل|اخصم|خصم)\s*(?:بونص|مكافأة|مكافاه|خصم|سلفة|بدل)/.test(
+        trimmed,
+      ))
+  ) {
+    const roster = getAllRoster(ctx);
+    const matchedW = matchWorkersInText(trimmed, roster);
+    const amtMatch = trimmed.match(/(\d+(?:\.\d{1,2})?)\s*(?:egp|le|جنيه|ج\.م)?/i);
+    const amtVal = amtMatch ? Number(amtMatch[1]) : 0;
+    if (matchedW.ids.length > 0 && amtVal > 0) {
+      const adjType: "bonus" | "deduction" | "advance" | "allowance" =
+        /\bdeduction|penalty\b|خصم|اخصم|جزاء/i.test(trimmed)
+          ? "deduction"
+          : /\badvance\b|سلفة/i.test(trimmed)
+            ? "advance"
+            : /\ballowance\b|بدل/i.test(trimmed)
+              ? "allowance"
+              : "bonus";
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "add_payroll_adjustment",
+          workerId: matchedW.ids[0],
+          workerName: matchedW.names[0],
+          adjustmentType: adjType,
+          amount: amtVal,
+          date: ctx.todayCairoYmd,
+          reason: trimmed.slice(0, 200),
+        },
+        role,
+        ctx,
+      );
+      if (draft) out.push(draft);
+    }
+  }
+
+  // 7d. Edit Task Details (Due date / Priority / Sherif edit note / Comment — Ops / Super Admin)
+  let matchedTaskEdit = false;
+  if (
+    canOps &&
+    ctx.ops &&
+    (/\b(change|update|extend|set|post|add)\b[^.!?\n]{0,50}\b(due\s*date|deadline|priority|sherif\s*edit|comment)\b/i.test(
+      q,
+    ) ||
+      /(عدل|عدّل|غير|غيّر|مد|زود|ضيف)\s*(?:ميعاد|تاريخ\s*التسليم|الأولوية|اولوية|تعديل\s*شريف|كومنت|تعليق)/.test(
+        trimmed,
+      ))
+  ) {
+    const toolTasks = ctx.toolStore?.tasks ?? [];
+    const matchedT =
+      toolTasks.find((t) => t.title.length >= 3 && q.includes(t.title.toLowerCase())) ??
+      ctx.ops.pendingApprovalTasks.find((t) => t.title.length >= 3 && q.includes(t.title.toLowerCase()));
+    if (matchedT) {
+      const dueDate = parseCairoDueDateFromText(trimmed, ctx.todayCairoYmd);
+      const isSherifEditReq = /\bsherif\s*edit\b|تعديل\s*شريف/i.test(trimmed);
+      const isCommentReq = /\bcomment\b|كومنت|تعليق/i.test(trimmed);
+      const draft = sanitizeAdminAiDraft(
+        {
+          type: "edit_task_details",
+          taskId: matchedT.id,
+          taskTitle: matchedT.title,
+          ...(dueDate ? { dueDate } : {}),
+          ...(isSherifEditReq ? { sherifEditNote: trimmed.slice(0, 400) } : {}),
+          ...(isCommentReq && !isSherifEditReq ? { comment: trimmed.slice(0, 400) } : {}),
+        },
+        role,
+        ctx,
+      );
+      if (draft) {
+        out.push(draft);
+        matchedTaskEdit = true;
+      }
+    }
+  }
+
   // 8. Create Task(s) intent (also works in compound prompts alongside create_project / generate_report!)
-  if (canOps && hasTaskCreationIntent(trimmed)) {
+  if (canOps && !matchedTaskEdit && hasTaskCreationIntent(trimmed)) {
     const taskDrafts = parseTaskDraftsFromPrompt(trimmed, ctx);
     for (const td of taskDrafts) {
       out.push(td);
@@ -2026,7 +2526,12 @@ export function parseAgentDraftsFromPrompt(
 export function buildAdminSystemPrompt(
   role: AdminRole,
   serializedContext: string,
-  opts?: { dialect?: AdminAiDialect; voiceMode?: boolean },
+  opts?: {
+    dialect?: AdminAiDialect;
+    voiceMode?: boolean;
+    activeContextHint?: string;
+    sessionMemoryBlock?: string;
+  },
 ): string {
   const allowedDraftTypes = Object.entries(DRAFT_ROLE_ALLOWLIST)
     .filter(([, roles]) => roles.includes(role))
@@ -2050,6 +2555,7 @@ export function buildAdminSystemPrompt(
     schemaExamples.push(
       `- create_task: {"type":"create_task","title":"...","description":"...","department":"design|development|marketing|management|operations|general","priority":"low|medium|high|urgent","dueDate":"YYYY-MM-DD","workerIds":["<id>"],"projectId":"<id>","accountId":"<id>","briefItems":[{"title":"...","link":"https://...","description":"..."}]}`,
       `- update_task: {"type":"update_task","action":"${role === "super_admin" ? "status|approve|reject|reassign" : "status|reject|reassign"}","taskId":"<id>","status":"${role === "super_admin" ? "assigned|in-progress|edit|pending-approval|completed" : "assigned|in-progress|edit|pending-approval"}","assignedTo":["<workerId>"],"rejectionReason":"..."} (NOTE: ONLY Sherif/super_admin can mark completed; AMs move tasks to edit or pending-approval "Review by Sherif")`,
+      `- edit_task_details: {"type":"edit_task_details","taskId":"<id>","dueDate":"YYYY-MM-DD","priority":"high","description":"...","sherifEditNote":"...","comment":"..."}`,
       `- create_project: {"type":"create_project","name":"...","clientName":"...","description":"...","status":"active","accountId":"<id>"${role === "super_admin" ? ',"accountManagerEmails":["doaa@mft.com"]' : ""}}`,
       `- create_workspace_account: {"type":"create_workspace_account","name":"...","industry":"...","priority":"high|normal|low"${role === "super_admin" ? ',"ownerEmail":"doaa@mft.com"' : ""}}`,
     );
@@ -2062,6 +2568,8 @@ export function buildAdminSystemPrompt(
   if (role === "super_admin" || role === "hr_admin") {
     schemaExamples.push(
       `- review_exception: {"type":"review_exception","exceptionId":"<id>","decision":"approved|rejected","reviewNote":"..."}`,
+      `- review_reimbursement: {"type":"review_reimbursement","reimbursementId":"<id>","decision":"approve_quote|approve_final|reject","amount":250,"payoutMethod":"payroll|instant_transfer","note":"..."}`,
+      `- add_payroll_adjustment: {"type":"add_payroll_adjustment","workerId":"<id>","adjustmentType":"bonus|deduction|advance|allowance","amount":500,"date":"YYYY-MM-DD","reason":"..."}`,
       `- review_worker: {"type":"review_worker","workerId":"<id>","decision":"approved|rejected"}`,
       `- send_hr_alert: {"type":"send_hr_alert","title":"...","message":"...","alertType":"system_announcement","priority":"high|medium|low","recipient":"all|department|individual","department":"...","workerIds":["<id>"]}`,
     );
@@ -2073,10 +2581,10 @@ export function buildAdminSystemPrompt(
 
   const allowedReports =
     role === "super_admin"
-      ? "attendance|payroll|exceptions_reimbursements|projects_tasks|am_workload"
+      ? "attendance|payroll|exceptions_reimbursements|projects_tasks|am_workload|executive_overview|worker_scorecard|client_leads_portals"
       : role === "hr_admin"
-        ? "attendance|payroll|exceptions_reimbursements"
-        : "projects_tasks|am_workload";
+        ? "attendance|payroll|exceptions_reimbursements|worker_scorecard"
+        : "projects_tasks|am_workload|worker_scorecard";
   schemaExamples.push(
     `- generate_report: {"type":"generate_report","reportType":"${allowedReports}","period":"today|week|cycle|month|all","lastDays":10,"startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","title":"..."}`,
     "Example fence:",
@@ -2101,16 +2609,21 @@ export function buildAdminSystemPrompt(
   const toolGuidance =
     role === "hr_admin"
       ? "2. STRICT GROUNDING & TOOLS: ALWAYS call `get_worker_details` or `get_hr_and_payroll_summary` whenever the user asks about a specific worker, attendance history, pending exceptions/reimbursements, penalties/adjustments, or exact HR-POL-2026 numbers — NEVER rely on truncated snapshot previews or guess!"
-      : `2. STRICT GROUNDING & TOOLS: ALWAYS call the read tools (\`search_tasks\`, \`get_project_details\`, \`find_team_members\`, \`search_client_vault\`, \`get_am_workspace_overview\`, \`get_worker_details\`${role === "super_admin" ? ", `get_hr_and_payroll_summary`" : ""}) whenever the user asks about specific tasks, Brief & Strategy, Submissions, Edits by Sherif (تعديلات شريف), team specialties (e.g. Media Buyer / الميديا باير), a project's full breakdown, Client Data Vault links (Canva/Drive/Figma/Strategy/Calendar/Mood Boards), AM workloads, or worker details — NEVER invent facts, URLs, names, counts, dates, or statuses! If a tool returns no match, explicitly state it was not found.
+      : `2. STRICT GROUNDING & TOOLS: ALWAYS call the read tools (\`search_tasks\`, \`get_project_details\`, \`find_team_members\`, \`search_client_vault\`, \`get_am_workspace_overview\`, \`get_client_portals\`, \`get_worker_details\`${role === "super_admin" ? ", `get_hr_and_payroll_summary`, `search_submissions_and_leads`, `search_activity_logs`" : ""}) whenever the user asks about specific tasks, Brief & Strategy, Submissions, Edits by Sherif (تعديلات شريف), team specialties, a project's full breakdown, Client Portals/Deliverables, Client Data Vault links, AM workloads, worker details${role === "super_admin" ? ", inbound leads/submissions, or activity log audits" : ""} — NEVER invent facts, URLs, names, counts, dates, or statuses! If a tool returns no match, explicitly state it was not found.
 2c. ZERO HALLUCINATION, SPECIALTIES & DATE WINDOWS:
 - NEVER invent worker IDs or URL slugs (e.g. NEVER turn client project "Mohamed Foad barber" into workerId "mohamed-fouad", and NEVER invent placeholder URLs like example.com). Always use exact [id:...] values from Team Directory or find_team_members.
 - When assigning by role/specialty ("Assigned Media Buyer" / "الميديا باير" / "Graphic Designer" / "الديزاينر"), call find_team_members to look up the real approved specialist.
 - When resolving Arabic/Egyptian phonetic names ("الموني ميكرز", "بصلتي", "سيلك ميدو", "محمد الشويحي"), match carefully to the real project/worker (e.g. Money Makers, Boslaty, Silk Meadow, Mohamed Elshuwihy).
-- Whenever the user asks about "last N days" / "آخر N أيام" (or "yesterday" / "last week" / "this month"), ALWAYS pass lastDays / fromDate / toDate to search_tasks AND set lastDays/startDate/endDate on any generate_report draft — NEVER return older out-of-range tasks as if they happened in that period.`;
+- Whenever the user asks about "last N days" / "آخر N أيام" (or "yesterday" / "last week" / "this month" / "من 25 شهر 10 لحد 25 شهر 11"), ALWAYS pass lastDays / fromDate / toDate to search_tasks (or scope="period_attendance" / "period_payroll" with fromDate & toDate to get_hr_and_payroll_summary) AND set lastDays/startDate/endDate on any generate_report draft — NEVER return older/wrong-period data as if it matched that window.
+2d. MULTI-TURN FOLLOW-UP CONTINUITY:
+- Always preserve the active date range, project, or worker discussed in recent turns when the user sends a short follow-up (e.g. "طب ك hr و حضور", "طب والمرتبات؟", "what about attendance?", "نفس الفترة كـ HR").
+- Whenever a Super Admin or HR Admin asks about HR/attendance over a date range (direct or inherited from the prior turn), call \`get_hr_and_payroll_summary\` with \`scope: "period_attendance"\` (or \`"period_payroll"\`) and exact \`fromDate\` / \`toDate\`, summarize the per-worker hours, days worked, late arrivals, and zero-attendance staff, AND emit a \`generate_report\` card inside \`mft-actions\` with exact \`startDate\` & \`endDate\`.`;
 
   return [
     "You are MFT Super AI, the complete executive operations & HR copilot inside MFT Studio OS.",
     roleBoundary,
+    ...(opts?.sessionMemoryBlock ? [opts.sessionMemoryBlock] : []),
+    ...(opts?.activeContextHint ? [`ACTIVE CONVERSATION CONTEXT:\n${opts.activeContextHint}`] : []),
     "RULES:",
     dialectRule,
     ...(voiceRule ? [voiceRule] : []),
@@ -2156,7 +2669,7 @@ function detectRoleBoundaryViolation(message: string, role: AdminRole): "hr_deni
 export function runAdminAiLocal(
   message: string,
   ctx: AdminAiWorkspaceContext,
-  opts?: { dialect?: AdminAiDialect; voiceMode?: boolean },
+  opts?: { dialect?: AdminAiDialect; voiceMode?: boolean; history?: AdminAiHistoryTurn[] },
 ): {
   reply: string;
   actions: AdminAiAction[];
@@ -2208,7 +2721,7 @@ export function runAdminAiLocal(
   }
 
   // 2. Confirmed Action & Report Draft Intents (never mutates DB directly — produces 1-click cards)
-  const parsedAgentDrafts = parseAgentDraftsFromPrompt(message, ctx);
+  const parsedAgentDrafts = parseAgentDraftsFromPrompt(message, ctx, opts?.history);
   if (parsedAgentDrafts.length > 0) {
     const first = parsedAgentDrafts[0];
     const allTasks = parsedAgentDrafts.every((d) => d.type === "create_task");
@@ -2235,6 +2748,9 @@ export function runAdminAiLocal(
         exceptions_reimbursements: "تقرير الاستثناءات والمصاريف",
         projects_tasks: "تقرير المشاريع والتاسكات",
         am_workload: "تقرير حجم شغل الأكونت مانجرز",
+        executive_overview: "التقرير التنفيذي الشامل (العمليات والـ HR)",
+        worker_scorecard: "بطاقة تقييم وأداء الموظف",
+        client_leads_portals: "تقرير العملاء المحتملين وبورتال العملاء",
       };
       reply = eg
         ? `تمام! جهزتلك **${repLabelsAr[first.reportType]}** تحت — تقدر تشوف الأرقام والجدول وتحمّله **CSV** أو تطبعه **PDF** بضغطة واحدة.`

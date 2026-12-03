@@ -55,8 +55,10 @@ export interface AiToolCallRecord {
 export interface AiToolGatewayInput extends AiGatewayInput {
   tools?: AiToolDefinition[];
   executeTool?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
-  /** Maximum tool-calling rounds before forcing a final synthesis turn (capped at 3). */
+  /** Maximum tool-calling rounds before forcing a final synthesis turn (capped at 5). */
   maxToolRounds?: number;
+  /** Reasoning tier: "deep" prioritizes stronger models for multi-domain analysis. */
+  reasoningTier?: "standard" | "deep";
 }
 
 export interface AiAttemptLog {
@@ -95,10 +97,20 @@ const DEFAULT_PROVIDER_ORDER: AiProviderId[] = [
 
 export const GEMINI_DEFAULT_MODELS = [
   "gemini-3.8-flash",
+  "gemini-2.5-flash",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-flash-lite-latest",
   "gemini-3-flash-preview",
+] as const;
+
+export const GEMINI_DEEP_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-2.5-pro",
+  "gemini-2.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-flash-lite-latest",
 ] as const;
 
 export const GROQ_TOOL_MODELS = [
@@ -356,6 +368,7 @@ async function callOpenAiSingleTurn(params: {
   tools?: AiToolDefinition[];
   maxTokens: number;
   temperature: number;
+  reasoningEffort?: "low" | "medium";
   fetchImpl: typeof fetch;
   timeoutMs: number;
 }): Promise<{
@@ -387,7 +400,7 @@ async function callOpenAiSingleTurn(params: {
     messages: params.messages,
   };
   if (params.provider === "groq" && supportsGroqReasoningEffort(params.model)) {
-    body.reasoning_effort = "low";
+    body.reasoning_effort = params.reasoningEffort ?? "low";
   }
   if (allowTools && params.tools) {
     body.tools = toOpenAiTools(params.tools);
@@ -437,6 +450,7 @@ async function runOpenAiWithToolLoop(params: {
   maxToolRounds: number;
   maxTokens: number;
   temperature: number;
+  reasoningEffort?: "low" | "medium";
   fetchImpl: typeof fetch;
   timeoutMs: number;
 }): Promise<{
@@ -472,6 +486,7 @@ async function runOpenAiWithToolLoop(params: {
       tools: isFinalSynthesisRound ? undefined : params.tools,
       maxTokens: params.maxTokens,
       temperature: params.temperature,
+      reasoningEffort: params.reasoningEffort,
       fetchImpl: params.fetchImpl,
       timeoutMs: params.timeoutMs,
     });
@@ -894,7 +909,9 @@ export async function callAiGatewayWithTools(
     typeof input.temperature === "number" && input.temperature > 0 && input.temperature <= 1.2
       ? input.temperature
       : 0.25;
-  const maxToolRounds = Math.min(3, Math.max(0, input.maxToolRounds ?? 3));
+  const maxToolRounds = Math.min(5, Math.max(0, input.maxToolRounds ?? 4));
+  const reasoningTier = input.reasoningTier === "deep" ? "deep" : "standard";
+  const groqReasoningEffort: "low" | "medium" = reasoningTier === "deep" ? "medium" : "low";
   const hasTools = Boolean(input.tools && input.tools.length > 0 && input.executeTool && maxToolRounds > 0);
 
   const order = resolveProviderOrder(env);
@@ -963,7 +980,8 @@ export async function callAiGatewayWithTools(
       if (!key) continue;
       const preferVertex = cleanEnv(env, "GEMINI_USE_VERTEX") === "1";
       const isAqKey = key.startsWith("AQ.");
-      const models = dedupeModels([cleanEnv(env, "GEMINI_MODEL"), ...GEMINI_DEFAULT_MODELS]);
+      const geminiList = reasoningTier === "deep" ? GEMINI_DEEP_MODELS : GEMINI_DEFAULT_MODELS;
+      const models = dedupeModels([cleanEnv(env, "GEMINI_MODEL"), ...geminiList]);
 
       // Default ALL keys (AIza... and AQ....) to generativelanguage.googleapis.com/v1beta.
       // Only use aiplatform.googleapis.com when GEMINI_USE_VERTEX=1 OR as fallback on 401/403 for AQ. keys.
@@ -1035,6 +1053,7 @@ export async function callAiGatewayWithTools(
           maxToolRounds,
           maxTokens,
           temperature: Math.max(0.2, temperature),
+          reasoningEffort: groqReasoningEffort,
           fetchImpl,
           timeoutMs,
         });
