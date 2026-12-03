@@ -36,7 +36,7 @@ import { chargeableMinutes, policyConfigFromSettings } from "@/lib/admin/hrPolic
 import { CAIRO_TZ, cairoYmd, cairoYmdAtMinutes, formatCairoTime } from "@/lib/admin/cairoTime";
 import { computeAllowedShiftMs } from "@/lib/admin/shiftLifecycle";
 import { DEFAULT_HR_SETTINGS, type HrSettings } from "@/lib/admin/hrReports";
-import { subscribeHrSettings } from "@/lib/admin/hrSettings";
+import { subscribeHrSettings, subscribePermissionLedger, type PermissionLedgerDoc } from "@/lib/admin/hrSettings";
 
 interface ExceptionRequest {
   id: string;
@@ -210,6 +210,7 @@ export default function AdminExceptionsPage() {
   const [previewScreenshot, setPreviewScreenshot] = useState<string | null>(null);
   const [workersById, setWorkersById] = useState<Map<string, InsightWorker>>(new Map());
   const [hrSettings, setHrSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
+  const [ledger, setLedger] = useState<PermissionLedgerDoc[]>([]);
   const [currentUser, setCurrentUser] = useState<{ uid: string; email: string; role: AdminRole } | null>(null);
   const policyCfg = useMemo(() => policyConfigFromSettings(hrSettings), [hrSettings]);
 
@@ -240,6 +241,8 @@ export default function AdminExceptionsPage() {
       unsub();
     };
   }, []);
+
+  useEffect(() => subscribePermissionLedger(setLedger), []);
 
   const isSelfLockedRequest = (req: ExceptionRequest | undefined | null): boolean =>
     isSelfOwnedHrRecord(req, currentUser?.uid, currentUser?.email, currentUser?.role);
@@ -415,25 +418,30 @@ export default function AdminExceptionsPage() {
     }
     if (!allowedByRoleIds.length) return;
 
-    // HR-POL-2026: validate annual/emergency leave and monthly permission quotas before approving.
+    // HR-POL-2026: validate annual/emergency leave and monthly permission quotas before approving (cumulative across bulk batch).
     const blocked: string[] = [];
+    const simulatedItems = items.map((x) => ({ ...x }));
     const ids = allowedByRoleIds.filter((id) => {
-      const e = byId(id);
+      const e = simulatedItems.find((x) => x.id === id);
       if (!e || !e.workerId) return true;
       if (e.type === "annual_leave" || e.type === "emergency_leave") {
-        const res = checkAnnualLeave(e, workersById.get(e.workerId), items, policyCfg, hrSettings.policy2026EffectiveFrom);
+        const res = checkAnnualLeave(e, workersById.get(e.workerId), simulatedItems, policyCfg, hrSettings.policy2026EffectiveFrom);
         if (res && !res.verdict.ok) {
           blocked.push(`${e.workerName ?? "Worker"}: ${res.verdict.reasonAr}`);
           return false;
         }
       }
       if (e.type === "advance_late" || e.type === "early_permission") {
-        const res = checkMonthlyPermission(e, items, policyCfg);
+        const res = checkMonthlyPermission(e, simulatedItems, policyCfg, {
+          ledger,
+          monthStartDay: hrSettings.monthStartDay,
+        });
         if (!res.verdict.ok) {
           blocked.push(`${e.workerName ?? "Worker"}: ${res.verdict.reasonAr}`);
           return false;
         }
       }
+      e.status = "approved";
       return true;
     });
     if (blocked.length) {
@@ -1154,6 +1162,8 @@ export default function AdminExceptionsPage() {
                       cfg={policyCfg}
                       defaultHourlyRate={hrSettings.defaultHourlyRate || 31.25}
                       policyEffectiveFrom={hrSettings.policy2026EffectiveFrom}
+                      ledger={ledger}
+                      monthStartDay={hrSettings.monthStartDay}
                     />
 
                     {(e.screenshotUrl || e.supportingEvidence) && (() => {

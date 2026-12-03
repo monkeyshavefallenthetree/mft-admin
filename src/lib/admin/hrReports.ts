@@ -8,6 +8,8 @@ import {
   type CycleUsage,
   evaluateClockIn,
   evaluateEarlyLeave,
+  countWorkingLeaveDaysInRange,
+  effectiveLeaveDaysForRequest,
   isPolicy2026Active,
   payableOvertimeForDay,
   policyConfigFromSettings,
@@ -323,6 +325,39 @@ export function getPayrollCycleRange(
 
   const label = `${start.toLocaleDateString("en-US", { timeZone: CAIRO_TZ, month: "short", day: "numeric" })} – ${end.toLocaleDateString("en-US", { timeZone: CAIRO_TZ, month: "short", day: "numeric", year: "numeric" })}`;
   return { start, end, label };
+}
+
+/** Previous monthly payroll cycle before the one containing `targetDate` (boundary-safe). */
+export function getPreviousPayrollCycleRange(
+  targetDate: Date = new Date(),
+  monthStartDay: number = 21,
+): { start: Date; end: Date; label: string } {
+  const cur = getPayrollCycleRange(targetDate, monthStartDay);
+  const prevAnchorYmd = addDaysToYmd(cairoYmd(cur.start), -1);
+  return getPayrollCycleRange(new Date(`${prevAnchorYmd}T12:00:00Z`), monthStartDay);
+}
+
+/** Counts chargeable working leave days overlapping `[periodStartYmd, periodEndYmd]`, clipping cross-cycle ranges. */
+export function effectiveLeaveDaysInRange(
+  req: { exceptionDate?: string; endDate?: string | null; leaveDays?: number | null },
+  periodStartYmd: string,
+  periodEndYmd: string,
+  weekendDays: number[] = [5, 6],
+  holidays: Array<string | { date: string; endDate?: string }> = [],
+): number {
+  const start = String(req.exceptionDate || "");
+  if (!start) return 0;
+  const end = req.endDate && String(req.endDate) > start ? String(req.endDate) : start;
+  if (end < periodStartYmd || start > periodEndYmd) return 0;
+  if (end === start) {
+    return effectiveLeaveDaysForRequest(req, weekendDays, holidays);
+  }
+  const clippedStart = start < periodStartYmd ? periodStartYmd : start;
+  const clippedEnd = end > periodEndYmd ? periodEndYmd : end;
+  if (clippedStart === start && clippedEnd === end) {
+    return effectiveLeaveDaysForRequest(req, weekendDays, holidays);
+  }
+  return countWorkingLeaveDaysInRange(clippedStart, clippedEnd, weekendDays, holidays).workingDays;
 }
 
 /** Standard rolling window or payroll cycle range (Africa/Cairo boundaries). */
@@ -898,8 +933,10 @@ export function computePayrollForWorker(
   }
   consumeUnmatchedUpTo("9999-12-31", true);
 
-  const paidLeaveDays = Math.max(0, options?.paidLeaveDays ?? 0);
-  const unpaidLeaveDays = Math.max(0, options?.unpaidLeaveDays ?? 0);
+  const rawPaidLeave = Number(options?.paidLeaveDays);
+  const paidLeaveDays = Math.max(0, Number.isFinite(rawPaidLeave) ? rawPaidLeave : 0);
+  const rawUnpaidLeave = Number(options?.unpaidLeaveDays);
+  const unpaidLeaveDays = Math.max(0, Number.isFinite(rawUnpaidLeave) ? rawUnpaidLeave : 0);
   const paidLeavePay = paidLeaveDays * std * hr;
   basePay += paidLeavePay;
 
@@ -930,10 +967,13 @@ export function computePayrollForWorker(
         })
       : 0;
 
-  const totalExcusedLeave =
+  const rawApprovedLeave = Number(options?.approvedLeaveDays);
+  const rawExcusedLeave =
     options?.approvedLeaveDays != null
-      ? Math.max(0, Math.round(options.approvedLeaveDays))
-      : Math.max(0, Math.round(paidLeaveDays + unpaidLeaveDays));
+      ? Math.max(0, Number.isFinite(rawApprovedLeave) ? rawApprovedLeave : 0)
+      : Math.max(0, paidLeaveDays + unpaidLeaveDays);
+  // Floor so a 0.5-day leave (where the worker also clocked in for half the day) never excuses a full unrelated absent day.
+  const totalExcusedLeave = Math.floor(rawExcusedLeave + 1e-9);
   const absentDays = Math.max(0, expectedWorkDays - daysWorked - totalExcusedLeave);
   let absencePenalty = 0;
   if (absentDays > 0) {
@@ -955,15 +995,17 @@ export function computePayrollForWorker(
   if (options?.adjustments && options.adjustments.length > 0) {
     for (const adj of options.adjustments) {
       if (adj.status === "cancelled") continue;
+      const amt = Number(adj.amount);
+      if (!Number.isFinite(amt)) continue;
       if (adj.type === "advance") {
-        salaryAdvances += adj.amount;
+        salaryAdvances += amt;
       } else if (adj.type === "allowance") {
-        allowances += adj.amount;
-        if (adj.source === "reimbursement") reimbursements += adj.amount;
+        allowances += amt;
+        if (adj.source === "reimbursement") reimbursements += amt;
       } else if (adj.type === "bonus") {
-        manualBonuses += adj.amount;
+        manualBonuses += amt;
       } else if (adj.type === "deduction") {
-        manualDeductions += adj.amount;
+        manualDeductions += amt;
       }
     }
   }

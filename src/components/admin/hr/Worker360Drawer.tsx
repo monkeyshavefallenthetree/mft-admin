@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { DEPARTMENTS } from "@/lib/admin/constants";
 import { cairoYmd, formatCairoTime } from "@/lib/admin/cairoTime";
@@ -14,7 +14,7 @@ import {
   type PayrollAdjustment,
   type PayrollComputed,
 } from "@/lib/admin/hrReports";
-import { saveWorkerProfileDetails } from "@/lib/admin/hrSettings";
+import { saveWorkerProfileDetails, type ApprovedRequestRow } from "@/lib/admin/hrSettings";
 import { logActivity } from "@/lib/admin/activity";
 import { confirmDialog, toast } from "@/lib/admin/feedback";
 import { useHrLang } from "@/lib/admin/hrI18n";
@@ -46,6 +46,7 @@ interface Props {
   currentTaskNote?: string | null;
   settings: HrSettings;
   holidays?: HolidayItem[];
+  approvedRequests?: ApprovedRequestRow[];
   sessions?: WorkSession[];
   tasks?: Worker360TaskItem[];
   adjustments?: PayrollAdjustment[];
@@ -82,6 +83,7 @@ export default function Worker360Drawer({
   currentTaskNote,
   settings,
   holidays = [],
+  approvedRequests = [],
   sessions = [],
   tasks = [],
   adjustments = [],
@@ -113,6 +115,22 @@ export default function Worker360Drawer({
 
   const [manualSessionTarget, setManualSessionTarget] = useState<ManualSessionTarget | null | "new">(null);
   const [excuseOpen, setExcuseOpen] = useState<{ kind: ExcuseModalKind } | null>(null);
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const approvedOtByDate = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of approvedRequests) {
+      if (r.workerId !== worker.id || r.type !== "overtime" || !r.exceptionDate) continue;
+      const mins = Number(r.lateMinutes ?? r.overtimeMinutes ?? 0) || 0;
+      if (mins > 0) map.set(r.exceptionDate, (map.get(r.exceptionDate) ?? 0) + mins);
+    }
+    return map;
+  }, [approvedRequests, worker.id]);
 
   const workerSessions = useMemo(
     () =>
@@ -229,6 +247,7 @@ export default function Worker360Drawer({
   return (
     <ModalPortal onClose={onClose}>
       <div
+        dir={dir}
         className="fixed inset-0 z-[120] bg-zinc-950/60 backdrop-blur-sm flex items-center justify-end animate-fade-in"
         onClick={onClose}
       >
@@ -626,7 +645,7 @@ export default function Worker360Drawer({
 
             {/* TAB 2: CONTRACT & LEAVE */}
             {tab === "contract" && (
-              <WorkerLeaveProfileCard key={worker.id} worker={worker} adminEmail={adminEmail} />
+              <WorkerLeaveProfileCard key={worker.id} worker={worker} holidays={holidays} adminEmail={adminEmail} />
             )}
 
             {/* TAB 3: ATTENDANCE & SHIFTS */}
@@ -662,7 +681,13 @@ export default function Worker360Drawer({
                   <div className="space-y-2">
                     {workerSessions.map((s) => {
                       const dKey = sessionDateYmd(s) || s.date || "—";
-                      const hrs = Math.round(sessionHours(s, undefined, { standardHours: stdHours }) * 10) / 10;
+                      const approvedOtMins = approvedOtByDate.get(dKey) ?? s.overtimeMinutes ?? 0;
+                      const hrs = Math.round(
+                        sessionHours(s, liveNowMs, {
+                          standardHours: stdHours,
+                          approvedOvertimeMinutes: approvedOtMins,
+                        }) * 10,
+                      ) / 10;
                       const toDateSafe = (v: unknown): Date | null => {
                         if (!v) return null;
                         if (v instanceof Date) return v;

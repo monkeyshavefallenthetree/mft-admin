@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
 interface Props {
@@ -9,6 +9,8 @@ interface Props {
 }
 
 const emptySubscribe = () => () => {};
+// Tracks active ModalPortal stack so Escape only closes the topmost modal instead of dismissing underlying drawers.
+const modalStack: Array<{ id: symbol; onClose?: () => void }> = [];
 
 /**
  * Renders modal content directly into document.body using a React Portal.
@@ -22,16 +24,27 @@ export default function ModalPortal({ children, onClose }: Props) {
     () => true,
     () => false,
   );
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!isClient) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
+    const id = Symbol("modal");
+    const entry = { id, onClose: () => onCloseRef.current?.() };
+    modalStack.push(entry);
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && onClose) {
+      if (e.key !== "Escape") return;
+      if (document.querySelector('[role="alertdialog"]')) return;
+      const top = modalStack[modalStack.length - 1];
+      if (top?.id === id && onCloseRef.current) {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -39,8 +52,10 @@ export default function ModalPortal({ children, onClose }: Props) {
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", onKeyDown);
+      const idx = modalStack.findIndex((m) => m.id === id);
+      if (idx !== -1) modalStack.splice(idx, 1);
     };
-  }, [isClient, onClose]);
+  }, [isClient]);
 
   if (!isClient || typeof document === "undefined") return null;
 

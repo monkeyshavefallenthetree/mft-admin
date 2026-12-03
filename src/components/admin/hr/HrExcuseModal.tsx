@@ -100,22 +100,26 @@ export default function HrExcuseModal({
   const workingDaysCount = useMemo(() => {
     if (isOt || !startDate) return 0;
     const effEnd = endDate && endDate >= startDate ? endDate : startDate;
-    return (
-      effectiveLeaveDaysForRequest(
-        {
-          exceptionDate: startDate,
-          endDate: effEnd,
-        },
-        settings?.weekendDays || [5, 6],
-        holidays,
-      ) || 1
+    return effectiveLeaveDaysForRequest(
+      {
+        exceptionDate: startDate,
+        endDate: effEnd,
+      },
+      settings?.weekendDays || [5, 6],
+      holidays,
     );
-  }, [isOt, startDate, endDate, leaveType, settings?.weekendDays, holidays]);
+  }, [isOt, startDate, endDate, settings?.weekendDays, holidays]);
 
   const handleExcuse = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!startDate) {
       toast.warning(t("اختر التاريخ أولاً", "Select a start date first"));
+      return;
+    }
+    if (!isOt && workingDaysCount <= 0) {
+      toast.warning(
+        t("التاريخ المختار عطلة أسبوعية أو رسمية بالكامل", "Selected dates fall entirely on weekend/holiday"),
+      );
       return;
     }
     if (!reason.trim()) {
@@ -361,7 +365,7 @@ export default function HrExcuseModal({
               </button>
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || (!isOt && workingDaysCount <= 0)}
                 className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs rounded-lg shadow-xs cursor-pointer disabled:opacity-50 transition-colors"
               >
                 {saving

@@ -17,6 +17,9 @@ import {
   type LeaveLawType,
   type Policy2026Config,
 } from "@/lib/admin/hrPolicy2026";
+import { cairoYmd, cairoYmdAtMinutes } from "@/lib/admin/cairoTime";
+import { getPayrollCycleRange } from "@/lib/admin/hrReports";
+import type { PermissionLedgerDoc } from "@/lib/admin/hrSettings";
 
 export interface InsightWorker {
   id: string;
@@ -93,31 +96,54 @@ export function checkMonthlyPermission(
   req: InsightRequest,
   all: InsightRequest[],
   cfg: Policy2026Config,
+  opts?: { ledger?: PermissionLedgerDoc[]; monthStartDay?: number },
 ) {
-  const targetDate = req.exceptionDate || ymd(new Date());
-  const targetYm = targetDate.slice(0, 7);
-  const approvedInMonth = all.filter(
-    (r) =>
-      r.id !== req.id &&
-      r.workerId === req.workerId &&
-      (r.type === "advance_late" || r.type === "early_permission") &&
-      r.status === "approved" &&
-      (r.exceptionDate || "").slice(0, 7) === targetYm,
-  );
-  const approvedOnDate = approvedInMonth.filter((r) => r.exceptionDate === targetDate);
-  const dailyUsedMinutes = approvedOnDate.reduce(
-    (sum, r) => sum + chargeableMinutes(Number(r.lateMinutes) || 30, cfg),
-    0,
-  );
-  const sameKindAlreadyBooked = approvedOnDate.some((r) => r.type === req.type);
+  const targetDate = req.exceptionDate || cairoYmd();
+  const cycle = getPayrollCycleRange(new Date(`${targetDate}T12:00:00Z`), opts?.monthStartDay ?? 21);
+  const cycleStart = cairoYmd(cycle.start);
+  const cycleEnd = cairoYmd(cycle.end);
+
+  // Start from actual applied permissionLedger rows in the payroll cycle, then add any approved requests without a ledger entry yet.
+  const entries = new Map<string, { date: string; kind: "late" | "early_leave"; chargedMinutes: number }>();
+  for (const row of opts?.ledger ?? []) {
+    if (row.workerId !== req.workerId || row.status !== "applied" || !row.covered) continue;
+    if (!row.date || row.date < cycleStart || row.date > cycleEnd) continue;
+    const kind = row.kind === "early_leave" ? "early_leave" : "late";
+    entries.set(`${row.date}_${kind}`, {
+      date: row.date,
+      kind,
+      chargedMinutes: Number(row.chargedMinutes) || chargeableMinutes(Number(row.actualMinutes) || 30, cfg),
+    });
+  }
+  for (const r of all) {
+    if (r.id === req.id || r.workerId !== req.workerId || r.status !== "approved") continue;
+    if (r.type !== "advance_late" && r.type !== "early_permission") continue;
+    const d = r.exceptionDate || "";
+    if (!d || d < cycleStart || d > cycleEnd) continue;
+    const kind = r.type === "early_permission" ? "early_leave" : "late";
+    const key = `${d}_${kind}`;
+    if (!entries.has(key)) {
+      entries.set(key, {
+        date: d,
+        kind,
+        chargedMinutes: chargeableMinutes(Number(r.lateMinutes) || 30, cfg),
+      });
+    }
+  }
+
+  const cycleEntries = Array.from(entries.values());
+  const onDate = cycleEntries.filter((e) => e.date === targetDate);
+  const dailyUsedMinutes = onDate.reduce((sum, e) => sum + e.chargedMinutes, 0);
+  const reqKind = req.type === "early_permission" ? "early_leave" : "late";
+  const sameKindAlreadyBooked = onDate.some((e) => e.kind === reqKind);
   const usage: CycleUsage = {
-    count: approvedInMonth.length,
-    minutes: approvedInMonth.reduce((sum, r) => sum + chargeableMinutes(Number(r.lateMinutes) || 30, cfg), 0),
+    count: cycleEntries.length,
+    minutes: cycleEntries.reduce((sum, e) => sum + e.chargedMinutes, 0),
   };
   const requestedMins = Number(req.lateMinutes) || 30;
   const verdict = validatePermissionRequest(requestedMins, usage, cfg, {
     dailyUsedMinutes,
-    dailyUsedCount: approvedOnDate.length,
+    dailyUsedCount: onDate.length,
     sameKindAlreadyBooked,
   });
   return { usage, verdict };
@@ -130,6 +156,8 @@ export default function ExceptionPolicyInsight({
   cfg,
   defaultHourlyRate,
   policyEffectiveFrom,
+  ledger,
+  monthStartDay,
 }: {
   req: InsightRequest;
   worker: InsightWorker | undefined;
@@ -137,6 +165,8 @@ export default function ExceptionPolicyInsight({
   cfg: Policy2026Config;
   defaultHourlyRate: number;
   policyEffectiveFrom?: string;
+  ledger?: PermissionLedgerDoc[];
+  monthStartDay?: number;
 }) {
   if (req.type === "annual_leave" || req.type === "emergency_leave") {
     const res = checkAnnualLeave(req, worker, all, cfg, policyEffectiveFrom);
@@ -185,7 +215,7 @@ export default function ExceptionPolicyInsight({
   }
 
   if (req.type === "advance_late" || req.type === "early_permission") {
-    const { usage, verdict } = checkMonthlyPermission(req, all, cfg);
+    const { usage, verdict } = checkMonthlyPermission(req, all, cfg, { ledger, monthStartDay });
     const isEarly = req.type === "early_permission";
     return (
       <div
@@ -221,8 +251,8 @@ export default function ExceptionPolicyInsight({
   if (req.type === "overtime" && Number(req.lateMinutes) > 0) {
     const rate = worker?.hourlyRate || defaultHourlyRate;
     const latestEnd = parseHm(cfg.lateCutoffTime) + Math.round(cfg.standardHours * 60);
-    const d = req.exceptionDate ? new Date(req.exceptionDate + "T00:00:00") : new Date();
-    const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, latestEnd);
+    const dStr = req.exceptionDate || cairoYmd();
+    const start = cairoYmdAtMinutes(dStr, latestEnd) ?? new Date();
     const est = splitOvertimePay(start, Number(req.lateMinutes), rate, cfg);
     return (
       <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50/60 px-3 py-2.5 text-xs text-zinc-700">

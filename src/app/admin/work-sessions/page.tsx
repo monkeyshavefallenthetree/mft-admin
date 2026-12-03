@@ -458,7 +458,7 @@ export default function AdminWorkSessionsPage() {
                   setManualPickerOpen(true);
                 }
               }}
-              disabled={workers.length === 0}
+              disabled={workers.filter((w) => !w.status || w.status === "approved").length === 0}
               className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-600 transition-colors cursor-pointer disabled:opacity-50"
             >
               + Log Manual Shift

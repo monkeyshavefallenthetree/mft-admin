@@ -1,56 +1,21 @@
 "use client";
 
-import { useEffect, useMemo, useState, useCallback } from "react";
-import {
-  collection,
-  onSnapshot,
-  addDoc,
-  deleteDoc,
-  doc,
-  serverTimestamp,
-} from "firebase/firestore";
-import { onAuthStateChanged } from "firebase/auth";
+import { useEffect, useRef, useState } from "react";
 import { auth, db } from "@/lib/firebase";
 import { downloadCsv } from "@/lib/admin/csv";
-import { DEPARTMENTS } from "@/lib/admin/constants";
-import { sessionHours } from "@/lib/admin/workTime";
 import { cairoYmd } from "@/lib/admin/cairoTime";
 import {
-  type SessionForHr,
-  type HrSettings,
-  type HolidayItem,
   type PayrollAdjustment,
-  DEFAULT_HR_SETTINGS,
   computeDailyOfficePin,
   computePayrollForWorker,
   formatDepartment,
-  formatEmploymentType,
-  getPayrollCycleRange,
-  getHrDateRange,
-  isDateHoliday,
-  isLateTodayHtml,
-  performanceRating,
-  productivityScore,
-  sessionDateYmd,
   workerSessionsInRange,
 } from "@/lib/admin/hrReports";
 import {
-  subscribeHrSettings,
-  subscribeHolidays,
-  subscribePayrollAdjustments,
   deletePayrollAdjustment,
-  subscribePayrollCycles,
   setPayrollCycleStatus,
-  subscribePermissionLedger,
-  subscribeApprovedPolicyRequests,
-  mergeLedgerWithApprovedRequests,
-  subscribeReimbursements,
   type PayrollCycleRecord,
-  type PermissionLedgerDoc,
-  type ApprovedRequestRow,
-  type ReimbursementDoc,
 } from "@/lib/admin/hrSettings";
-import { effectiveLeaveDaysForRequest, ymd as localYmd } from "@/lib/admin/hrPolicy2026";
 import { useHrLang } from "@/lib/admin/hrI18n";
 import Link from "next/link";
 import { toast, confirmDialog } from "@/lib/admin/feedback";
@@ -58,18 +23,15 @@ import { logActivity } from "@/lib/admin/activity";
 import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import { useUrlState } from "@/lib/admin/useUrlState";
-import ModalPortal from "@/components/admin/ui/ModalPortal";
 import HrPolicyModal from "@/components/admin/hr/HrPolicyModal";
 import HrHolidaysManager from "@/components/admin/hr/HrHolidaysManager";
 import HrPayslipModal from "@/components/admin/hr/HrPayslipModal";
 import HrAdjustmentModal, { type AdjustmentKind } from "@/components/admin/hr/HrAdjustmentModal";
-import HrDateRangeSelector from "@/components/admin/hr/HrDateRangeSelector";
 import HrExcuseModal from "@/components/admin/hr/HrExcuseModal";
 import HrComplianceView from "@/components/admin/hr/HrComplianceView";
-import WorkerLeaveProfileCard from "@/components/admin/hr/WorkerLeaveProfileCard";
 import HrDisciplinaryCatalog from "@/components/admin/hr/HrDisciplinaryCatalog";
 import { DISCIPLINARY_RULES } from "@/lib/admin/hrDisciplinary";
-import TodayTab, { type TodayFilter } from "@/components/admin/hr/tabs/TodayTab";
+import TodayTab from "@/components/admin/hr/tabs/TodayTab";
 import PayrollTab from "@/components/admin/hr/tabs/PayrollTab";
 import TeamTab from "@/components/admin/hr/tabs/TeamTab";
 import AlertsTab from "@/components/admin/hr/tabs/AlertsTab";
@@ -112,6 +74,25 @@ export default function AdminHRPage() {
 
   const [refreshTick, setRefreshTick] = useState(0);
   const [hrActionsOpen, setHrActionsOpen] = useState(false);
+  const hrActionsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!hrActionsOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (hrActionsRef.current && !hrActionsRef.current.contains(e.target as Node)) {
+        setHrActionsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHrActionsOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [hrActionsOpen]);
 
   // Modals
   const [sendOpen, setSendOpen] = useState(false);
@@ -150,9 +131,9 @@ export default function AdminHRPage() {
   const activePillar: "overview" | "people" | "payroll" | "settings" =
     section === "people" || section === "compliance" || section === "team"
       ? "people"
-      : section === "payroll" || section === "disciplinary"
+      : section === "payroll" || section === "sheet" || section === "disciplinary"
         ? "payroll"
-        : section === "settings" || section === "holidays" || section === "alerts"
+        : section === "settings" || section === "holidays" || section === "alerts" || section === "announcements"
           ? "settings"
           : "overview";
   const peopleSub: "compliance" | "team" =
@@ -160,7 +141,7 @@ export default function AdminHRPage() {
   const payrollSub: "sheet" | "disciplinary" =
     subTab === "disciplinary" || section === "disciplinary" ? "disciplinary" : "sheet";
   const settingsSub: "holidays" | "alerts" =
-    subTab === "alerts" || section === "alerts" ? "alerts" : "holidays";
+    subTab === "alerts" || section === "alerts" || section === "announcements" ? "alerts" : "holidays";
 
   const [todayFilter, setTodayFilter] = useState<"all" | "present" | "absent" | "late" | "overtime">("all");
 
@@ -184,15 +165,12 @@ export default function AdminHRPage() {
     settings,
     holidays,
     adjustments,
-    cycleRecords,
-    ledger,
     approvedRequests,
     reimbursements,
     effectiveLedger,
     approved,
     today,
     liveNowMs,
-    activeCycle,
     activePeriod,
     currentCycleId,
     currentCycleStatus,
@@ -367,10 +345,10 @@ export default function AdminHRPage() {
       };
 
       if (nextStatus === "approved") {
-        updateData.approvedAt = { toDate: () => new Date() };
+        updateData.approvedAt = new Date();
         updateData.approvedBy = adminEmail;
       } else if (nextStatus === "paid") {
-        updateData.paidAt = { toDate: () => new Date() };
+        updateData.paidAt = new Date();
         updateData.paidBy = adminEmail;
       }
 
@@ -482,7 +460,7 @@ export default function AdminHRPage() {
           </Link>
 
           {/* Consolidated + HR Actions ▾ Dropdown */}
-          <div className="relative">
+          <div className="relative" ref={hrActionsRef}>
             <button
               type="button"
               id="btn-hr-actions-menu"
@@ -493,7 +471,7 @@ export default function AdminHRPage() {
               <span>{t("+ إجراءات HR ▾", "+ HR Actions ▾")}</span>
             </button>
             {hrActionsOpen && (
-              <div className="absolute right-0 mt-1.5 w-56 rounded-2xl border border-zinc-200 bg-white py-1.5 shadow-xl z-40 animate-scale-in">
+              <div className="absolute end-0 mt-1.5 w-56 rounded-2xl border border-zinc-200 bg-white py-1.5 shadow-xl z-40 animate-scale-in">
                 <button
                   type="button"
                   onClick={() => {
@@ -773,6 +751,7 @@ export default function AdminHRPage() {
                 approvedRequests={approvedRequests}
                 reimbursements={reimbursements}
                 settings={settings}
+                holidays={holidays}
                 adminEmail={adminEmail}
                 onOpenPolicyModal={() => setPolicyModalOpen(true)}
                 onOpenWorker360={(wId) => {
@@ -1007,16 +986,18 @@ export default function AdminHRPage() {
 
       {/* 7. Unified Worker 360 Drawer */}
       {dashboardWorker && (() => {
-        const payRow = payrollTableData.find((r) => r.worker.id === dashboardWorker.id);
-        const wTasks = tasks.filter((tsk) => assignedIds(tsk).includes(dashboardWorker.id));
+        const liveWorker = workers.find((w) => w.id === dashboardWorker.id) ?? dashboardWorker;
+        const payRow = payrollTableData.find((r) => r.worker.id === liveWorker.id);
+        const wTasks = tasks.filter((tsk) => assignedIds(tsk).includes(liveWorker.id));
         return (
           <Worker360Drawer
-            key={dashboardWorker.id}
-            worker={dashboardWorker}
+            key={liveWorker.id}
+            worker={liveWorker}
             initialTab={dashboardTab}
-            isLiveOnline={activeShiftWorkerIds.has(dashboardWorker.id)}
+            isLiveOnline={activeShiftWorkerIds.has(liveWorker.id)}
             settings={settings}
             holidays={holidays}
+            approvedRequests={approvedRequests}
             sessions={sessions}
             tasks={wTasks}
             adjustments={adjustments}

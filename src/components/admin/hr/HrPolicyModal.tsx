@@ -118,10 +118,6 @@ export default function HrPolicyModal({ initialSettings, onClose, adminEmail }: 
       .finally(() => {
         if (mounted) setLoadingIp(false);
       });
-    // Ensure any already-configured officeNetworks are synced to the universal Firestore mirror immediately
-    if ((initialSettings.officeNetworks ?? []).length > 0) {
-      saveHrSettings(initialSettings, adminEmail).catch(() => {});
-    }
     return () => {
       mounted = false;
     };

@@ -16,7 +16,9 @@ import {
   type PayrollAdjustment,
   DEFAULT_HR_SETTINGS,
   computePayrollForWorker,
+  effectiveLeaveDaysInRange,
   getPayrollCycleRange,
+  getPreviousPayrollCycleRange,
   getHrDateRange,
   isDateHoliday,
   sessionDateYmd,
@@ -37,7 +39,6 @@ import {
   type ApprovedRequestRow,
   type ReimbursementDoc,
 } from "@/lib/admin/hrSettings";
-import { effectiveLeaveDaysForRequest } from "@/lib/admin/hrPolicy2026";
 import type { Worker, WorkSession, TaskDoc, AlertDoc } from "@/lib/admin/hrPageTypes";
 import { todayYmd, assignedIds } from "@/components/admin/hr/hrPageUtils";
 
@@ -209,9 +210,7 @@ export function useHrData({
   const activePeriod = useMemo(() => {
     if (rangeKey === "cycle") return activeCycle;
     if (rangeKey === "prev-cycle") {
-      const prevDate = new Date();
-      prevDate.setDate(prevDate.getDate() - 32);
-      return getPayrollCycleRange(prevDate, settings.monthStartDay);
+      return getPreviousPayrollCycleRange(new Date(), settings.monthStartDay);
     }
     if (rangeKey === "month") {
       return getPayrollCycleRange(new Date(), 1);
@@ -415,25 +414,29 @@ export function useHrData({
       const workerId = w.id;
       const s = cairoYmd(start);
       const e = cairoYmd(end);
-      const leaveReqs = approvedRequests.filter(
-        (r) =>
-          r.workerId === workerId &&
-          (r.type === "annual_leave" ||
-            r.type === "unpaid_leave" ||
-            r.type === "sick_leave" ||
-            r.type === "emergency_leave" ||
-            r.type === "absence" ||
-            r.type === "absent") &&
-          r.exceptionDate >= s &&
-          r.exceptionDate <= e,
-      );
+      const leaveReqs = approvedRequests.filter((r) => {
+        if (r.workerId !== workerId) return false;
+        if (
+          r.type !== "annual_leave" &&
+          r.type !== "unpaid_leave" &&
+          r.type !== "sick_leave" &&
+          r.type !== "emergency_leave" &&
+          r.type !== "absence" &&
+          r.type !== "absent"
+        ) {
+          return false;
+        }
+        const reqStart = String(r.exceptionDate || "");
+        const reqEnd = r.endDate && String(r.endDate) > reqStart ? String(r.endDate) : reqStart;
+        return Boolean(reqStart) && reqStart <= e && reqEnd >= s;
+      });
       const wknd = settings.weekendDays || [5, 6];
       const unpaidLeaveDays = leaveReqs
         .filter((r) => r.type === "unpaid_leave" || r.leaveType === "unpaid")
-        .reduce((sum, r) => sum + effectiveLeaveDaysForRequest(r, wknd, holidays), 0);
+        .reduce((sum, r) => sum + effectiveLeaveDaysInRange(r, s, e, wknd, holidays), 0);
       const paidLeaveDays = leaveReqs
         .filter((r) => r.type !== "unpaid_leave" && r.leaveType !== "unpaid")
-        .reduce((sum, r) => sum + effectiveLeaveDaysForRequest(r, wknd, holidays), 0);
+        .reduce((sum, r) => sum + effectiveLeaveDaysInRange(r, s, e, wknd, holidays), 0);
       const approvedLeaveDays = paidLeaveDays + unpaidLeaveDays;
       const fallbackStart = w.createdAt?.toDate ? cairoYmd(w.createdAt.toDate()) : null;
       return {

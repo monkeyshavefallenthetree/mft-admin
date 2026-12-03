@@ -11,7 +11,7 @@ import {
   ymd,
   type LeaveLawType,
 } from "@/lib/admin/hrPolicy2026";
-import { DEFAULT_HR_SETTINGS, type HrSettings } from "@/lib/admin/hrReports";
+import { DEFAULT_HR_SETTINGS, type HolidayItem, type HrSettings } from "@/lib/admin/hrReports";
 import {
   revokeApprovedLeaveRequest,
   saveWorkerLeaveProfile,
@@ -41,6 +41,7 @@ interface Props {
     createdAt?: { toDate: () => Date };
   };
   adminEmail?: string;
+  holidays?: HolidayItem[];
   onSaved?: () => void;
 }
 
@@ -56,7 +57,7 @@ function shiftDateMonths(monthsAgo: number): string {
  * - Collapsible "Advanced Leave Rules & Carry-Over": Labor Law 15d vs 21d, Prior Used Days,
  *   Carry-Over Balance & Approved Leave cancellation.
  */
-export default function WorkerLeaveProfileCard({ worker, adminEmail = "admin", onSaved }: Props) {
+export default function WorkerLeaveProfileCard({ worker, adminEmail = "admin", holidays = [], onSaved }: Props) {
   const { isAr, dir, t } = useHrLang();
   const [settings, setSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
   const [approvedRequests, setApprovedRequests] = useState<ApprovedRequestRow[]>([]);
@@ -105,7 +106,7 @@ export default function WorkerLeaveProfileCard({ worker, adminEmail = "admin", o
   );
 
   const handleRevokeLeave = async (req: ApprovedRequestRow) => {
-    const effDays = effectiveLeaveDaysForRequest(req, settings.weekendDays || [5, 6]);
+    const effDays = effectiveLeaveDaysForRequest(req, settings.weekendDays || [5, 6], holidays);
     const fullName = `${worker.firstName ?? ""} ${worker.lastName ?? ""}`.trim() || "Worker";
     const ok = await confirmDialog({
       title: t("إلغاء الإجازة المعتمدة وإرجاع الرصيد؟", "Cancel approved leave & restore balance?"),
@@ -149,9 +150,9 @@ export default function WorkerLeaveProfileCard({ worker, adminEmail = "admin", o
     () =>
       approvedRequests
         .filter((r) => r.workerId === worker.id && (r.type === "annual_leave" || r.type === "emergency_leave") && r.exceptionDate)
-        .map((r) => ({ date: r.exceptionDate, days: effectiveLeaveDaysForRequest(r, settings.weekendDays || [5, 6]) }))
+        .map((r) => ({ date: r.exceptionDate, days: effectiveLeaveDaysForRequest(r, settings.weekendDays || [5, 6], holidays) }))
         .filter((u) => u.days > 0),
-    [approvedRequests, worker.id, settings.weekendDays],
+    [approvedRequests, worker.id, settings.weekendDays, holidays],
   );
 
   const preview = useMemo(() => {
@@ -462,7 +463,7 @@ export default function WorkerLeaveProfileCard({ worker, adminEmail = "admin", o
                   {t(`🌴 الإجازات المعتمدة (${workerLeaveReqs.length})`, `🌴 Approved Leave Requests (${workerLeaveReqs.length})`)}
                 </div>
                 {workerLeaveReqs.map((req) => {
-                  const effDays = effectiveLeaveDaysForRequest(req, settings.weekendDays || [5, 6]);
+                  const effDays = effectiveLeaveDaysForRequest(req, settings.weekendDays || [5, 6], holidays);
                   return (
                     <div
                       key={req.id}

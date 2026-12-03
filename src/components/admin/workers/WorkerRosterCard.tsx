@@ -267,7 +267,7 @@ export default function WorkerRosterCard<W extends {
       )}
 
       {/* Zone 3: Primary Action + Compact Overflow Menu */}
-      <div className="mt-auto pt-3 mt-3 border-t border-zinc-100 flex items-center gap-1.5">
+      <div className="mt-auto pt-3 border-t border-zinc-100 flex items-center gap-1.5">
         {worker.status === "pending" ? (
           <>
             <button

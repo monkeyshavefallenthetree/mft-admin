@@ -19,11 +19,11 @@ import {
   cairoYmd,
   cairoYmdAtMinutes,
 } from "@/lib/admin/cairoTime";
-import { effectiveLeaveDaysForRequest } from "@/lib/admin/hrPolicy2026";
 import {
   DEFAULT_HR_SETTINGS,
   calculateAttendancePolicy,
   computePayrollForWorker,
+  effectiveLeaveDaysInRange,
   formatDepartment,
   getExpectedWorkDaysInPeriod,
   sessionDateYmd,
@@ -31,6 +31,7 @@ import {
   type HrSettings,
   type SessionForHr,
 } from "@/lib/admin/hrReports";
+import { isStaffShiftRole } from "@/lib/admin/staffShiftLifecycle";
 import {
   mergeLedgerWithApprovedRequests,
   subscribeApprovedPolicyRequests,
@@ -72,6 +73,7 @@ interface Session extends SessionForHr {
   department?: string;
   isLate?: boolean;
   attendanceStatus?: string;
+  staffRole?: string;
 }
 interface Task {
   id: string;
@@ -358,9 +360,16 @@ export default function ReportsPage() {
     [workers, dept],
   );
 
+  const approvedWorkerIds = useMemo(
+    () => new Set(workers.filter((w) => w.status === "approved").map((w) => w.id)),
+    [workers],
+  );
+
   const rangeSessions = useMemo(
     () =>
       sessions.filter((s) => {
+        if (!s.workerId || !approvedWorkerIds.has(s.workerId)) return false;
+        if (isStaffShiftRole(s.staffRole)) return false;
         if (!inRange(sessionDate(s), start, end)) return false;
         if (dept) {
           const d = s.department ?? workerMap.get(s.workerId ?? "")?.department;
@@ -368,7 +377,7 @@ export default function ReportsPage() {
         }
         return true;
       }),
-    [sessions, start, end, dept, workerMap],
+    [sessions, approvedWorkerIds, start, end, dept, workerMap],
   );
 
   const completedInRange = useMemo(
@@ -466,24 +475,29 @@ export default function ReportsPage() {
       if (calculateAttendancePolicy(s, hrSettings, liveNowMs).isLate || s.isLate) b.late++;
       buckets.set(key, b);
     });
-    if (weekly) cursor.setDate(cursor.getDate() - cursor.getDay());
+    if (weekly) {
+      const startDow = cairoDayOfWeek(ymd(cursor));
+      cursor.setDate(cursor.getDate() - startDow);
+    }
+    let curYmd = ymd(cursor);
+    const lastYmd = ymd(last);
     let guard = 0;
-    while (cursor <= last && guard < 400) {
-      const key = ymd(cursor);
-      const b = buckets.get(key) ?? { hours: 0, overtime: 0, late: 0 };
+    while (curYmd <= lastYmd && guard < 400) {
+      const b = buckets.get(curYmd) ?? { hours: 0, overtime: 0, late: 0 };
       const totalH = Math.round(b.hours * 10) / 10;
       const otH = Math.round(b.overtime * 10) / 10;
+      const labelDate = new Date(`${curYmd}T12:00:00Z`);
       days.push({
-        key,
+        key: curYmd,
         label: weekly
-          ? `Wk ${cursor.toLocaleDateString("en-US", { timeZone: CAIRO_TZ, month: "short", day: "numeric" })}`
-          : cursor.toLocaleDateString("en-US", { timeZone: CAIRO_TZ, month: "short", day: "numeric" }),
+          ? `Wk ${labelDate.toLocaleDateString("en-US", { timeZone: CAIRO_TZ, month: "short", day: "numeric" })}`
+          : labelDate.toLocaleDateString("en-US", { timeZone: CAIRO_TZ, month: "short", day: "numeric" }),
         hours: totalH,
         regular: Math.round(Math.max(0, totalH - otH) * 10) / 10,
         overtime: otH,
         late: b.late,
       });
-      cursor.setDate(cursor.getDate() + (weekly ? 7 : 1));
+      curYmd = addDaysToYmd(curYmd, weekly ? 7 : 1);
       guard++;
     }
     return { days, weekly };
@@ -503,24 +517,28 @@ export default function ReportsPage() {
     const wknd = hrSettings.weekendDays || [5, 6];
     const rows = teamWorkers.map((w) => {
       const ws = rangeSessions.filter((s) => s.workerId === w.id);
-      const leaveReqs = approvedRequests.filter(
-        (r) =>
-          r.workerId === w.id &&
-          (r.type === "annual_leave" ||
-            r.type === "unpaid_leave" ||
-            r.type === "sick_leave" ||
-            r.type === "emergency_leave" ||
-            r.type === "absence" ||
-            r.type === "absent") &&
-          r.exceptionDate >= sYmd &&
-          r.exceptionDate <= eYmd,
-      );
+      const leaveReqs = approvedRequests.filter((r) => {
+        if (r.workerId !== w.id) return false;
+        if (
+          r.type !== "annual_leave" &&
+          r.type !== "unpaid_leave" &&
+          r.type !== "sick_leave" &&
+          r.type !== "emergency_leave" &&
+          r.type !== "absence" &&
+          r.type !== "absent"
+        ) {
+          return false;
+        }
+        const rStart = String(r.exceptionDate || "");
+        const rEnd = r.endDate && String(r.endDate) > rStart ? String(r.endDate) : rStart;
+        return Boolean(rStart) && rStart <= eYmd && rEnd >= sYmd;
+      });
       const unpaidLeaveDays = leaveReqs
         .filter((r) => r.type === "unpaid_leave" || r.leaveType === "unpaid")
-        .reduce((sum, r) => sum + effectiveLeaveDaysForRequest(r, wknd, holidays), 0);
+        .reduce((sum, r) => sum + effectiveLeaveDaysInRange(r, sYmd, eYmd, wknd, holidays), 0);
       const paidLeaveDays = leaveReqs
         .filter((r) => r.type !== "unpaid_leave" && r.leaveType !== "unpaid")
-        .reduce((sum, r) => sum + effectiveLeaveDaysForRequest(r, wknd, holidays), 0);
+        .reduce((sum, r) => sum + effectiveLeaveDaysInRange(r, sYmd, eYmd, wknd, holidays), 0);
       const fallbackStart = w.createdAt?.toDate ? cairoYmd(w.createdAt.toDate()) : null;
 
       const pay = computePayrollForWorker(

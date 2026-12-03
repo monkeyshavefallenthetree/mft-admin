@@ -14,7 +14,7 @@ import {
   type LeaveLawType,
   type LeavePhase,
 } from "@/lib/admin/hrPolicy2026";
-import { getPayrollCycleRange, type HrSettings } from "@/lib/admin/hrReports";
+import { getPayrollCycleRange, type HolidayItem, type HrSettings } from "@/lib/admin/hrReports";
 import {
   bulkSetSystemStartDate,
   reapplyPermission,
@@ -55,6 +55,7 @@ interface Props {
   approvedRequests: ApprovedRequestRow[];
   reimbursements: ReimbursementDoc[];
   settings: HrSettings;
+  holidays?: HolidayItem[];
   adminEmail: string;
   onOpenPolicyModal: () => void;
   onOpenWorker360?: (workerId: string) => void;
@@ -97,6 +98,7 @@ export default function HrComplianceView({
   approvedRequests,
   reimbursements,
   settings,
+  holidays = [],
   adminEmail,
   onOpenPolicyModal,
   onOpenWorker360,
@@ -233,7 +235,7 @@ export default function HrComplianceView({
         );
         const usedLeave = approvedRequests
           .filter((r) => r.workerId === w.id && (r.type === "annual_leave" || r.type === "emergency_leave") && r.exceptionDate)
-          .map((r) => ({ date: r.exceptionDate, days: effectiveLeaveDaysForRequest(r, settings.weekendDays || [5, 6]) }))
+          .map((r) => ({ date: r.exceptionDate, days: effectiveLeaveDaysForRequest(r, settings.weekendDays || [5, 6], holidays) }))
           .filter((u) => u.days > 0);
         const accrual = hire
           ? computeLeaveAccrual(
@@ -271,7 +273,7 @@ export default function HrComplianceView({
       })
       .filter((r) => !search.trim() || r.name.toLowerCase().includes(search.trim().toLowerCase()))
       .sort((a, b) => b.usage.minutes - a.usage.minutes || a.name.localeCompare(b.name));
-  }, [workers, ledger, approvedRequests, reimbursements, cfg, settings, cycleStart, cycleEnd, search, drafts]);
+  }, [workers, ledger, approvedRequests, reimbursements, cfg, settings, holidays, cycleStart, cycleEnd, search, drafts]);
 
   const kpis = useMemo(() => {
     let used = 0;

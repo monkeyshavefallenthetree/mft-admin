@@ -67,13 +67,17 @@ export default function ManualSessionModal({
   const { dir, t } = useHrLang();
   const fullName = `${worker.firstName || ""} ${worker.lastName || ""}`.trim() || worker.email || "Worker";
   const initialDate = existingSession?.date || defaultDate || cairoYmd();
+  const todayCairo = cairoYmd();
   const initialInHm = dateToCairoHm(existingSession?.startTime ?? existingSession?.loginTime, "10:00");
-  const initialHasOut = Boolean(toDateObj(existingSession?.endTime ?? existingSession?.logoutTime)) || Boolean(!existingSession);
+  const initialHasOut = Boolean(toDateObj(existingSession?.endTime ?? existingSession?.logoutTime));
   const initialOutHm = dateToCairoHm(existingSession?.endTime ?? existingSession?.logoutTime, "18:00");
 
   const [date, setDate] = useState(initialDate);
   const [clockInHm, setClockInHm] = useState(initialInHm);
-  const [stillActive, setStillActive] = useState(existingSession ? !initialHasOut : false);
+  // Keep "still clocked in" checked only when editing today's live active shift; past stale unclosed shifts open ready to close.
+  const [stillActive, setStillActive] = useState(
+    existingSession ? !initialHasOut && initialDate === todayCairo : false,
+  );
   const [clockOutHm, setClockOutHm] = useState(initialOutHm);
   const [overtimeMinutes, setOvertimeMinutes] = useState<number>(existingSession?.overtimeMinutes ?? 0);
   const [note, setNote] = useState(existingSession?.shiftNote ?? "");

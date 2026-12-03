@@ -42,9 +42,9 @@ export interface PayrollCycleRecord {
   totalGrossPay?: number;
   totalNetPay?: number;
   totalWorkers?: number;
-  approvedAt?: { toDate: () => Date } | null;
+  approvedAt?: { toDate: () => Date } | Date | null;
   approvedBy?: string;
-  paidAt?: { toDate: () => Date } | null;
+  paidAt?: { toDate: () => Date } | Date | null;
   paidBy?: string;
   notes?: string;
   updatedAt?: unknown;
@@ -406,7 +406,7 @@ export async function excuseWorkerAbsence(payload: {
         },
         payload.weekendDays || [5, 6],
         payload.holidays || [],
-      ) || 1;
+      );
   const otMins = isOt ? Math.max(15, Math.round(payload.overtimeMinutes || 60)) : null;
 
   const ref = collection(db, "exceptionRequests");
@@ -433,7 +433,7 @@ export async function excuseWorkerAbsence(payload: {
     submittedAt: serverTimestamp(),
   });
 
-  // If crediting overtime and the worker already has a workSession that day, sync OT fields
+  // If crediting overtime and the worker already has a workSession that day, sync OT fields and unlock capped clocked-out work time
   if (isOt && otMins && payload.workerId && startYmd) {
     try {
       const sessRef = doc(db, "workSessions", `${payload.workerId}_${startYmd}`);
@@ -443,11 +443,28 @@ export async function excuseWorkerAbsence(payload: {
         const std = typeof sData.standardHours === "number" && sData.standardHours > 0 ? sData.standardHours : 8;
         const prevOt = typeof sData.overtimeMinutes === "number" && sData.overtimeMinutes > 0 ? sData.overtimeMinutes : 0;
         const nextOt = prevOt + otMins;
-        await updateDoc(sessRef, {
+        const nextAllowedMs = computeAllowedShiftMs(std, nextOt);
+        const toMs = (v: unknown): number | null => {
+          if (!v) return null;
+          if (v instanceof Date) return v.getTime();
+          if (typeof (v as { toDate?: () => Date }).toDate === "function") return (v as { toDate: () => Date }).toDate().getTime();
+          if (typeof (v as { seconds?: number }).seconds === "number") return (v as { seconds: number }).seconds * 1000;
+          return null;
+        };
+        const inMs = toMs(sData.startTime) ?? toMs(sData.loginTime);
+        const outMs = toMs(sData.endTime) ?? toMs(sData.logoutTime);
+        const patch: Record<string, unknown> = {
           overtimeMinutes: nextOt,
-          allowedShiftMs: computeAllowedShiftMs(std, nextOt),
+          allowedShiftMs: nextAllowedMs,
           lastUpdated: serverTimestamp(),
-        });
+        };
+        if (!sData.isActive && inMs != null && outMs != null && outMs > inMs) {
+          const prevWork = typeof sData.totalWorkTime === "number" ? sData.totalWorkTime : 0;
+          const unlockedWork = Math.min(nextAllowedMs, Math.max(prevWork, outMs - inMs));
+          patch.totalWorkTime = unlockedWork;
+          patch.bankedWorkTime = unlockedWork;
+        }
+        await updateDoc(sessRef, patch);
       }
     } catch {
       /* non-fatal */
@@ -605,7 +622,8 @@ export function mergeLedgerWithApprovedRequests(
     const key = `${req.workerId}_${req.exceptionDate}_${kind}`;
     const docId = `${req.workerId}_${req.exceptionDate}_${isEarly ? "early" : "late"}`;
     const rawMins = Math.max(minStep, Number(req.lateMinutes) || minStep);
-    const chargedMins = Math.min(maxStep, Math.max(minStep, Math.ceil(rawMins / minStep) * minStep));
+    const roundingBlock = 15; // HR-POL-2026: 30m minimum floor, rounded up in 15m blocks
+    const chargedMins = Math.min(maxStep, Math.max(minStep, Math.ceil(rawMins / roundingBlock) * roundingBlock));
     const existing = byKey.get(key);
 
     if (!existing) {
@@ -901,6 +919,44 @@ export async function upsertManualWorkSession(
     },
     { merge: true },
   );
+
+  // Sync manual shift overtime with `exceptionRequests` so Payroll, Work Sessions, and Reports credit it uniformly.
+  const otDocId = `manual_ot_${input.workerId}_${input.date}`;
+  const otRef = doc(db, "exceptionRequests", otDocId);
+  try {
+    if (built.overtimeMinutes > 0) {
+      await setDoc(
+        otRef,
+        {
+          workerId: input.workerId,
+          workerName: input.workerName,
+          workerEmail: input.workerEmail || "",
+          type: "overtime",
+          leaveType: "overtime",
+          exceptionDate: input.date,
+          overtimeMinutes: built.overtimeMinutes,
+          lateMinutes: built.overtimeMinutes,
+          reason: input.note?.trim()
+            ? `[Manual Shift OT: ${built.overtimeMinutes}m] ${input.note.trim()}`
+            : `[Manual Shift OT: ${built.overtimeMinutes}m]`,
+          status: "approved",
+          source: "manual_shift",
+          approvedAt: serverTimestamp(),
+          approvedBy: input.adminEmail || "admin",
+          createdAt: serverTimestamp(),
+          submittedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+    } else {
+      const existingOt = await getDoc(otRef);
+      if (existingOt.exists()) {
+        await deleteDoc(otRef);
+      }
+    }
+  } catch {
+    /* non-fatal if HR admin targets restricted doc */
+  }
   return docId;
 }
 

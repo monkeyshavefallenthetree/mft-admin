@@ -1775,6 +1775,62 @@ await test("buildManualWorkSessionPayload handles normal, cross-midnight, latene
   assert.equal(openShift.totalWorkTimeMs, 0);
 });
 
+await test("getPreviousPayrollCycleRange never skips Feb/July on cycle boundary days & effectiveLeaveDaysInRange clips cross-cycle leave", () => {
+  // Boundary day after Feb: Mar 21 with monthStartDay=21 -> prev cycle must be Feb 21 – Mar 20 (NOT Jan 21)
+  const prevMar21 = hrReports.getPreviousPayrollCycleRange(new Date("2026-03-21T12:00:00Z"), 21);
+  assert.equal(cairoTime.cairoYmd(prevMar21.start), "2026-02-21");
+  assert.equal(cairoTime.cairoYmd(prevMar21.end), "2026-03-20");
+
+  // Boundary day with monthStartDay=1: Mar 1 -> Feb 1..28; Aug 1 -> Jul 1..31
+  const prevMar1 = hrReports.getPreviousPayrollCycleRange(new Date("2026-03-01T12:00:00Z"), 1);
+  assert.equal(cairoTime.cairoYmd(prevMar1.start), "2026-02-01");
+  assert.equal(cairoTime.cairoYmd(prevMar1.end), "2026-02-28");
+
+  const prevAug1 = hrReports.getPreviousPayrollCycleRange(new Date("2026-08-01T12:00:00Z"), 1);
+  assert.equal(cairoTime.cairoYmd(prevAug1.start), "2026-07-01");
+  assert.equal(cairoTime.cairoYmd(prevAug1.end), "2026-07-31");
+
+  // Multi-day leave spanning cycle boundary 2026-11-18..2026-11-24 (Fri=20 & Sat=21 are weekends):
+  // Cycle 1 (..Nov 20): Nov 18 (Wed), Nov 19 (Thu) = 2 working days
+  // Cycle 2 (Nov 21..): Nov 22 (Sun), Nov 23 (Mon), Nov 24 (Tue) = 3 working days
+  const req = { exceptionDate: "2026-11-18", endDate: "2026-11-24" };
+  const c1Days = hrReports.effectiveLeaveDaysInRange(req, "2026-10-21", "2026-11-20", [5, 6], []);
+  const c2Days = hrReports.effectiveLeaveDaysInRange(req, "2026-11-21", "2026-12-20", [5, 6], []);
+  assert.equal(c1Days, 2);
+  assert.equal(c2Days, 3);
+  assert.equal(c1Days + c2Days, 5);
+});
+
+await test("computePayrollForWorker guards NaN adjustments/leaveDays & does not round 0.5 half-day leave up to 1 full absent day", () => {
+  const start = new Date("2026-12-01T00:00:00+02:00");
+  const end = new Date("2026-12-02T23:59:59+02:00"); // Tue Dec 1 & Wed Dec 2 = 2 expected workdays
+  // Worked only Dec 1 (8h) and took 0.5 half-day leave on Dec 1 -> Dec 2 is still 1 absent day
+  const pay = hrReports.computePayrollForWorker(
+    [
+      {
+        id: "s1",
+        workerId: "w1",
+        date: "2026-12-01",
+        loginTime: new Date("2026-12-01T10:00:00+02:00"),
+        logoutTime: new Date("2026-12-01T18:00:00+02:00"),
+        totalWorkTime: 8 * HOUR,
+        isActive: false,
+      },
+    ],
+    50,
+    start,
+    end,
+    {
+      weekendDays: [5, 6],
+      paidLeaveDays: 0.5,
+      approvedLeaveDays: 0.5,
+      adjustments: [{ type: "bonus", amount: Number.NaN, date: "2026-12-01" } as unknown as { type: "bonus"; amount: number; date: string }],
+    },
+  );
+  assert.equal(Number.isFinite(pay.netPayable), true, "NaN adjustment amount must never poison netPayable");
+  assert.equal(pay.absentDays, 1, "0.5 half-day leave must not erase 1 full unrelated absent day");
+});
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   console.log("Failed:\n - " + failures.join("\n - "));

@@ -26,7 +26,9 @@ import {
   bulkSetSystemStartDate,
   mergeLedgerWithApprovedRequests,
   subscribeApprovedPolicyRequests,
+  subscribeHolidays,
   subscribeHrSettings,
+  subscribePayrollAdjustments,
   subscribePermissionLedger,
   type ApprovedRequestRow,
   type PermissionLedgerDoc,
@@ -39,8 +41,16 @@ import {
   usageFromLedger,
   ymd,
 } from "@/lib/admin/hrPolicy2026";
-import { DEFAULT_HR_SETTINGS, getPayrollCycleRange, type HrSettings } from "@/lib/admin/hrReports";
-import { cairoYmd } from "@/lib/admin/cairoTime";
+import {
+  computePayrollForWorker,
+  DEFAULT_HR_SETTINGS,
+  effectiveLeaveDaysInRange,
+  getPayrollCycleRange,
+  type HolidayItem,
+  type HrSettings,
+  type PayrollAdjustment,
+} from "@/lib/admin/hrReports";
+import { addDaysToYmd, cairoYmd } from "@/lib/admin/cairoTime";
 import {
   buildTaskCreateAttribution,
   buildTaskReassignAttribution,
@@ -182,6 +192,9 @@ export default function AdminWorkersPage() {
   const [bulkBusy, setBulkBusy] = useState(false);
 
   const [hrSettings, setHrSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
+  const [holidays, setHolidays] = useState<HolidayItem[]>([]);
+  const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>([]);
+  const [recentSessions, setRecentSessions] = useState<HrWorkSession[]>([]);
   const [approvedRequests, setApprovedRequests] = useState<ApprovedRequestRow[]>([]);
   const [ledger, setLedger] = useState<PermissionLedgerDoc[]>([]);
 
@@ -227,8 +240,24 @@ export default function AdminWorkersPage() {
   });
 
   useEffect(() => subscribeHrSettings(setHrSettings), []);
+  useEffect(() => subscribeHolidays(setHolidays), []);
+  useEffect(() => subscribePayrollAdjustments(setAdjustments), []);
   useEffect(() => subscribeApprovedPolicyRequests(setApprovedRequests), []);
   useEffect(() => subscribePermissionLedger(setLedger), []);
+
+  useEffect(() => {
+    const cutoff = addDaysToYmd(todayStr, -65);
+    const q = query(collection(db, "workSessions"), where("date", ">=", cutoff));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list: HrWorkSession[] = [];
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() } as HrWorkSession));
+        setRecentSessions(list);
+      },
+      () => setRecentSessions([]),
+    );
+  }, [todayStr]);
 
   useEffect(() => {
     const q = query(collection(db, "workers"));
@@ -596,7 +625,7 @@ export default function AdminWorkersPage() {
           )
           .map((r) => ({
             date: r.exceptionDate,
-            days: effectiveLeaveDaysForRequest(r, hrSettings.weekendDays || [5, 6]),
+            days: effectiveLeaveDaysForRequest(r, hrSettings.weekendDays || [5, 6], holidays),
           }))
           .filter((u) => u.days > 0);
         const accrual = computeLeaveAccrual(
@@ -626,7 +655,7 @@ export default function AdminWorkersPage() {
       });
     }
     return map;
-  }, [workers, taskCounts, effectiveLedger, approvedRequests, hrSettings]);
+  }, [workers, taskCounts, effectiveLedger, approvedRequests, hrSettings, holidays]);
 
   const filteredWorkers = useMemo(() => {
     const q = searchFilter.trim().toLowerCase();
@@ -659,10 +688,14 @@ export default function AdminWorkersPage() {
         const ar = a.hourlyRate ?? 31.25;
         const br = b.hourlyRate ?? 31.25;
         if (br !== ar) return br - ar;
+      } else if (sortBy === "leave") {
+        const al = workerCardMetricsMap.get(a.id)?.leaveBalanceDays ?? -1;
+        const bl = workerCardMetricsMap.get(b.id)?.leaveBalanceDays ?? -1;
+        if (bl !== al) return bl - al;
       }
       return `${a.firstName} ${a.lastName}`.localeCompare(`${b.firstName} ${b.lastName}`);
     });
-  }, [workers, searchFilter, statusFilter, roleFilter, departmentFilter, onlineOnly, sortBy, taskCounts, liveActiveSessionsByWorker]);
+  }, [workers, searchFilter, statusFilter, roleFilter, departmentFilter, onlineOnly, sortBy, taskCounts, liveActiveSessionsByWorker, workerCardMetricsMap]);
 
   const clearWorkerFilters = () => {
     setSearchFilter("");
@@ -1309,6 +1342,7 @@ export default function AdminWorkersPage() {
             <option value="online">{t("المتصلون أولاً", "Online First")}</option>
             <option value="open_tasks">{t("الأكثر مهام مفتوحة", "Most Open Tasks")}</option>
             <option value="missing_join">{t("ناقصو تاريخ التعيين", "Missing Join Date")}</option>
+            <option value="leave">{t("الأكثر رصيد إجازات", "Most Leave Left")}</option>
             <option value="rate">{t("الأعلى أجراً", "Highest Rate")}</option>
           </select>
           <div className="relative" ref={filtersRef}>
@@ -1618,36 +1652,117 @@ export default function AdminWorkersPage() {
 
       {/* Unified Worker 360 Drawer */}
       {detailWorker && (() => {
-        const detailLiveSess = liveActiveSessionsByWorker.get(detailWorker.id);
+        const liveDetailWorker = workers.find((w) => w.id === detailWorker.id) ?? detailWorker;
+        const detailLiveSess = liveActiveSessionsByWorker.get(liveDetailWorker.id);
         const detailLiveOnline = Boolean(detailLiveSess);
-        const detailPresence = detailLiveSess?.presenceStatus ?? detailWorker.presenceStatus;
-        const detailTaskTitle = detailLiveSess?.currentTaskTitle ?? detailWorker.currentTaskTitle;
-        const detailTaskNote = detailLiveSess?.currentTaskNote ?? detailWorker.currentTaskNote;
-        const workerSessList: HrWorkSession[] = activeSessions
-          .filter((s) => s.workerId === detailWorker.id)
-          .map((s) => ({
-            id: s.id,
-            workerId: s.workerId,
-            date: s.date,
-            isActive: s.isActive,
-            isExternalMission: s.isExternalMission,
-            loginTime: s.loginTime as HrWorkSession["loginTime"],
-            startTime: s.startTime as HrWorkSession["startTime"],
-            presenceStatus: s.presenceStatus,
-            currentTaskTitle: s.currentTaskTitle,
-          }));
+        const detailPresence = detailLiveSess?.presenceStatus ?? liveDetailWorker.presenceStatus;
+        const detailTaskTitle = detailLiveSess?.currentTaskTitle ?? liveDetailWorker.currentTaskTitle;
+        const detailTaskNote = detailLiveSess?.currentTaskNote ?? liveDetailWorker.currentTaskNote;
+        const sessById = new Map<string, HrWorkSession>();
+        for (const s of recentSessions) {
+          if (s.workerId === liveDetailWorker.id) sessById.set(s.id, s);
+        }
+        for (const s of activeSessions) {
+          if (s.workerId === liveDetailWorker.id && !sessById.has(s.id)) {
+            sessById.set(s.id, {
+              id: s.id,
+              workerId: s.workerId,
+              date: s.date,
+              isActive: s.isActive,
+              isExternalMission: s.isExternalMission,
+              loginTime: s.loginTime as HrWorkSession["loginTime"],
+              startTime: s.startTime as HrWorkSession["startTime"],
+              presenceStatus: s.presenceStatus,
+              currentTaskTitle: s.currentTaskTitle,
+            });
+          }
+        }
+        const workerSessList: HrWorkSession[] = Array.from(sessById.values());
+        const cycle = getPayrollCycleRange(new Date(), hrSettings.monthStartDay);
+        const sYmd = cairoYmd(cycle.start);
+        const eYmd = cairoYmd(cycle.end);
+        const wknd = hrSettings.weekendDays || [5, 6];
+        const leaveReqs = approvedRequests.filter((r) => {
+          if (r.workerId !== liveDetailWorker.id) return false;
+          if (
+            r.type !== "annual_leave" &&
+            r.type !== "unpaid_leave" &&
+            r.type !== "sick_leave" &&
+            r.type !== "emergency_leave" &&
+            r.type !== "absence" &&
+            r.type !== "absent"
+          ) {
+            return false;
+          }
+          const rStart = String(r.exceptionDate || "");
+          const rEnd = r.endDate && String(r.endDate) > rStart ? String(r.endDate) : rStart;
+          return Boolean(rStart) && rStart <= eYmd && rEnd >= sYmd;
+        });
+        const unpaidLeaveDays = leaveReqs
+          .filter((r) => r.type === "unpaid_leave" || r.leaveType === "unpaid")
+          .reduce((sum, r) => sum + effectiveLeaveDaysInRange(r, sYmd, eYmd, wknd, holidays), 0);
+        const paidLeaveDays = leaveReqs
+          .filter((r) => r.type !== "unpaid_leave" && r.leaveType !== "unpaid")
+          .reduce((sum, r) => sum + effectiveLeaveDaysInRange(r, sYmd, eYmd, wknd, holidays), 0);
+        const cycleSessions = workerSessList.filter((s) => {
+          const d = s.date || (s.loginTime?.toDate ? cairoYmd(s.loginTime.toDate()) : "");
+          return Boolean(d) && d >= sYmd && d <= eYmd;
+        });
+        const fallbackStart = liveDetailWorker.createdAt?.toDate ? cairoYmd(liveDetailWorker.createdAt.toDate()) : null;
+        const cycleAdjs = adjustments.filter(
+          (a) => a.workerId === liveDetailWorker.id && a.date >= sYmd && a.date <= eYmd && a.status !== "cancelled",
+        );
+        const detailPayroll =
+          liveDetailWorker.status === "approved"
+            ? computePayrollForWorker(
+                cycleSessions,
+                liveDetailWorker.hourlyRate || hrSettings.defaultHourlyRate || 31.25,
+                cycle.start,
+                cycle.end,
+                {
+                  weekendDays: wknd,
+                  holidays,
+                  settings: hrSettings,
+                  adjustments: cycleAdjs,
+                  permissionLedger: effectiveLedger.filter(
+                    (l) => l.workerId === liveDetailWorker.id && l.date >= sYmd && l.date <= eYmd,
+                  ),
+                  approvedOvertime: approvedRequests
+                    .filter(
+                      (r) =>
+                        r.workerId === liveDetailWorker.id &&
+                        r.type === "overtime" &&
+                        r.exceptionDate >= sYmd &&
+                        r.exceptionDate <= eYmd,
+                    )
+                    .map((r) => ({
+                      date: r.exceptionDate,
+                      minutes: Number(r.lateMinutes ?? r.overtimeMinutes ?? 0) || 0,
+                    })),
+                  approvedLeaveDays: paidLeaveDays + unpaidLeaveDays,
+                  paidLeaveDays,
+                  unpaidLeaveDays,
+                  workerStartDate: liveDetailWorker.attendanceStartDate || liveDetailWorker.hireDate || fallbackStart,
+                  capAtToday: true,
+                },
+              )
+            : null;
         return (
           <Worker360Drawer
-            key={detailWorker.id}
-            worker={detailWorker}
+            key={liveDetailWorker.id}
+            worker={liveDetailWorker}
             initialTab={detailTab}
             isLiveOnline={detailLiveOnline}
             presenceStatus={detailPresence}
             currentTaskTitle={detailTaskTitle}
             currentTaskNote={detailTaskNote}
             settings={hrSettings}
+            holidays={holidays}
+            approvedRequests={approvedRequests}
             sessions={workerSessList}
             tasks={workerAssignedTasks}
+            adjustments={adjustments}
+            payroll={detailPayroll}
             adminEmail={auth.currentUser?.email || "admin"}
             onClose={() => {
               setDetailWorker(null);
@@ -1668,9 +1783,10 @@ export default function AdminWorkersPage() {
 
       {excuseModalWorker && (
         <HrExcuseModal
-          worker={excuseModalWorker}
+          worker={workers.find((w) => w.id === excuseModalWorker.id) ?? excuseModalWorker}
           date={todayStr}
           settings={hrSettings}
+          holidays={holidays}
           adminEmail={auth.currentUser?.email || "admin"}
           onClose={() => setExcuseModalWorker(null)}
         />
@@ -1678,7 +1794,7 @@ export default function AdminWorkersPage() {
 
       {manualShiftWorker && (
         <ManualSessionModal
-          worker={manualShiftWorker}
+          worker={workers.find((w) => w.id === manualShiftWorker.id) ?? manualShiftWorker}
           settings={hrSettings}
           adminEmail={auth.currentUser?.email || "admin"}
           onClose={() => setManualShiftWorker(null)}
@@ -2127,7 +2243,9 @@ export default function AdminWorkersPage() {
 
               <WorkerLeaveProfileCard
                 key={onboardWorker.id}
-                worker={onboardWorker}
+                worker={workers.find((w) => w.id === onboardWorker.id) ?? onboardWorker}
+                holidays={holidays}
+                adminEmail={auth.currentUser?.email || "admin"}
                 onSaved={() => {
                   if (onboardWorker.status !== "pending") setOnboardWorker(null);
                 }}
