@@ -85,6 +85,12 @@ export function getAdminNotificationCreatedMs(
 export interface NotifyAdminsInput {
   targetRoles: AdminRole[];
   /**
+   * Whether `super_admin` should automatically be included in `targetRoles`.
+   * Defaults to `true` for operational/HR oversight notifications; pass `false`
+   * for private staff self-service decision alerts routed directly to an Account Manager.
+   */
+  includeSuperAdmin?: boolean;
+  /**
    * Optional lowercase email allowlist for `ops_admin` recipients.
    * `super_admin` always receives the notification; when provided and non-empty,
    * ONLY matching `ops_admin` subscribers receive Web Push & in-app alerts,
@@ -292,7 +298,8 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
   const normalizedInputRoles = input.targetRoles
     .map((r) => normalizeAdminRole(r))
     .filter((r): r is AdminRole => r !== null);
-  const roles = Array.from(new Set<AdminRole>(["super_admin", ...normalizedInputRoles]));
+  const baseRoles: AdminRole[] = input.includeSuperAdmin === false ? [] : ["super_admin"];
+  const roles = Array.from(new Set<AdminRole>([...baseRoles, ...normalizedInputRoles]));
   const normalizedTargetEmails = Array.from(
     new Set(
       (input.targetEmails ?? [])

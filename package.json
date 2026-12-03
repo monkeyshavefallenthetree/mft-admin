@@ -7,7 +7,7 @@
     "build": "next build --webpack",
     "start": "next start -p 3001",
     "lint": "eslint",
-    "test": "node scripts/verify-hrPolicy2026.mts && node scripts/verify-time-and-cron.mts && node scripts/verify-admin-ai.mts && node scripts/verify-workspace.mts && node scripts/verify-staff-shift.mts && node scripts/verify-canva-connect.mts"
+    "test": "node scripts/verify-hrPolicy2026.mts && node scripts/verify-time-and-cron.mts && node scripts/verify-admin-ai.mts && node scripts/verify-ai-accuracy-voice-history.mts && node scripts/verify-workspace.mts && node scripts/verify-staff-shift.mts && node scripts/verify-canva-connect.mts && node scripts/verify-staff-self-service.mts"
   },
   "dependencies": {
     "@types/web-push": "^3.6.4",

@@ -20,9 +20,10 @@ import type { AdminAiDialect } from "@/lib/admin/adminAiTypes";
 export const MAX_AUDIO_BYTES = 6 * 1024 * 1024; // 6 MB
 
 export const EGYPTIAN_STUDIO_WHISPER_PROMPT =
-  "محادثة بالمصري والإنجليزي لإدارة استوديو MFT: تاسك، مشروع، شريف، دعاء، جلوريا، شيفت، أوفرتايم، فولت، كانفا، درايف";
+  "محادثة بالمصري والإنجليزي لإدارة استوديو MFT: تاسك، تاسكات، مشروع، مشاريع، ريبورت، تقرير، آخر 10 أيام، ميديا باير، ديزاينر، شريف، دعاء، جلوريا، شيفت، أوفرتايم، فولت، كانفا، درايف";
 
 const MAX_WHISPER_PROMPT_CHARS = 220;
+const MAX_GEMINI_HINT_CHARS = 1_400;
 
 const ALLOWED_AUDIO_MIME_TO_EXT: Record<string, string> = {
   "audio/webm": "webm",
@@ -232,6 +233,163 @@ function buildGeminiSttUrl(model: string, useVertex: boolean): string {
     : `https://generativelanguage.googleapis.com/v1beta/models/${encoded}:generateContent`;
 }
 
+function sanitizeGeminiHint(promptHint?: string | null): string {
+  return (promptHint ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[<>`{}[\]]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_GEMINI_HINT_CHARS);
+}
+
+type SttAttemptResult =
+  | { kind: "text"; text: string; provider: "groq" | "gemini"; model: string }
+  | { kind: "empty"; provider: "groq" | "gemini"; model: string; confirmedSilence?: boolean }
+  | { kind: "error" };
+
+async function tryGeminiStt(params: {
+  geminiKey: string;
+  env: Record<string, string | undefined>;
+  bytes: Uint8Array;
+  cleanMime: string;
+  dialect: AdminAiDialect;
+  promptHint?: string | null;
+  fetchImpl: typeof fetch;
+  timeoutMs: number;
+}): Promise<SttAttemptResult> {
+  const preferVertex = (params.env.GEMINI_USE_VERTEX ?? "").trim() === "1";
+  const isAqKey = params.geminiKey.startsWith("AQ.");
+  const endpointPlan: boolean[] = preferVertex ? [true] : isAqKey ? [false, true] : [false];
+  const models = ["gemini-3.5-transcribe", "gemini-3.1-flash-lite"] as const;
+  const base64Audio = toBase64(params.bytes);
+  const cleanHint = sanitizeGeminiHint(params.promptHint);
+  const hintSuffix = cleanHint
+    ? ` Known MFT Studio projects, clients & team roster (preserve exact spelling when heard): ${cleanHint}.`
+    : "";
+  const domainCodeSwitchRules =
+    "Code-switching guidance: speakers naturally mix Egyptian Arabic (مصري) with English marketing/agency terms such as Task/تاسك/تاسكات, Assigned Media Buyer/الميديا باير, Report/ريبورت, Project/مشروع, Vault, Competitor Analysis, Last 10 days/آخر 10 أيام (never mishear أيام as تيم). Return accurate Arabic script for Arabic words and accurate English/digits for English terms.";
+
+  const instruction =
+    params.dialect === "ar-EG"
+      ? `Transcribe this audio verbatim. Keep Egyptian Arabic (مصري) phrasing and any English studio terms exactly as spoken. ${domainCodeSwitchRules}${hintSuffix} If the audio is silent or contains no human speech, return an empty string. Return ONLY the plain transcript text with zero commentary.`
+      : params.dialect === "ar-SA"
+        ? `Transcribe this audio verbatim in Arabic (preserving any English terms spoken). ${domainCodeSwitchRules}${hintSuffix} If the audio is silent or contains no human speech, return an empty string. Return ONLY the plain transcript text with zero commentary.`
+        : `Transcribe this audio verbatim in English (preserving any Arabic words if spoken). ${domainCodeSwitchRules}${hintSuffix} If the audio is silent or contains no human speech, return an empty string. Return ONLY the plain transcript text with zero commentary.`;
+
+  let emptyResult: SttAttemptResult | null = null;
+
+  for (const useVertex of endpointPlan) {
+    let authFailed = false;
+    for (const model of models) {
+      const url = buildGeminiSttUrl(model, useVertex);
+      try {
+        const res = await params.fetchImpl(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": params.geminiKey,
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: instruction },
+                  {
+                    inlineData: {
+                      mimeType: params.cleanMime,
+                      data: base64Audio,
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              temperature: 0.1,
+              maxOutputTokens: 512,
+            },
+          }),
+          signal: buildTimeoutSignal(params.timeoutMs),
+        });
+
+        if (res.ok) {
+          const json = (await res.json()) as unknown;
+          const text = extractGeminiTranscript(json);
+          if (text) {
+            return { kind: "text", text, provider: "gemini", model };
+          }
+          emptyResult = { kind: "empty", provider: "gemini", model, confirmedSilence: true };
+          return emptyResult;
+        }
+        if (res.status === 401 || res.status === 403) {
+          authFailed = true;
+          break;
+        }
+      } catch {
+        /* try next model */
+      }
+    }
+    if (!authFailed) break;
+  }
+
+  return emptyResult ?? { kind: "error" };
+}
+
+async function tryGroqWhisperStt(params: {
+  groqKey: string;
+  bytes: Uint8Array;
+  cleanMime: string;
+  extension: string;
+  filename?: string;
+  dialect: AdminAiDialect;
+  whisperPrompt: string;
+  fetchImpl: typeof fetch;
+  timeoutMs: number;
+}): Promise<SttAttemptResult> {
+  const groqModels = ["whisper-large-v3", "whisper-large-v3-turbo"] as const;
+  let emptyResult: SttAttemptResult | null = null;
+
+  for (const model of groqModels) {
+    try {
+      const form = new FormData();
+      const copy = new Uint8Array(params.bytes.byteLength);
+      copy.set(params.bytes);
+      const blob = new Blob([copy], { type: params.cleanMime });
+      const fileName = params.filename?.trim() || `voice.${params.extension}`;
+      form.append("file", blob, fileName);
+      form.append("model", model);
+      form.append("language", params.dialect.startsWith("en") ? "en" : "ar");
+      form.append("prompt", params.whisperPrompt);
+      form.append("response_format", "verbose_json");
+      form.append("temperature", "0");
+
+      const res = await params.fetchImpl("https://api.groq.com/openai/v1/audio/transcriptions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${params.groqKey}`,
+        },
+        body: form,
+        signal: buildTimeoutSignal(params.timeoutMs),
+      });
+
+      if (res.ok) {
+        const json = (await res.json()) as unknown;
+        const cleaned = filterWhisperVerboseTranscript(json);
+        if (cleaned) {
+          return { kind: "text", text: cleaned, provider: "groq", model };
+        }
+        emptyResult = { kind: "empty", provider: "groq", model };
+        break;
+      }
+      if (res.status === 401 || res.status === 403) break;
+    } catch {
+      /* try backup whisper model */
+    }
+  }
+
+  return emptyResult ?? { kind: "error" };
+}
+
 export async function transcribeAudioBuffer(
   params: {
     buffer: ArrayBuffer | Uint8Array;
@@ -267,156 +425,82 @@ export async function transcribeAudioBuffer(
   const groqKey = (env.GROQ_API_KEY ?? "").trim();
   const geminiKey = (env.GEMINI_API_KEY ?? "").trim();
   const whisperPrompt = buildWhisperDomainPrompt(params.promptHint);
+  const preferGroq = (env.VOICE_STT_PROVIDER ?? "").trim().toLowerCase() === "groq";
 
-  let lastOkProvider: "groq" | "gemini" | undefined;
-  let lastOkModel: string | undefined;
+  const order: Array<"gemini" | "groq"> = preferGroq ? ["groq", "gemini"] : ["gemini", "groq"];
+  let lastEmpty: { provider: "groq" | "gemini"; model: string } | undefined;
 
-  // 1. Primary STT: Groq Whisper Large v3 (backup whisper-large-v3-turbo) with verbose_json anti-hallucination
-  if (groqKey) {
-    const groqModels = ["whisper-large-v3", "whisper-large-v3-turbo"] as const;
-    for (const model of groqModels) {
-      try {
-        const form = new FormData();
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        const blob = new Blob([copy], { type: check.cleanMime });
-        const fileName = params.filename?.trim() || `voice.${check.extension}`;
-        form.append("file", blob, fileName);
-        form.append("model", model);
-        form.append("language", dialect.startsWith("en") ? "en" : "ar");
-        form.append("prompt", whisperPrompt);
-        form.append("response_format", "verbose_json");
-        form.append("temperature", "0");
-
-        const res = await fetchImpl("https://api.groq.com/openai/v1/audio/transcriptions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${groqKey}`,
-          },
-          body: form,
-          signal: buildTimeoutSignal(timeoutMs),
-        });
-
-        if (res.ok) {
-          lastOkProvider = "groq";
-          lastOkModel = model;
-          const json = (await res.json()) as unknown;
-          const cleaned = filterWhisperVerboseTranscript(json);
-          if (cleaned) {
-            return {
-              ok: true,
-              text: cleaned,
-              provider: "groq",
-              model,
-              dialect,
-            };
-          }
-          // Whisper responded 200 OK but text was empty/rejected silence ghost -> fall through to Gemini STT!
-          break;
-        }
-        if (res.status === 401 || res.status === 403) break;
-      } catch {
-        /* try backup whisper model or fall through to Gemini */
+  for (const provider of order) {
+    if (provider === "gemini") {
+      if (!geminiKey) continue;
+      const res = await tryGeminiStt({
+        geminiKey,
+        env,
+        bytes,
+        cleanMime: check.cleanMime,
+        dialect,
+        promptHint: params.promptHint,
+        fetchImpl,
+        timeoutMs,
+      });
+      if (res.kind === "text") {
+        return {
+          ok: true,
+          text: res.text,
+          provider: res.provider,
+          model: res.model,
+          dialect,
+        };
       }
-    }
-  }
-
-  // 2. Fallback / Anti-Hallucination STT: Google Gemini (`gemini-3.5-transcribe` -> `gemini-3.1-flash-lite`)
-  // Default ALL keys (AIza... and AQ....) to generativelanguage.googleapis.com/v1beta with x-goog-api-key.
-  if (geminiKey) {
-    const preferVertex = (env.GEMINI_USE_VERTEX ?? "").trim() === "1";
-    const isAqKey = geminiKey.startsWith("AQ.");
-    const endpointPlan: boolean[] = preferVertex ? [true] : isAqKey ? [false, true] : [false];
-    const models = ["gemini-3.5-transcribe", "gemini-3.1-flash-lite"] as const;
-    const base64Audio = toBase64(bytes);
-    const hintSuffix = params.promptHint?.trim()
-      ? ` Known studio names: ${params.promptHint.trim().slice(0, 140)}.`
-      : "";
-    const instruction =
-      dialect === "ar-EG"
-        ? `Transcribe this audio verbatim. Keep Egyptian Arabic (مصري) phrasing and any English studio terms exactly as spoken.${hintSuffix} If the audio is silent or contains no human speech, return an empty string. Return ONLY the plain transcript text with zero commentary.`
-        : dialect === "ar-SA"
-          ? `Transcribe this audio verbatim in Arabic (preserving any English terms spoken).${hintSuffix} If the audio is silent or contains no human speech, return an empty string. Return ONLY the plain transcript text with zero commentary.`
-          : `Transcribe this audio verbatim in English (preserving any Arabic words if spoken).${hintSuffix} If the audio is silent or contains no human speech, return an empty string. Return ONLY the plain transcript text with zero commentary.`;
-
-    for (const useVertex of endpointPlan) {
-      let authFailed = false;
-      for (const model of models) {
-        const url = buildGeminiSttUrl(model, useVertex);
-        try {
-          const res = await fetchImpl(url, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-goog-api-key": geminiKey,
-            },
-            body: JSON.stringify({
-              contents: [
-                {
-                  role: "user",
-                  parts: [
-                    { text: instruction },
-                    {
-                      inlineData: {
-                        mimeType: check.cleanMime,
-                        data: base64Audio,
-                      },
-                    },
-                  ],
-                },
-              ],
-              generationConfig: {
-                temperature: 0.1,
-                maxOutputTokens: 512,
-              },
-            }),
-            signal: buildTimeoutSignal(timeoutMs),
-          });
-
-          if (res.ok) {
-            lastOkProvider = "gemini";
-            lastOkModel = model;
-            const json = (await res.json()) as unknown;
-            const text = extractGeminiTranscript(json);
-            if (text) {
-              return {
-                ok: true,
-                text,
-                provider: "gemini",
-                model,
-                dialect,
-              };
-            }
-            // Dedicated gemini-3.5-transcribe confirmed silence -> no need to waste another model call
-            return {
-              ok: true,
-              text: "",
-              emptySpeech: true,
-              provider: "gemini",
-              model,
-              dialect,
-            };
-          }
-          if (res.status === 401 || res.status === 403) {
-            authFailed = true;
-            break;
-          }
-        } catch {
-          /* try next model */
+      if (res.kind === "empty") {
+        lastEmpty = { provider: res.provider, model: res.model };
+        if (res.confirmedSilence) {
+          return {
+            ok: true,
+            text: "",
+            emptySpeech: true,
+            provider: res.provider,
+            model: res.model,
+            dialect,
+          };
         }
       }
-      if (!authFailed) break;
+    } else {
+      if (!groqKey) continue;
+      const res = await tryGroqWhisperStt({
+        groqKey,
+        bytes,
+        cleanMime: check.cleanMime,
+        extension: check.extension,
+        filename: params.filename,
+        dialect,
+        whisperPrompt,
+        fetchImpl,
+        timeoutMs,
+      });
+      if (res.kind === "text") {
+        return {
+          ok: true,
+          text: res.text,
+          provider: res.provider,
+          model: res.model,
+          dialect,
+        };
+      }
+      if (res.kind === "empty") {
+        lastEmpty = { provider: res.provider, model: res.model };
+      }
     }
   }
 
   // If a provider succeeded with 200 OK but audio had no clear speech (filtered hallucination / silence)
-  if (lastOkProvider) {
+  if (lastEmpty) {
     return {
       ok: true,
       text: "",
       emptySpeech: true,
-      provider: lastOkProvider,
-      model: lastOkModel,
+      provider: lastEmpty.provider,
+      model: lastEmpty.model,
       dialect,
     };
   }

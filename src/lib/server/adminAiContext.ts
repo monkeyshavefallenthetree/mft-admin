@@ -45,6 +45,8 @@ export interface SafeWorkerRosterEntry {
   role: string;
   status: string;
   emailPrefix?: string;
+  skills?: string[];
+  specialties?: string[];
 }
 
 export interface OpsSnapshot {
@@ -187,6 +189,11 @@ export interface AdminToolTaskRecord {
   priority: string;
   department: string;
   dueDate: string | null;
+  createdAtYmd?: string;
+  updatedAtYmd?: string;
+  completedAtYmd?: string;
+  assignedAtYmd?: string;
+  activityYmd?: string;
   assignedTo: string[];
   assignedWorkerNames: string[];
   assignedByName?: string;
@@ -357,13 +364,24 @@ function toSafeRoster(docs: FirestoreDocRecord[]): SafeWorkerRosterEntry[] {
     .map((d) => {
       const rawEmail = str(d.data.email).toLowerCase();
       const emailPrefix = rawEmail.includes("@") ? rawEmail.split("@")[0].trim() : undefined;
+      const role = str(d.data.role || d.data.jobTitle || d.data.position || d.data.title, "member");
+      const rawSkills = d.data.skills;
+      const skills = Array.isArray(rawSkills)
+        ? rawSkills.map((x) => str(x)).filter(Boolean)
+        : typeof rawSkills === "string"
+          ? rawSkills
+              .split(/[,/]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
       return {
         id: d.id,
         name: workerFullName(d.data, d.id),
         department: str(d.data.department, "general"),
-        role: str(d.data.role, "member"),
+        role,
         status: str(d.data.status, "pending"),
         ...(emailPrefix ? { emailPrefix } : {}),
+        ...(skills.length > 0 ? { skills } : {}),
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -376,6 +394,87 @@ function parseDueYmd(raw: unknown): string | null {
   const ms = toMillisSafe(raw as Date | string | number | null | undefined);
   if (ms != null) return cairoYmd(ms);
   return null;
+}
+
+function parseOptionalYmd(raw: unknown): string | undefined {
+  return parseDueYmd(raw) ?? undefined;
+}
+
+function maxYmd(candidates: Array<string | undefined | null>): string | undefined {
+  let best: string | undefined;
+  for (const c of candidates) {
+    if (!c || !/^\d{4}-\d{2}-\d{2}$/.test(c)) continue;
+    if (!best || c > best) best = c;
+  }
+  return best;
+}
+
+function enrichRosterSpecialtiesFromTasks(
+  roster: SafeWorkerRosterEntry[],
+  tasks: AdminToolTaskRecord[],
+): void {
+  const countsByWorker = new Map<string, Map<string, number>>();
+  const bump = (workerId: string, specialty: string, weight = 1) => {
+    let m = countsByWorker.get(workerId);
+    if (!m) {
+      m = new Map();
+      countsByWorker.set(workerId, m);
+    }
+    m.set(specialty, (m.get(specialty) ?? 0) + weight);
+  };
+
+  for (const t of tasks) {
+    if (t.assignedTo.length === 0) continue;
+    const text = `${t.title} ${t.description} ${t.department} ${t.briefItems.map((b) => b.title).join(" ")}`.toLowerCase();
+    const matchedSpecs: Array<[string, number]> = [];
+    if (/\b(ads|media\s*buy|media\s*plan|campaign|roas|budget|performance|meta\s*ads|google\s*ads)\b|ميديا\s*باير|إعلانات|اعلانات/.test(text)) {
+      matchedSpecs.push(["Media Buyer", 2]);
+    }
+    if (/\b(design|carousel|banner|logo|mood\s*board|business\s*card|contract\s*cover|artwork|branding|visual)\b|ديزاين|تصميم/.test(text) || t.department === "design") {
+      matchedSpecs.push(["Graphic Designer", 1]);
+    }
+    if (/\b(video|reel|reels|shooting|montage|motion)\b|فيديو|مونتاج|تصوير/.test(text) || t.department === "video") {
+      matchedSpecs.push(["Video Editor", 1]);
+    }
+    if (/\b(caption|captions|script|copy|content\s*plan|content)\b|كابشن|محتوى|كونتنت/.test(text) || t.department === "content") {
+      matchedSpecs.push(["Content & Copywriter", 1]);
+    }
+    if (/\b(web|website|frontend|backend|seo|landing)\b|برمجة|مطور/.test(text) || t.department === "web") {
+      matchedSpecs.push(["Web / Tech Developer", 1]);
+    }
+    for (const wid of t.assignedTo) {
+      for (const [spec, w] of matchedSpecs) {
+        bump(wid, spec, w);
+      }
+    }
+  }
+
+  for (const w of roster) {
+    const counts = countsByWorker.get(w.id) ?? new Map<string, number>();
+    const profileText = `${w.role} ${w.department} ${(w.skills ?? []).join(" ")}`.toLowerCase();
+    if (/media\s*buy|ads|performance|ميديا\s*باير/.test(profileText)) {
+      counts.set("Media Buyer", (counts.get("Media Buyer") ?? 0) + 5);
+    }
+    if (/design|graphic|art\s*director|مصمم/.test(profileText)) {
+      counts.set("Graphic Designer", (counts.get("Graphic Designer") ?? 0) + 5);
+    }
+    if (/video|motion|montage|shoot|مونتير/.test(profileText)) {
+      counts.set("Video Editor", (counts.get("Video Editor") ?? 0) + 5);
+    }
+    if (/content|copy|social|محتوى/.test(profileText)) {
+      counts.set("Content & Copywriter", (counts.get("Content & Copywriter") ?? 0) + 5);
+    }
+    if (/web|dev|seo|tech|مطور/.test(profileText)) {
+      counts.set("Web / Tech Developer", (counts.get("Web / Tech Developer") ?? 0) + 5);
+    }
+
+    const sorted = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([spec]) => spec);
+    if (sorted.length > 0) {
+      w.specialties = sorted;
+    }
+  }
 }
 
 function buildPolicySummary(settings: HrSettings): string {
@@ -746,6 +845,10 @@ export async function loadAdminAiContext(params: {
       const projectId = str(t.data.projectId) || undefined;
       const project = str(t.data.projectName) || (projectId ? projectNameById.get(projectId) : undefined) || "General";
       const dueYmd = parseDueYmd(t.data.dueDate);
+      const createdAtYmd = parseOptionalYmd(t.data.createdAt);
+      const updatedAtYmd = parseOptionalYmd(t.data.updatedAt);
+      const completedAtYmd = parseOptionalYmd(t.data.completedAt);
+      const assignedAtYmd = parseOptionalYmd(t.data.assignedAt);
 
       // Normalize briefItems (with legacy subtasks fallback)
       const rawBrief = Array.isArray(t.data.briefItems)
@@ -812,6 +915,13 @@ export async function loadAdminAiContext(params: {
       const returnedBySherif =
         status !== "completed" && (t.data.returnedBySherif === true || hasUnresolvedEdits);
 
+      const latestSubYmd = maxYmd(submissions.map((s) => parseOptionalYmd(s.submittedAt)));
+      const latestEditYmd = maxYmd(edits.map((e) => parseOptionalYmd(e.at)));
+      const activityYmd =
+        maxYmd([completedAtYmd, updatedAtYmd, latestSubYmd, latestEditYmd, createdAtYmd, assignedAtYmd]) ??
+        dueYmd ??
+        undefined;
+
       toolStore.tasks.push({
         id: t.id,
         title,
@@ -820,6 +930,11 @@ export async function loadAdminAiContext(params: {
         priority: str(t.data.priority, "medium"),
         department: str(t.data.department, "general"),
         dueDate: dueYmd,
+        ...(createdAtYmd ? { createdAtYmd } : {}),
+        ...(updatedAtYmd ? { updatedAtYmd } : {}),
+        ...(completedAtYmd ? { completedAtYmd } : {}),
+        ...(assignedAtYmd ? { assignedAtYmd } : {}),
+        ...(activityYmd ? { activityYmd } : {}),
         assignedTo: assignedIds,
         assignedWorkerNames,
         ...(assignedByName ? { assignedByName } : {}),
@@ -892,6 +1007,8 @@ export async function loadAdminAiContext(params: {
       return `${brand} (${feedCount} posts, ${storiesCount} stories)`;
     });
 
+    enrichRosterSpecialtiesFromTasks(approvedRoster, toolStore.tasks);
+
     ctx.ops = {
       projectsTotal: projectDocs.length,
       ...(isOpsOnly ? { myWorkspaceProjectsCount: ownedProjectIdSet.size } : {}),
@@ -917,7 +1034,7 @@ export async function loadAdminAiContext(params: {
       clientPortalsCount: portalList.length,
       clientPortalsSummary,
       // Ops receives ONLY non-sensitive directory info (no hourlyRate/salary/HR records)
-      approvedWorkerRoster: approvedRoster.slice(0, 25),
+      approvedWorkerRoster: approvedRoster.slice(0, 60),
     };
   }
 
@@ -1100,7 +1217,7 @@ export async function loadAdminAiContext(params: {
       approvedWorkersCount: approvedRoster.length,
       pendingWorkersCount: allRoster.filter((w) => w.status === "pending").length,
       pendingWorkers,
-      approvedWorkerRoster: approvedRoster.slice(0, 25),
+      approvedWorkerRoster: approvedRoster.slice(0, 60),
       todaySessionsCount: validTodaySessions,
       liveOnlineWorkers: liveOnlineWorkers.slice(0, 20),
       lateTodayWorkers: lateTodayWorkers.slice(0, 15),
@@ -1252,8 +1369,11 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 5
     if (!ctx.hr && o.approvedWorkerRoster.length > 0) {
       lines.push(
         `Team Directory (approved): ${o.approvedWorkerRoster
-          .slice(0, 40)
-          .map((w) => `${w.name} (${w.department}) [id:${w.id}]`)
+          .slice(0, 60)
+          .map(
+            (w) =>
+              `${w.name} (${w.department}${w.role && w.role !== "member" ? ` / ${w.role}` : ""}${w.specialties && w.specialties.length > 0 ? ` — ${w.specialties.join(", ")}` : ""}) [id:${w.id}]`,
+          )
           .join(", ")}`,
       );
     }
@@ -1301,8 +1421,11 @@ export function serializeAdminContext(ctx: AdminAiWorkspaceContext, maxChars = 5
     if (h.approvedWorkerRoster.length > 0) {
       lines.push(
         `Approved Roster: ${h.approvedWorkerRoster
-          .slice(0, 40)
-          .map((w) => `${w.name} (${w.department}) [id:${w.id}]`)
+          .slice(0, 60)
+          .map(
+            (w) =>
+              `${w.name} (${w.department}${w.role && w.role !== "member" ? ` / ${w.role}` : ""}${w.specialties && w.specialties.length > 0 ? ` — ${w.specialties.join(", ")}` : ""}) [id:${w.id}]`,
+          )
           .join(", ")}`,
       );
     }

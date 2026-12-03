@@ -678,7 +678,7 @@ await test("Full fallback chain: custom (503) -> opencode (403) -> gemini (3.1/3
     ["custom", "opencode", "gemini", "groq", "openrouter"],
   );
 
-  // 1) Default order succeeds on Gemini (`gemini-3.1-flash-lite`) right after custom/opencode fail
+  // 1) Default order succeeds on Gemini (`gemini-3.8-flash`) right after custom/opencode fail
   const geminiFirstCalls: string[] = [];
   const resGeminiFirst = await aiGateway.callAiGateway(
     {
@@ -691,7 +691,7 @@ await test("Full fallback chain: custom (503) -> opencode (403) -> gemini (3.1/3
         geminiFirstCalls.push(url);
         if (url.startsWith("https://custom.local/v1/chat/completions")) return makeJsonResponse(503, { error: "down" });
         if (url.startsWith("https://opencode.ai/zen/v1/chat/completions")) return makeJsonResponse(403, { error: "FreeTierError" });
-        if (url.includes("generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent")) {
+        if (url.includes("generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")) {
           const body = JSON.parse(String(init?.body || "{}")) as {
             systemInstruction?: { parts?: Array<{ text?: string }> };
             contents?: Array<{ role?: string }>;
@@ -716,7 +716,7 @@ await test("Full fallback chain: custom (503) -> opencode (403) -> gemini (3.1/3
   );
   assert.equal(resGeminiFirst.ok, true);
   assert.equal(resGeminiFirst.provider, "gemini");
-  assert.equal(resGeminiFirst.model, "gemini-3.1-flash-lite");
+  assert.equal(resGeminiFirst.model, "gemini-3.8-flash");
   assert.ok(geminiFirstCalls.some((u) => u.includes("custom.local")));
   assert.ok(geminiFirstCalls.some((u) => u.includes("opencode.ai/zen")));
   assert.equal(geminiFirstCalls.some((u) => u.includes("api.groq.com")), false, "Should stop once Gemini succeeds");
@@ -784,7 +784,7 @@ await test("Gemini routes BOTH AQ. & AIza to generativelanguage.googleapis.com, 
   assert.equal(rAq.ok, true);
   assert.equal(rAq.provider, "gemini");
   assert.equal(rAq.model, "gemini-3-flash-preview");
-  assert.equal(aqCalls.length, 4);
+  assert.equal(aqCalls.length, 5);
   for (const c of aqCalls) {
     assert.ok(
       c.url.startsWith("https://generativelanguage.googleapis.com/v1beta/models/"),
@@ -793,7 +793,7 @@ await test("Gemini routes BOTH AQ. & AIza to generativelanguage.googleapis.com, 
     assert.equal(c.url.includes(aqKey), false, "API key MUST NEVER appear in URL");
     assert.equal(c.headers["x-goog-api-key"], aqKey);
   }
-  const previewBody = aqCalls[3]!.body as {
+  const previewBody = aqCalls[4]!.body as {
     generationConfig?: { thinkingConfig?: { thinkingBudget?: number }; maxOutputTokens?: number };
   };
   assert.equal(previewBody.generationConfig?.thinkingConfig?.thinkingBudget, 0);
@@ -810,7 +810,7 @@ await test("Gemini routes BOTH AQ. & AIza to generativelanguage.googleapis.com, 
         if (url.startsWith("https://generativelanguage.googleapis.com/")) {
           return makeJsonResponse(403, { error: "forbidden" });
         }
-        if (url.startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent")) {
+        if (url.startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash:generateContent")) {
           return makeJsonResponse(200, {
             candidates: [{ content: { parts: [{ text: "Vertex fallback OK" }] } }],
           });
@@ -842,7 +842,7 @@ await test("Gemini routes BOTH AQ. & AIza to generativelanguage.googleapis.com, 
     },
   );
   assert.equal(rStudio.ok, true);
-  assert.equal(studioUrl, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
+  assert.equal(studioUrl, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent");
   assert.equal(studioUrl.includes(aizaKey), false, "API key MUST NEVER appear in URL");
   assert.equal(studioHeaderKey, aizaKey);
 });
@@ -1546,14 +1546,14 @@ await test("audioTranscribe.ts validates MIME/size, shapes Groq Whisper Egyptian
   assert.ok(sawGroqPrompt.length <= 220);
   assert.equal(groqRes.text, "عايز اطلع تقرير المرتبات");
 
-  // Groq fails (503) -> automatic fallback to Gemini 3.5 Transcribe on generativelanguage (BOTH AIza & AQ.) with inlineData
+  // Groq Whisper fails (503) -> automatic fallback to Gemini 3.5 Transcribe when VOICE_STT_PROVIDER=groq
   let geminiFallbackUrl = "";
   let geminiFallbackKeyHeader = "";
   let geminiInlineMime = "";
   const fallbackRes = await audioTranscribe.transcribeAudioBuffer(
     { buffer: sampleAudio, mimeType: "audio/mp4", dialect: "ar-EG" },
     {
-      env: { GROQ_API_KEY: "gsk_down", GEMINI_API_KEY: "AQ.MockVoiceKey12345" },
+      env: { GROQ_API_KEY: "gsk_down", GEMINI_API_KEY: "AQ.MockVoiceKey12345", VOICE_STT_PROVIDER: "groq" },
       fetchImpl: async (input, init) => {
         const url = String(input);
         if (url.includes("api.groq.com")) return makeJsonResponse(503, { error: "down" });
@@ -2156,12 +2156,13 @@ await test("All 6 adminAiTools work on full non-truncated toolStore + vaultItems
   assert.match(slim, /edit\(AM Edit\):1/);
   assert.match(slim, /returnedBySherif:1/);
 
-  // Super Admin sees all 6 tools
+  // Super Admin sees all 7 tools (including find_team_members)
   assert.deepEqual(
     adminAiTools.getAdminAiToolDefinitions("super_admin").map((t) => t.name),
     [
       "search_tasks",
       "get_project_details",
+      "find_team_members",
       "search_client_vault",
       "get_am_workspace_overview",
       "get_worker_details",
@@ -2344,13 +2345,13 @@ await test("Whisper verbose_json anti-hallucination strips ghost phrases & silen
     "وريني تاسكات سيلك ميدو",
   );
 
-  // End-to-end: Groq returns silence ghost -> falls back to gemini-3.5-transcribe -> returns emptySpeech: true cleanly
+  // End-to-end: With VOICE_STT_PROVIDER=groq, Groq returns silence ghost -> falls back to gemini-3.5-transcribe -> returns emptySpeech: true cleanly
   const sampleAudio = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
   let hitGeminiTranscribe = false;
   const silentRes = await audioTranscribe.transcribeAudioBuffer(
     { buffer: sampleAudio, mimeType: "audio/webm", dialect: "ar-EG" },
     {
-      env: { GROQ_API_KEY: "gsk_ghost", GEMINI_API_KEY: "AQ.SilentFallbackKey" },
+      env: { GROQ_API_KEY: "gsk_ghost", GEMINI_API_KEY: "AQ.SilentFallbackKey", VOICE_STT_PROVIDER: "groq" },
       fetchImpl: async (input) => {
         const url = String(input);
         if (url.includes("api.groq.com")) {
@@ -2393,7 +2394,7 @@ await test("audioTts.ts builds valid 44-byte RIFF WAV headers, routes Gemini 3.8
   assert.equal(view.getUint16(34, true), 16); // bitsPerSample
   assert.equal(view.getUint32(40, true), 480); // data bytes
 
-  // 2. Primary gemini-3.8-flash-lite-tts fails 503 -> falls back to gemini-3.1-flash-tts-preview & wraps L16 PCM into WAV
+  // 2. Primary gemini-3.8-flash-tts fails 429 -> 2.5-flash-preview-tts / 3.8-flash-lite-tts 503 -> falls back to gemini-3.1-flash-tts-preview & wraps L16 PCM into WAV
   const ttsUrls: string[] = [];
   const ttsRes = await audioTts.synthesizeSpeechBuffer(
     { text: "تمام يا شريف! عندك 3 مهام بانتظار المراجعة.", dialect: "ar-EG" },
@@ -2404,7 +2405,11 @@ await test("audioTts.ts builds valid 44-byte RIFF WAV headers, routes Gemini 3.8
         ttsUrls.push(url);
         const headers = (init?.headers ?? {}) as Record<string, string>;
         assert.equal(headers["x-goog-api-key"], "AQ.TtsKeyTest");
-        if (url.includes("gemini-3.8-flash-lite-tts")) {
+        if (
+          url.includes("gemini-3.8-flash-tts") ||
+          url.includes("gemini-2.5-flash-preview-tts") ||
+          url.includes("gemini-3.8-flash-lite-tts")
+        ) {
           return makeJsonResponse(503, { error: "busy" });
         }
         return makeJsonResponse(200, {
@@ -2432,7 +2437,7 @@ await test("audioTts.ts builds valid 44-byte RIFF WAV headers, routes Gemini 3.8
   assert.equal(ttsRes.mimeType, "audio/wav");
   assert.ok(ttsRes.audio && ttsRes.audio.byteLength === 44 + 480);
   assert.equal(String.fromCharCode(ttsRes.audio![0], ttsRes.audio![1], ttsRes.audio![2], ttsRes.audio![3]), "RIFF");
-  assert.equal(ttsUrls.length, 2);
+  assert.equal(ttsUrls.length, 4);
 
   // 3. Groq Orpheus is NOT called unless GROQ_ORPHEUS_TTS_ENABLED === "1"
   let groqSpeechCalled = false;

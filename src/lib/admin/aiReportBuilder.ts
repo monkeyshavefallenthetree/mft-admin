@@ -7,6 +7,12 @@ import type {
   AdminAiReportPeriod,
   AdminAiReportType,
 } from "@/lib/admin/adminAiTypes";
+import {
+  filterTasksByDateWindow,
+  resolveReportDateWindow,
+  type ResolvedReportDateWindow,
+} from "@/lib/admin/bilingualMatch";
+export { filterTasksByDateWindow, resolveReportDateWindow, type ResolvedReportDateWindow };
 import type { AdminRole } from "@/lib/admin/nav";
 import {
   cairoEndOfDayMs,
@@ -60,6 +66,23 @@ export interface AiBuiltReport {
   rows: (string | number)[][];
   csvFilename: string;
   markdownSummary: string;
+}
+
+function parseYmdSafe(val: unknown): string | null {
+  if (typeof val === "string" && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
+    return val.trim().slice(0, 10);
+  }
+  const dt = parseDate(val);
+  return dt ? cairoYmd(dt) : null;
+}
+
+function pickLatestYmd(candidates: Array<string | null | undefined>): string | null {
+  let best: string | null = null;
+  for (const c of candidates) {
+    if (!c || !/^\d{4}-\d{2}-\d{2}$/.test(c)) continue;
+    if (!best || c > best) best = c;
+  }
+  return best;
 }
 
 const HR_REPORTS = new Set<AdminAiReportType>([
@@ -555,6 +578,7 @@ export async function buildAdminAiReport(params: {
       );
     });
 
+    const reportWindow = resolveReportDateWindow(draft, todayYmd);
     const headers = ["Category", "Worker", "Type", "Date", "Status / Stage", "Minutes / Amount", "Reason"];
     const rows: (string | number)[][] = [];
     let pendingEx = 0;
@@ -564,6 +588,12 @@ export async function buildAdminAiReport(params: {
 
     exSnap.forEach((d) => {
       const data = d.data();
+      const dateYmd = str(data.exceptionDate || data.date, "—").slice(0, 10);
+      if (reportWindow && /^\d{4}-\d{2}-\d{2}$/.test(dateYmd)) {
+        if (dateYmd < reportWindow.fromDate || dateYmd > reportWindow.toDate) return;
+      } else if (reportWindow && !/^\d{4}-\d{2}-\d{2}$/.test(dateYmd)) {
+        return;
+      }
       const status = str(data.status, "pending");
       if (status === "pending") pendingEx += 1;
       if (status === "approved") approvedEx += 1;
@@ -572,7 +602,7 @@ export async function buildAdminAiReport(params: {
         "Exception",
         str(data.workerName) || nameById.get(str(data.workerId)) || "Worker",
         str(data.type, "exception"),
-        str(data.exceptionDate || data.date, "—").slice(0, 10),
+        dateYmd,
         status,
         mins > 0 ? `${mins}m` : "—",
         str(data.reason, "—").slice(0, 80),
@@ -581,6 +611,12 @@ export async function buildAdminAiReport(params: {
 
     reimbSnap.forEach((d) => {
       const data = d.data();
+      const dateYmd = str(data.date, "—").slice(0, 10);
+      if (reportWindow && /^\d{4}-\d{2}-\d{2}$/.test(dateYmd)) {
+        if (dateYmd < reportWindow.fromDate || dateYmd > reportWindow.toDate) return;
+      } else if (reportWindow && !/^\d{4}-\d{2}-\d{2}$/.test(dateYmd)) {
+        return;
+      }
       const stage = str(data.stage, "review");
       const amount = num(data.amount, 0);
       if (stage === "pre_approval" || stage === "review") pendingReimb += 1;
@@ -589,7 +625,7 @@ export async function buildAdminAiReport(params: {
         "Reimbursement",
         str(data.workerName) || nameById.get(str(data.workerId)) || "Worker",
         str(data.type, "outdoor"),
-        str(data.date, "—").slice(0, 10),
+        dateYmd,
         stage,
         `${Math.round(amount)} EGP`,
         str(data.notes || data.description, "—").slice(0, 80),
@@ -597,6 +633,9 @@ export async function buildAdminAiReport(params: {
     });
 
     const title = draft.title || "Exceptions & Reimbursements Report";
+    const exPeriodLabel = reportWindow
+      ? `${reportWindow.label} · ${reportWindow.fromDate} → ${reportWindow.toDate}`
+      : `As of ${todayYmd}`;
     const kpis: AiReportKpi[] = [
       { label: "Pending Exceptions", value: String(pendingEx), tone: pendingEx > 0 ? "amber" : "emerald" },
       { label: "Approved Exceptions", value: String(approvedEx), tone: "emerald" },
@@ -608,7 +647,7 @@ export async function buildAdminAiReport(params: {
       reportType,
       title,
       subtitle: "All Studio Exceptions, Overtime, Leave & Expense Claims",
-      periodLabel: `As of ${todayYmd}`,
+      periodLabel: exPeriodLabel,
       generatedAt,
       kpis,
       headers,
@@ -722,6 +761,8 @@ export async function buildAdminAiReport(params: {
       assignedByLabel: string;
       projectName: string;
       dueYmd: string;
+      activityYmd: string;
+      activityDates: string[];
     }
   > = [];
 
@@ -763,6 +804,35 @@ export async function buildAdminAiReport(params: {
     const dueDateObj = parseDate(data.dueDate);
     const dueYmd = dueDateObj ? cairoYmd(dueDateObj) : "—";
 
+    const createdAtYmd = parseYmdSafe(data.createdAt);
+    const updatedAtYmd = parseYmdSafe(data.updatedAt);
+    const completedAtYmd = parseYmdSafe(data.completedAt);
+    const assignedAtYmd = parseYmdSafe(data.assignedAt);
+    const rawSubs = Array.isArray(data.submissions) ? data.submissions : [];
+    const subYmds = rawSubs
+      .map((s) =>
+        s && typeof s === "object" ? parseYmdSafe((s as Record<string, unknown>).submittedAt) : null,
+      )
+      .filter((x): x is string => Boolean(x));
+    const rawEdits = Array.isArray(data.edits) ? data.edits : [];
+    const editYmds = rawEdits
+      .map((e) =>
+        e && typeof e === "object"
+          ? parseYmdSafe((e as Record<string, unknown>).at ?? (e as Record<string, unknown>).createdAt)
+          : null,
+      )
+      .filter((x): x is string => Boolean(x));
+    const activityDates = [
+      completedAtYmd,
+      updatedAtYmd,
+      ...subYmds,
+      ...editYmds,
+      createdAtYmd,
+      assignedAtYmd,
+    ].filter((x): x is string => Boolean(x));
+    const activityYmd =
+      pickLatestYmd(activityDates) ?? (dueYmd !== "—" ? dueYmd : "—");
+
     scopedTasks.push({
       id: d.id,
       title: str(data.title, "Untitled Task"),
@@ -784,23 +854,51 @@ export async function buildAdminAiReport(params: {
       assignedByLabel: resolvedAssigner.label,
       projectName: (projectId ? projectNameById.get(projectId) : null) || str(data.projectName, "General"),
       dueYmd,
+      activityYmd,
+      activityDates,
     });
   });
 
+  const reportWindow = resolveReportDateWindow(draft, todayYmd);
+  const periodTasks = filterTasksByDateWindow(scopedTasks, reportWindow);
+  const periodLabelText = reportWindow
+    ? `${reportWindow.label} · ${reportWindow.fromDate} → ${reportWindow.toDate}`
+    : `Live Snapshot · ${todayYmd}`;
+
   if (reportType === "projects_tasks") {
     const activeProjects = scopedProjects.filter((p) => p.status !== "completed" && p.status !== "archived");
-    const openCount = scopedTasks.filter((t) => t.status !== "completed").length;
-    const reviewCount = scopedTasks.filter((t) => t.status === "pending-approval").length;
-    const overdueCount = scopedTasks.filter(
+    const projectsInPeriodCount = new Set(
+      periodTasks.map((t) => t.projectId || t.projectName),
+    ).size;
+    const openCount = periodTasks.filter((t) => t.status !== "completed").length;
+    const reviewCount = periodTasks.filter((t) => t.status === "pending-approval").length;
+    const overdueCount = periodTasks.filter(
       (t) => t.status !== "completed" && t.dueYmd !== "—" && t.dueYmd < todayYmd,
     ).length;
-    const doneCount = scopedTasks.filter((t) => t.status === "completed").length;
+    const doneCount = periodTasks.filter((t) => t.status === "completed").length;
 
-    const headers = ["Project", "Task", "Status", "Priority", "Assignee", "Assigned By", "Due Date"];
+    const headers = [
+      "Project",
+      "Task",
+      "Status",
+      "Priority",
+      "Assignee",
+      "Assigned By",
+      "Last Activity",
+      "Due Date",
+    ];
     const formatStatusLabel = (s: string) =>
       s === "pending-approval" ? "Review by Sherif" : s === "edit" ? "AM Edit" : s || "assigned";
-    const rows = scopedTasks
-      .sort((a, b) => (a.status === "completed" ? 1 : 0) - (b.status === "completed" ? 1 : 0))
+    const rows = [...periodTasks]
+      .sort((a, b) => {
+        if (!reportWindow) {
+          const openDiff = (a.status === "completed" ? 1 : 0) - (b.status === "completed" ? 1 : 0);
+          if (openDiff !== 0) return openDiff;
+        }
+        const ad = a.activityYmd !== "—" ? a.activityYmd : a.dueYmd;
+        const bd = b.activityYmd !== "—" ? b.activityYmd : b.dueYmd;
+        return bd.localeCompare(ad);
+      })
       .map((t) => [
         t.projectName,
         t.title || "Untitled",
@@ -808,13 +906,16 @@ export async function buildAdminAiReport(params: {
         t.priority,
         t.assignee,
         t.assignedByLabel,
+        t.activityYmd,
         t.dueYmd,
       ]);
 
     const title =
       draft.title || (isOpsOnly ? "My Projects & Tasks Delivery Report" : "Studio Projects & Tasks Delivery Report");
     const kpis: AiReportKpi[] = [
-      { label: "Active Projects", value: `${activeProjects.length}/${scopedProjects.length}`, tone: "sky" },
+      reportWindow
+        ? { label: "Projects in Period", value: `${projectsInPeriodCount}/${scopedProjects.length}`, tone: "sky" }
+        : { label: "Active Projects", value: `${activeProjects.length}/${scopedProjects.length}`, tone: "sky" },
       { label: "Open Tasks", value: String(openCount) },
       { label: "Review by Sherif", value: String(reviewCount), tone: reviewCount > 0 ? "amber" : "emerald" },
       { label: "Overdue", value: String(overdueCount), tone: overdueCount > 0 ? "red" : "emerald" },
@@ -825,13 +926,13 @@ export async function buildAdminAiReport(params: {
       reportType,
       title,
       subtitle: isOpsOnly ? "Scoped to Your Workspace" : "Studio-Wide Operations Ledger",
-      periodLabel: `Live Snapshot · ${todayYmd}`,
+      periodLabel: periodLabelText,
       generatedAt,
       kpis,
       headers,
       rows,
       csvFilename: `mft-projects-tasks-${todayYmd}.csv`,
-      markdownSummary: buildMarkdownSummary(title, `Live Snapshot · ${todayYmd}`, kpis, headers, rows),
+      markdownSummary: buildMarkdownSummary(title, periodLabelText, kpis, headers, rows),
     };
   }
 
@@ -839,16 +940,16 @@ export async function buildAdminAiReport(params: {
   const workloadResult = computeAmWorkloads({
     accounts,
     projects: scopedProjects,
-    tasks: scopedTasks,
+    tasks: periodTasks,
     todayYmd,
   });
   const visibleWorkloads = isOpsOnly
     ? workloadResult.workloads.filter((w) => w.profile.email.toLowerCase() === cleanEmail)
     : workloadResult.workloads;
   const sharedSummary = !isOpsOnly
-    ? computeSharedAccountsAndProjects({ accounts, projects: scopedProjects, tasks: scopedTasks })
+    ? computeSharedAccountsAndProjects({ accounts, projects: scopedProjects, tasks: periodTasks })
     : { sharedAccounts: [], sharedProjects: [] };
-  const assignerCounts = summarizeTaskAssigners(scopedTasks);
+  const assignerCounts = summarizeTaskAssigners(periodTasks);
 
   const headers = [
     "Account Manager",
@@ -891,12 +992,24 @@ export async function buildAdminAiReport(params: {
     }
   }
 
+  const unassignedProjectsCount = scopedProjects.filter((p) => {
+    const hasAcc = (p.accountIds?.length ?? 0) > 0 || Boolean(p.accountId);
+    const hasAm = (p.accountManagerEmails?.length ?? 0) > 0 || Boolean(p.accountManagerEmail);
+    return !hasAcc && !hasAm;
+  }).length;
+
   const title =
     draft.title || (isOpsOnly ? "My Account Manager Workload Report" : "Account Manager Workload & Attribution Report");
   const kpis: AiReportKpi[] = [
-    { label: "Accounts", value: String(accounts.length), tone: "sky" },
+    accounts.length > 0
+      ? { label: "Accounts", value: String(accounts.length), tone: "sky" }
+      : {
+          label: "Unassigned Projects",
+          value: String(unassignedProjectsCount),
+          tone: unassignedProjectsCount > 0 ? "amber" : "emerald",
+        },
     { label: "Managed Projects", value: String(scopedProjects.length) },
-    { label: "Total Tasks", value: String(scopedTasks.length) },
+    { label: reportWindow ? "Period Tasks" : "Total Tasks", value: String(periodTasks.length) },
     ...(!isOpsOnly
       ? [
           {
@@ -917,12 +1030,12 @@ export async function buildAdminAiReport(params: {
     reportType,
     title,
     subtitle: isOpsOnly ? "Your Workspace Accounts, Projects & Assigned Tasks" : "Cross-AM Ownership, Shared Accounts & Who Assigned What",
-    periodLabel: `Live Snapshot · ${todayYmd}`,
+    periodLabel: periodLabelText,
     generatedAt,
     kpis,
     headers,
     rows,
     csvFilename: `mft-am-workload-${todayYmd}.csv`,
-    markdownSummary: buildMarkdownSummary(title, `Live Snapshot · ${todayYmd}`, kpis, headers, rows),
+    markdownSummary: buildMarkdownSummary(title, periodLabelText, kpis, headers, rows),
   };
 }

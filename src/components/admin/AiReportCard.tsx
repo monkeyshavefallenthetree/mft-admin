@@ -95,18 +95,34 @@ function openPrintableReportWindow(report: AiBuiltReport) {
 }
 
 export default function AiReportCard({ draft, role }: Props) {
-  const [period, setPeriod] = useState<AdminAiReportPeriod>(draft.period ?? "cycle");
+  const defaultPeriod: AdminAiReportPeriod =
+    draft.period ??
+    (draft.reportType === "attendance" || draft.reportType === "payroll" ? "cycle" : "all");
+  const [period, setPeriod] = useState<AdminAiReportPeriod>(defaultPeriod);
+  const [manualPeriodOverride, setManualPeriodOverride] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<AiBuiltReport | null>(null);
 
   const loadReport = useCallback(
-    async (targetPeriod: AdminAiReportPeriod) => {
+    async (targetPeriod: AdminAiReportPeriod, overridePeriod: boolean) => {
       setLoading(true);
       setError(null);
       try {
+        const effectiveDraft: AdminAiGenerateReportDraft = overridePeriod
+          ? {
+              ...draft,
+              period: targetPeriod,
+              lastDays: undefined,
+              startDate: undefined,
+              endDate: undefined,
+            }
+          : {
+              ...draft,
+              ...(draft.period ? { period: draft.period } : {}),
+            };
         const built = await buildAdminAiReport({
-          draft: { ...draft, period: targetPeriod },
+          draft: effectiveDraft,
           role,
           actorEmail: auth.currentUser?.email,
         });
@@ -121,8 +137,8 @@ export default function AiReportCard({ draft, role }: Props) {
   );
 
   useEffect(() => {
-    void loadReport(period);
-  }, [loadReport, period]);
+    void loadReport(period, manualPeriodOverride);
+  }, [loadReport, period, manualPeriodOverride]);
 
   const handleExportCsv = () => {
     if (!report) return;
@@ -141,7 +157,12 @@ export default function AiReportCard({ draft, role }: Props) {
   };
 
   const supportsPeriod =
-    draft.reportType === "attendance" || draft.reportType === "payroll";
+    draft.reportType === "attendance" ||
+    draft.reportType === "payroll" ||
+    draft.reportType === "projects_tasks" ||
+    draft.reportType === "am_workload" ||
+    draft.reportType === "exceptions_reimbursements";
+  const isHrCycle = draft.reportType === "attendance" || draft.reportType === "payroll";
 
   return (
     <div
@@ -162,21 +183,24 @@ export default function AiReportCard({ draft, role }: Props) {
             <select
               value={period}
               disabled={loading}
-              onChange={(e) => setPeriod(e.target.value as AdminAiReportPeriod)}
+              onChange={(e) => {
+                setManualPeriodOverride(true);
+                setPeriod(e.target.value as AdminAiReportPeriod);
+              }}
               aria-label="Report period"
               className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[10.5px] font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
             >
               <option value="today">Today</option>
               <option value="week">7 Days</option>
-              <option value="cycle">Payroll Cycle</option>
+              {isHrCycle && <option value="cycle">Payroll Cycle</option>}
               <option value="month">This Month</option>
-              <option value="all">Full Year</option>
+              <option value="all">{isHrCycle ? "Full Year" : "All Time"}</option>
             </select>
           )}
           <button
             type="button"
             disabled={loading}
-            onClick={() => void loadReport(period)}
+            onClick={() => void loadReport(period, manualPeriodOverride)}
             className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[10.5px] font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
           >
             {loading ? "Loading…" : "Refresh"}

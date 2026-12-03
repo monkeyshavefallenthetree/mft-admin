@@ -20,6 +20,7 @@ import {
 import { toast } from "@/lib/admin/feedback";
 import { initSoundUnlock, playAdminSound } from "@/lib/admin/sound";
 import { resolveTaskAssigner } from "@/lib/admin/taskAttribution";
+import { isStaffSelfDecisionNotification } from "@/lib/admin/staffSelfServiceLogic";
 
 export interface PendingApprovalTaskPreview {
   id: string;
@@ -577,6 +578,7 @@ export function useAdminBadges(enabled: boolean, role: AdminRole = "super_admin"
       const currentUid = auth.currentUser?.uid || currentEmail || "admin";
       const scopedAdminNotifs = latestRawAdminNotifs
         .filter((ev) => {
+          if (isStaffSelfDecisionNotification(ev, currentEmail)) return true;
           if (ev.category === "client" || ev.category === "hr") return false;
           if (Array.isArray(ev.targetEmails) && ev.targetEmails.length > 0) {
             const allowed = ev.targetEmails.map((e) => e.trim().toLowerCase());

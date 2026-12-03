@@ -186,6 +186,7 @@ export const ICONS = {
   reimbursements: "M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z",
   policyLab: "M9 3v6.5L4.2 18.1A2 2 0 006 21h12a2 2 0 001.8-2.9L15 9.5V3M8 3h8M7 15h10",
   clientPortal: "M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z",
+  myRequests: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z",
 };
 
 export const NAV_GROUPS: NavGroup[] = [
@@ -222,6 +223,18 @@ export const NAV_GROUPS: NavGroup[] = [
       { label: "Client Portal", href: "/admin/client-portal", icon: ICONS.clientPortal, description: "3-month social media rollout, calendars & client approvals", roles: ["super_admin"] },
       { label: "Submissions", href: "/admin/submissions", icon: ICONS.submissions, description: "Inbound leads & meeting requests", badge: "newSubmissions", roles: ["super_admin"] },
       { label: "Strapi CMS", href: STRAPI_CMS_ADMIN, icon: ICONS.cms, description: "Website content manager", external: true, roles: ["super_admin"] },
+    ],
+  },
+  {
+    title: "Personal",
+    items: [
+      {
+        label: "My Requests",
+        href: "/admin/my-requests",
+        icon: ICONS.myRequests,
+        description: "Permissions, leaves, external missions & expenses",
+        roles: ["ops_admin", "hr_admin"],
+      },
     ],
   },
 ];
@@ -266,7 +279,13 @@ export function resolveHrefForRole(href: string, role: AdminRole): string {
   const pathname = rawPath.replace(/\/+$/, "") || "/";
 
   if (role === "ops_admin") {
-    if (pathname === "/admin/workspace" || pathname === "/admin/projects") return href;
+    if (
+      pathname === "/admin/workspace" ||
+      pathname === "/admin/projects" ||
+      pathname === "/admin/my-requests"
+    ) {
+      return href;
+    }
     const params = new URLSearchParams(rawQuery);
     if (pathname === "/admin/tasks") {
       const next = new URLSearchParams();

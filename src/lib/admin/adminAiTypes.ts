@@ -125,6 +125,7 @@ export interface AdminAiGenerateReportDraft {
   reportType: AdminAiReportType;
   title?: string;
   period?: AdminAiReportPeriod;
+  lastDays?: number;
   startDate?: string;
   endDate?: string;
   filterAmEmail?: string;
@@ -176,6 +177,16 @@ export interface AdminAiStatusResponse {
   localFallbackReady: true;
 }
 
+export interface AdminAiToolCallDiagnostic {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface AdminAiChatDiagnostics {
+  latencyMs: number;
+  toolCalls: AdminAiToolCallDiagnostic[];
+}
+
 export interface AdminAiChatResponse {
   ok: true;
   reply: string;
@@ -186,5 +197,6 @@ export interface AdminAiChatResponse {
   actions: AdminAiAction[];
   draft?: AdminAiDraft | null;
   drafts?: AdminAiDraft[];
+  diagnostics?: AdminAiChatDiagnostics;
   setupHint?: boolean;
 }

@@ -862,7 +862,7 @@ export default function CanvaImportModal({
                   rows={5}
                   value={bulkInput}
                   onChange={(e) => setBulkInput(e.target.value)}
-                  placeholder={`Paste line-by-line links or a JSON array:\nNov Calendar | https://www.canva.com/design/DAG.../edit\nhttps://www.canva.com/design/DAG.../view — Strategy Deck\n[{"title":"Brand Kit","url":"https://www.canva.com/design/DAG.../edit","category":"brand-kit"}]`}
+                  placeholder={`Paste line-by-line links or a JSON array (use the full link Canva gives you — keep its share token):\nNov Calendar | https://www.canva.com/d/AbCdEf12345\nhttps://www.canva.com/design/DAG123456/tokenABC/edit — Strategy Deck\n[{"title":"Brand Kit","url":"https://www.canva.com/d/AbCdEf12345","category":"brand-kit"}]`}
                   className="w-full rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-zinc-900 focus:border-cyan-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-white"
                 />
 
@@ -1267,9 +1267,10 @@ export default function CanvaImportModal({
                                     <span>Updated {updatedStr}</span>
                                   ) : null}
                                   <a
-                                    href={design.canonicalUrl}
+                                    href={design.editUrl || design.viewUrl || design.canonicalUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
                                     className="font-semibold text-cyan-700 hover:underline dark:text-cyan-300"
                                   >
                                     Open ↗

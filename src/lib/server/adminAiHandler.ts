@@ -199,6 +199,7 @@ export async function handleAdminAiPost(
       : undefined;
   const voiceMode = bodyObj.voiceMode === true;
 
+  const reqStartMs = Date.now();
   const firestoreClient =
     deps.firestore ??
     (authRes.idToken ? createFirestoreRestClient(authRes.idToken, deps.fetchImpl ?? fetch) : null);
@@ -214,14 +215,21 @@ export async function handleAdminAiPost(
     fetchImpl: deps.fetchImpl,
   });
 
-  const serializedContext = serializeAdminContext(ctx, 5_500);
+  const serializedContext = serializeAdminContext(ctx, 7_200);
   const systemPrompt = buildAdminSystemPrompt(authRes.role, serializedContext, { dialect, voiceMode });
 
   const providers = getConfiguredAiProviders(deps.env);
   const anyExternalConfigured = providers.some((p) => p.configured);
 
   const tools = getAdminAiToolDefinitions(authRes.role);
-  const executeTool = createAdminAiToolExecutor(ctx, firestoreClient);
+  const baseExecuteTool = createAdminAiToolExecutor(ctx, firestoreClient);
+  const recordedToolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const executeTool: typeof baseExecuteTool = async (name, args) => {
+    if (recordedToolCalls.length < 12) {
+      recordedToolCalls.push({ name, args });
+    }
+    return baseExecuteTool(name, args);
+  };
 
   const gatewayRes = await callAiGatewayWithTools(
     {
@@ -242,7 +250,7 @@ export async function handleAdminAiPost(
   if (gatewayRes.ok && gatewayRes.text) {
     const { cleanReply, parsed } = extractMftActionsBlock(gatewayRes.text);
     let sanitizedActions = sanitizeAdminAiActions(parsed?.actions, authRes.role);
-    let sanitizedDrafts = sanitizeAdminAiDrafts(parsed?.drafts, parsed?.draft, authRes.role, ctx);
+    let sanitizedDrafts = sanitizeAdminAiDrafts(parsed?.drafts, parsed?.draft, authRes.role, ctx, message);
 
     // CRITICAL FALLBACK: If the user asked for task(s), reports, projects, accounts, or approvals
     // and the external LLM replied in plain text (or with malformed JSON) without emitting valid
@@ -277,6 +285,10 @@ export async function handleAdminAiPost(
       actions: sanitizedActions,
       draft: sanitizedDrafts[0] ?? null,
       drafts: sanitizedDrafts,
+      diagnostics: {
+        latencyMs: Math.max(0, Date.now() - reqStartMs),
+        toolCalls: recordedToolCalls,
+      },
       setupHint: false,
     };
     return { status: 200, body: payload as unknown as Record<string, unknown> };
@@ -291,7 +303,7 @@ export async function handleAdminAiPost(
   }
 
   const localRes = runAdminAiLocal(message, ctx, { dialect, voiceMode });
-  const localDrafts = sanitizeAdminAiDrafts(localRes.drafts, localRes.draft, authRes.role, ctx);
+  const localDrafts = sanitizeAdminAiDrafts(localRes.drafts, localRes.draft, authRes.role, ctx, message);
   const payload: AdminAiChatResponse = {
     ok: true,
     reply: localRes.reply,
@@ -302,6 +314,10 @@ export async function handleAdminAiPost(
     actions: sanitizeAdminAiActions(localRes.actions, authRes.role),
     draft: localDrafts[0] ?? null,
     drafts: localDrafts,
+    diagnostics: {
+      latencyMs: Math.max(0, Date.now() - reqStartMs),
+      toolCalls: recordedToolCalls,
+    },
     setupHint: !anyExternalConfigured,
   };
   return { status: 200, body: payload as unknown as Record<string, unknown> };

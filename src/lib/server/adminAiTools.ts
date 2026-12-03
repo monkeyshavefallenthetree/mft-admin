@@ -15,6 +15,14 @@
 
 import type { AdminRole } from "@/lib/admin/nav";
 import { addDaysToYmd, formatCairoTime } from "@/lib/admin/cairoTime";
+import {
+  bilingualFuzzyMatch,
+  matchRoleKeywords,
+  normalizeBilingualText,
+  parseDateRangeFromText,
+  shiftYmd,
+  workerHasRequestedRole,
+} from "@/lib/admin/bilingualMatch";
 import { effectiveSessionWorkMs, type SessionLike } from "@/lib/admin/workTime";
 import { toMillisSafe } from "@/lib/admin/shiftLifecycle";
 import {
@@ -36,12 +44,12 @@ import type { FirestoreDocRecord, ServerFirestoreClient } from "@/lib/server/fir
 const SEARCH_TASKS_DEF: AiToolDefinition = {
   name: "search_tasks",
   description:
-    "Search ALL studio/workspace tasks by project, worker, Account Manager, status stage (assigned, in-progress, edit, pending-approval, completed), Edits by Sherif, overdue flag, or bilingual keyword. Returns full briefItems, submissions, unresolved Edits by Sherif, assignedByName, priority, dueDate, and stage.",
+    "Search ALL studio/workspace tasks by project, worker, Account Manager, status stage (assigned, in-progress, edit, pending-approval, completed), Edits by Sherif, overdue flag, date range (lastDays / fromDate / toDate), or bilingual keyword. Returns timestamps (createdAt, updatedAt, completedAt, activityDate), briefItems, submissions, unresolved Edits by Sherif, assignedByName, priority, dueDate, and stage, plus per-project and per-worker summaries.",
   parameters: {
     type: "object",
     properties: {
-      projectName: { type: "string", description: "Optional project name or ID filter" },
-      workerName: { type: "string", description: "Optional assigned worker name or ID filter" },
+      projectName: { type: "string", description: "Optional project name or ID filter (supports Arabic & English)" },
+      workerName: { type: "string", description: "Optional assigned worker name or ID filter (supports Arabic & English)" },
       amEmail: { type: "string", description: "Optional Account Manager email or name (e.g. doaa@mft.com, Doaa, Gloria)" },
       status: {
         type: "string",
@@ -56,11 +64,51 @@ const SEARCH_TASKS_DEF: AiToolDefinition = {
         type: "boolean",
         description: "If true, return only open tasks past their dueDate",
       },
+      lastDays: {
+        type: "number",
+        description: "Filter to tasks created, updated, or completed in the last N Cairo days (e.g. 10 for 'last 10 days' / 'آخر 10 أيام')",
+      },
+      fromDate: {
+        type: "string",
+        description: "Optional start date YYYY-MM-DD (inclusive)",
+      },
+      toDate: {
+        type: "string",
+        description: "Optional end date YYYY-MM-DD (inclusive)",
+      },
+      dateField: {
+        type: "string",
+        description: "Which timestamp to filter against (default: any_activity)",
+        enum: ["any_activity", "created", "updated", "completed", "due"],
+      },
       query: {
         type: "string",
         description: "Optional free-text Arabic/English search across title, description, brief items, and Sherif edits",
       },
-      limit: { type: "number", description: "Max tasks to return (default 15, max 30)" },
+      limit: { type: "number", description: "Max tasks to return (default 25, max 50)" },
+    },
+  },
+};
+
+const FIND_TEAM_MEMBERS_DEF: AiToolDefinition = {
+  name: "find_team_members",
+  description:
+    "Find approved studio team members by job specialty/role (e.g. Media Buyer, Graphic Designer, Video Editor, Copywriter, Account Manager), department, or bilingual name (Arabic or English). Strictly checks real team roster and flags if a queried name belongs to a client project instead of staff.",
+  parameters: {
+    type: "object",
+    properties: {
+      roleOrSpecialty: {
+        type: "string",
+        description: "Job role or specialty (e.g. 'Media Buyer', 'الميديا باير', 'Graphic Designer', 'Video Editor', 'Account Manager')",
+      },
+      nameOrQuery: {
+        type: "string",
+        description: "Optional worker name (Arabic or English) or email prefix to verify",
+      },
+      department: {
+        type: "string",
+        description: "Optional department filter (marketing, design, video, content, web, management)",
+      },
     },
   },
 };
@@ -180,6 +228,7 @@ export function getAdminAiToolDefinitions(role: AdminRole): AiToolDefinition[] {
     return [
       SEARCH_TASKS_DEF,
       GET_PROJECT_DETAILS_DEF,
+      FIND_TEAM_MEMBERS_DEF,
       SEARCH_CLIENT_VAULT_DEF,
       GET_AM_WORKSPACE_OVERVIEW_DEF,
       GET_WORKER_DETAILS_HR_DEF,
@@ -190,6 +239,7 @@ export function getAdminAiToolDefinitions(role: AdminRole): AiToolDefinition[] {
     return [
       SEARCH_TASKS_DEF,
       GET_PROJECT_DETAILS_DEF,
+      FIND_TEAM_MEMBERS_DEF,
       SEARCH_CLIENT_VAULT_DEF,
       GET_AM_WORKSPACE_OVERVIEW_DEF,
       GET_WORKER_DETAILS_OPS_DEF,
@@ -201,27 +251,8 @@ export function getAdminAiToolDefinitions(role: AdminRole): AiToolDefinition[] {
 
 /* ────────────────────── Normalization & Fuzzy Match Helpers ────────────────────── */
 
-function normText(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/[\u064B-\u065F\u0670]/g, "")
-    .replace(/[أإآ]/g, "ا")
-    .replace(/ى/g, "ي")
-    .replace(/ة/g, "ه")
-    .replace(/[^a-z0-9\u0600-\u06FF@._-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function fuzzyIncludes(haystack: string, needle: string): boolean {
-  const n = normText(needle);
-  if (!n) return true;
-  const h = normText(haystack);
-  if (h.includes(n)) return true;
-  const tokens = n.split(" ").filter((t) => t.length >= 2);
-  if (tokens.length === 0) return h.includes(n);
-  return tokens.every((t) => h.includes(t));
-}
+const normText = normalizeBilingualText;
+const fuzzyIncludes = bilingualFuzzyMatch;
 
 function strArg(args: Record<string, unknown>, key: string): string {
   return typeof args[key] === "string" ? args[key].trim() : "";
@@ -234,6 +265,55 @@ function boolArg(args: Record<string, unknown>, key: string): boolean {
 function numArg(args: Record<string, unknown>, key: string, fallback: number): number {
   const n = Number(args[key]);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeYmdArg(raw: string): string | null {
+  const clean = raw.trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(clean) ? clean : null;
+}
+
+function extractYmdPrefix(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const clean = raw.trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(clean) ? clean : null;
+}
+
+function getTaskCandidateDates(
+  t: AdminToolTaskRecord,
+  dateField: string,
+): string[] {
+  if (dateField === "due") {
+    return t.dueDate ? [t.dueDate] : [];
+  }
+  if (dateField === "created") {
+    return t.createdAtYmd ? [t.createdAtYmd] : [];
+  }
+  if (dateField === "updated") {
+    const subDates = t.submissions.map((s) => extractYmdPrefix(s.submittedAt)).filter((d): d is string => Boolean(d));
+    const editDates = t.edits.map((e) => extractYmdPrefix(e.at)).filter((d): d is string => Boolean(d));
+    const list = [t.updatedAtYmd, ...subDates, ...editDates, t.completedAtYmd, t.createdAtYmd].filter(
+      (d): d is string => Boolean(d),
+    );
+    return list.length > 0 ? list : t.activityYmd ? [t.activityYmd] : [];
+  }
+  if (dateField === "completed") {
+    if (t.completedAtYmd) return [t.completedAtYmd];
+    if (t.status === "completed" && t.activityYmd) return [t.activityYmd];
+    return [];
+  }
+  // any_activity: real lifecycle/submission/edit dates first; fallback to activityYmd (dueDate only for legacy undated tasks)
+  const subDates = t.submissions.map((s) => extractYmdPrefix(s.submittedAt)).filter((d): d is string => Boolean(d));
+  const editDates = t.edits.map((e) => extractYmdPrefix(e.at)).filter((d): d is string => Boolean(d));
+  const realActivity = [
+    t.completedAtYmd,
+    t.updatedAtYmd,
+    t.createdAtYmd,
+    t.assignedAtYmd,
+    ...subDates,
+    ...editDates,
+  ].filter((d): d is string => Boolean(d));
+  if (realActivity.length > 0) return realActivity;
+  return t.activityYmd ? [t.activityYmd] : t.dueDate ? [t.dueDate] : [];
 }
 
 function formatTaskForTool(t: AdminToolTaskRecord) {
@@ -257,6 +337,10 @@ function formatTaskForTool(t: AdminToolTaskRecord) {
     priority: t.priority,
     department: t.department,
     dueDate: t.dueDate,
+    createdAt: t.createdAtYmd ?? null,
+    updatedAt: t.updatedAtYmd ?? null,
+    completedAt: t.completedAtYmd ?? null,
+    activityDate: t.activityYmd ?? t.dueDate ?? null,
     projectId: t.projectId ?? null,
     projectName: t.projectName,
     assignees: t.assignedWorkerNames,
@@ -385,66 +469,181 @@ export function createAdminAiToolExecutor(
       const onlySherifEdits = boolArg(args, "onlySherifEdits");
       const overdueOnly = boolArg(args, "overdueOnly");
       const queryText = strArg(args, "query");
-      const limit = Math.min(30, Math.max(1, numArg(args, "limit", 15)));
+      const lastDaysRaw = Number(args.lastDays);
+      let fromDate = normalizeYmdArg(strArg(args, "fromDate"));
+      let toDate = normalizeYmdArg(strArg(args, "toDate"));
+      const dateField = strArg(args, "dateField") || "any_activity";
+      const limit = Math.min(50, Math.max(1, numArg(args, "limit", 25)));
 
-      const matches = allTasks.filter((t) => {
-        if (projectFilter) {
-          const hitProj =
-            t.projectId === projectFilter ||
-            fuzzyIncludes(`${t.projectName} ${t.projectId ?? ""}`, projectFilter);
-          if (!hitProj) return false;
+      if (Number.isFinite(lastDaysRaw) && lastDaysRaw >= 1) {
+        const clampedDays = Math.min(365, Math.floor(lastDaysRaw));
+        toDate = toDate ?? ctx.todayCairoYmd;
+        fromDate = fromDate ?? shiftYmd(toDate, -(clampedDays - 1));
+      } else if (!fromDate && !toDate && queryText) {
+        const parsedRange = parseDateRangeFromText(queryText, ctx.todayCairoYmd);
+        if (parsedRange) {
+          fromDate = parsedRange.fromDate;
+          toDate = parsedRange.toDate;
         }
-        if (workerFilter) {
-          const hitWorker =
-            t.assignedTo.includes(workerFilter) ||
-            fuzzyIncludes(t.assignedWorkerNames.join(" "), workerFilter);
-          if (!hitWorker) return false;
-        }
-        if (amFilter) {
-          const hitAm = fuzzyIncludes(
-            `${t.assignedByName ?? ""} ${t.assignedByEmail ?? ""}`,
-            amFilter,
-          );
-          if (!hitAm) return false;
-        }
-        if (statusFilter) {
-          if (statusFilter === "open") {
-            if (t.status === "completed") return false;
-          } else if (t.status !== statusFilter) {
-            return false;
+      }
+      if (fromDate && !toDate) toDate = ctx.todayCairoYmd;
+
+      const matches = allTasks
+        .filter((t) => {
+          if (projectFilter) {
+            const hitProj =
+              t.projectId === projectFilter ||
+              fuzzyIncludes(`${t.projectName} ${t.projectId ?? ""}`, projectFilter);
+            if (!hitProj) return false;
           }
-        }
-        if (onlySherifEdits) {
-          const hasUnresolved = t.edits.some((e) => !e.resolved);
-          if (!t.returnedBySherif && !hasUnresolved) return false;
-        }
-        if (overdueOnly) {
-          if (t.status === "completed" || !t.dueDate || t.dueDate >= ctx.todayCairoYmd) {
-            return false;
+          if (workerFilter) {
+            const hitWorker =
+              t.assignedTo.includes(workerFilter) ||
+              fuzzyIncludes(t.assignedWorkerNames.join(" "), workerFilter);
+            if (!hitWorker) return false;
           }
+          if (amFilter) {
+            const hitAm = fuzzyIncludes(
+              `${t.assignedByName ?? ""} ${t.assignedByEmail ?? ""}`,
+              amFilter,
+            );
+            if (!hitAm) return false;
+          }
+          if (statusFilter) {
+            if (statusFilter === "open") {
+              if (t.status === "completed") return false;
+            } else if (t.status !== statusFilter) {
+              return false;
+            }
+          }
+          if (onlySherifEdits) {
+            const hasUnresolved = t.edits.some((e) => !e.resolved);
+            if (!t.returnedBySherif && !hasUnresolved) return false;
+          }
+          if (overdueOnly) {
+            if (t.status === "completed" || !t.dueDate || t.dueDate >= ctx.todayCairoYmd) {
+              return false;
+            }
+          }
+          if (fromDate || toDate) {
+            const dates = getTaskCandidateDates(t, dateField);
+            if (dates.length === 0) return false;
+            const hitDate = dates.some((d) => (!fromDate || d >= fromDate) && (!toDate || d <= toDate));
+            if (!hitDate) return false;
+          }
+          if (queryText) {
+            // If queryText was purely a date phrase like "آخر 10 أيام", don't require the words "10 أيام" in task descriptions
+            const parsedDateOnly = parseDateRangeFromText(queryText, ctx.todayCairoYmd);
+            const nonDateWords = queryText
+              .replace(/\b(?:last|past|within|recent|this|month|week|today|yesterday|days?)\b/gi, " ")
+              .replace(/(?:آخر|اخر|خلال|النهارده|امبارح|اسبوع|اسبوعين|شهر|أيام|ايام|يوم|تيم|\d+|[٠-٩]+)/g, " ")
+              .trim();
+            if (!parsedDateOnly || nonDateWords.length >= 2) {
+              const effectiveQuery = parsedDateOnly ? nonDateWords : queryText;
+              const blob = [
+                t.title,
+                t.description,
+                t.projectName,
+                t.department,
+                t.assignedWorkerNames.join(" "),
+                t.assignedByName ?? "",
+                ...t.briefItems.map((b) => `${b.title} ${b.description ?? ""}`),
+                ...t.submissions.map((s) => `${s.title} ${s.note ?? ""}`),
+                ...t.edits.map((e) => `${e.fileName ?? ""} ${e.note}`),
+                t.rejectionReason ?? "",
+              ].join(" ");
+              if (effectiveQuery && !fuzzyIncludes(blob, effectiveQuery)) return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const da = a.activityYmd ?? a.dueDate ?? "0000-00-00";
+          const db = b.activityYmd ?? b.dueDate ?? "0000-00-00";
+          return db.localeCompare(da);
+        });
+
+      const projectCounts = new Map<string, { projectName: string; count: number; completed: number; open: number }>();
+      const workerCounts = new Map<string, { workerName: string; count: number; completed: number; open: number }>();
+      for (const t of matches) {
+        const pEntry = projectCounts.get(t.projectName) ?? { projectName: t.projectName, count: 0, completed: 0, open: 0 };
+        pEntry.count += 1;
+        if (t.status === "completed") pEntry.completed += 1;
+        else pEntry.open += 1;
+        projectCounts.set(t.projectName, pEntry);
+
+        for (const wName of t.assignedWorkerNames.length > 0 ? t.assignedWorkerNames : ["Unassigned"]) {
+          const wEntry = workerCounts.get(wName) ?? { workerName: wName, count: 0, completed: 0, open: 0 };
+          wEntry.count += 1;
+          if (t.status === "completed") wEntry.completed += 1;
+          else wEntry.open += 1;
+          workerCounts.set(wName, wEntry);
         }
-        if (queryText) {
-          const blob = [
-            t.title,
-            t.description,
-            t.projectName,
-            t.department,
-            t.assignedWorkerNames.join(" "),
-            t.assignedByName ?? "",
-            ...t.briefItems.map((b) => `${b.title} ${b.description ?? ""}`),
-            ...t.submissions.map((s) => `${s.title} ${s.note ?? ""}`),
-            ...t.edits.map((e) => `${e.fileName ?? ""} ${e.note}`),
-            t.rejectionReason ?? "",
-          ].join(" ");
-          if (!fuzzyIncludes(blob, queryText)) return false;
-        }
-        return true;
+      }
+
+      return {
+        dateRange: fromDate || toDate ? { fromDate: fromDate ?? null, toDate: toDate ?? null, dateField } : null,
+        totalMatched: matches.length,
+        returned: Math.min(matches.length, limit),
+        summaryByProject: Array.from(projectCounts.values()).sort((a, b) => b.count - a.count),
+        summaryByWorker: Array.from(workerCounts.values()).sort((a, b) => b.count - a.count),
+        tasks: matches.slice(0, limit).map(formatTaskForTool),
+      };
+    }
+
+    /* ── 1b. find_team_members (super_admin + ops_admin — role/specialty/bilingual lookup) ── */
+    if (name === "find_team_members") {
+      if (!canOps) {
+        return { error: "Access denied: team member specialty search is restricted to Operations and Super Admin." };
+      }
+      const roster = store?.approvedRoster ?? [];
+      const roleQuery = strArg(args, "roleOrSpecialty");
+      const nameQuery = strArg(args, "nameOrQuery");
+      const deptFilter = strArg(args, "department").toLowerCase();
+      const requestedRoles = matchRoleKeywords(`${roleQuery} ${nameQuery}`);
+
+      // Guard against client-project vs staff name confusion (e.g. "Mohamed Foad barber" project)
+      const clientProjectConflicts = nameQuery
+        ? (store?.projects ?? [])
+            .filter((p) => fuzzyIncludes(`${p.name} ${p.clientName}`, nameQuery))
+            .map((p) => p.name)
+        : [];
+
+      const matchedWorkers = roster.filter((w) => {
+        if (deptFilter && w.department.toLowerCase() !== deptFilter) return false;
+        const nameHit = !nameQuery || fuzzyIncludes(`${w.name} ${w.emailPrefix ?? ""}`, nameQuery);
+        const roleHit =
+          !roleQuery ||
+          workerHasRequestedRole(w, requestedRoles) ||
+          fuzzyIncludes(`${w.role} ${w.department} ${(w.specialties ?? []).join(" ")}`, roleQuery);
+        return nameHit && roleHit;
       });
 
       return {
-        totalMatched: matches.length,
-        returned: Math.min(matches.length, limit),
-        tasks: matches.slice(0, limit).map(formatTaskForTool),
+        matchedCount: matchedWorkers.length,
+        requestedRoles: requestedRoles.map((r) => r.canonicalRole),
+        workers: matchedWorkers.map((w) => ({
+          id: w.id,
+          name: w.name,
+          department: w.department,
+          role: w.role,
+          specialties: w.specialties ?? [],
+        })),
+        ...(clientProjectConflicts.length > 0 && matchedWorkers.length === 0
+          ? {
+              clientProjectWarning: `"${nameQuery}" matched client project(s) (${clientProjectConflicts.join(", ")}) — NOT an approved team member. Pick an actual member from availableSpecialists below.`,
+              availableSpecialists: roster
+                .filter((w) => requestedRoles.length === 0 || workerHasRequestedRole(w, requestedRoles))
+                .slice(0, 15)
+                .map((w) => ({
+                  id: w.id,
+                  name: w.name,
+                  department: w.department,
+                  role: w.role,
+                  specialties: w.specialties ?? [],
+                })),
+            }
+          : {}),
       };
     }
 
@@ -688,16 +887,24 @@ export function createAdminAiToolExecutor(
       // ops_admin: STRICTLY non-sensitive directory + THIS AM's task load ONLY!
       if (role === "ops_admin") {
         const roster = store?.approvedRoster ?? [];
+        const requestedRoles = matchRoleKeywords(q);
         const match =
           roster.find((w) => w.id === q) ??
           roster.find((w) => normText(w.name) === normText(q)) ??
-          roster.find((w) => fuzzyIncludes(`${w.name} ${w.emailPrefix ?? ""} ${w.department}`, q));
+          roster.find((w) => fuzzyIncludes(`${w.name} ${w.emailPrefix ?? ""} ${w.department}`, q)) ??
+          (requestedRoles.length > 0 ? roster.find((w) => workerHasRequestedRole(w, requestedRoles)) : undefined);
 
         if (!match) {
           return {
             found: false,
             message: `No approved team member matched "${q}".`,
-            roster: roster.slice(0, 25).map((w) => ({ id: w.id, name: w.name, department: w.department })),
+            roster: roster.slice(0, 60).map((w) => ({
+              id: w.id,
+              name: w.name,
+              department: w.department,
+              role: w.role,
+              specialties: w.specialties ?? [],
+            })),
           };
         }
 
@@ -715,6 +922,7 @@ export function createAdminAiToolExecutor(
             name: match.name,
             department: match.department,
             role: match.role,
+            specialties: match.specialties ?? [],
           },
           taskLoad: {
             total: workerTasks.length,
@@ -730,16 +938,21 @@ export function createAdminAiToolExecutor(
 
       // super_admin + hr_admin: full HR profile + lazy 7-day workSessions + exceptions + reimbursements
       const hrWorkers = store?.hrWorkers ?? [];
+      const roster = store?.approvedRoster ?? [];
+      const requestedRoles = matchRoleKeywords(q);
+      const rosterRoleMatch =
+        requestedRoles.length > 0 ? roster.find((w) => workerHasRequestedRole(w, requestedRoles)) : undefined;
       const match =
         hrWorkers.find((w) => w.id === q) ??
         hrWorkers.find((w) => normText(w.name) === normText(q)) ??
-        hrWorkers.find((w) => fuzzyIncludes(`${w.name} ${w.email} ${w.department}`, q));
+        hrWorkers.find((w) => fuzzyIncludes(`${w.name} ${w.email} ${w.department}`, q)) ??
+        (rosterRoleMatch ? hrWorkers.find((w) => w.id === rosterRoleMatch.id) : undefined);
 
       if (!match) {
         return {
           found: false,
           message: `No worker matched "${q}".`,
-          availableWorkers: hrWorkers.slice(0, 25).map((w) => ({
+          availableWorkers: hrWorkers.slice(0, 60).map((w) => ({
             id: w.id,
             name: w.name,
             department: w.department,

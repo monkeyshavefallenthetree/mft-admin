@@ -311,7 +311,7 @@ await test("Nav route guards allow ops_admin ONLY on /admin/workspace & scoped /
   assert.equal(navMod.isPathAllowedForRole("/admin/workspace", "hr_admin"), false);
   assert.equal(navMod.isPathAllowedForRole("/admin/projects", "hr_admin"), false);
 
-  // ops_admin MUST remain blocked from ALL other studio-wide & HR routes
+  // ops_admin MUST remain blocked from ALL other studio-wide & HR management routes
   for (const blocked of [
     "/admin",
     "/admin/tasks",
@@ -321,6 +321,7 @@ await test("Nav route guards allow ops_admin ONLY on /admin/workspace & scoped /
     "/admin/workers",
     "/admin/work-sessions",
     "/admin/exceptions",
+    "/admin/reimbursements",
     "/admin/reports",
   ]) {
     assert.equal(
@@ -330,11 +331,14 @@ await test("Nav route guards allow ops_admin ONLY on /admin/workspace & scoped /
     );
   }
 
+  assert.equal(navMod.isPathAllowedForRole("/admin/my-requests", "ops_admin"), true);
+  assert.equal(navMod.isPathAllowedForRole("/admin/my-requests", "hr_admin"), true);
+
   const opsItems = navMod.getNavItemsForRole("ops_admin");
   assert.deepEqual(
     opsItems.map((i) => i.href),
-    ["/admin/workspace", "/admin/projects"],
-    "ops_admin must see ONLY My Workspace and Projects in sidebar",
+    ["/admin/workspace", "/admin/projects", "/admin/my-requests"],
+    "ops_admin must see ONLY My Workspace, Projects, and My Requests in sidebar",
   );
 
   // Super Admin still has full access to every studio page

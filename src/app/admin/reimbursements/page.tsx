@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { onAuthStateChanged } from "firebase/auth";
 import { auth, db } from "@/lib/firebase";
 import { toast } from "@/lib/admin/feedback";
 import { logActivity } from "@/lib/admin/activity";
@@ -8,7 +9,13 @@ import { sendExpoPushToWorkers } from "@/lib/chatNotifications";
 import { notifyAdmins } from "@/lib/adminNotifications";
 import { EmptyState, PageHeader, SkeletonRows, STATE_ICONS } from "@/components/admin/ui/States";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
-import { ICONS } from "@/lib/admin/nav";
+import { ICONS, resolveAdminRole, type AdminRole } from "@/lib/admin/nav";
+import {
+  getStaffRoleBadgeLabel,
+  isStaffShiftRole,
+  type StaffShiftRole,
+} from "@/lib/admin/staffShiftLifecycle";
+import { isSelfOwnedHrRecord } from "@/lib/admin/staffSelfServiceLogic";
 import { DEFAULT_HR_SETTINGS, type HrSettings } from "@/lib/admin/hrReports";
 import {
   approveReimbursementFinal,
@@ -105,6 +112,33 @@ export default function AdminReimbursementsPage() {
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<"" | "outdoor" | "purchase">("");
   const [openId, setOpenId] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<{ uid: string; email: string; role: AdminRole } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const unsub = onAuthStateChanged(auth, (u) => {
+      if (!u) {
+        if (active) setCurrentUser(null);
+        return;
+      }
+      void u
+        .getIdTokenResult()
+        .then((res) => {
+          if (!active) return;
+          const role = resolveAdminRole(u.email, res.claims);
+          setCurrentUser(
+            role ? { uid: u.uid, email: (u.email || "").trim().toLowerCase(), role } : null,
+          );
+        })
+        .catch(() => {
+          if (active) setCurrentUser(null);
+        });
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
 
   useEffect(() => {
     let first = true;
@@ -261,6 +295,26 @@ export default function AdminReimbursementsPage() {
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <p className="truncate text-sm font-semibold text-zinc-900">{r.workerName || r.workerEmail || "Worker"}</p>
+                        {(() => {
+                          const reqRole: StaffShiftRole | null = isStaffShiftRole(r.staffRole)
+                            ? r.staffRole
+                            : (() => {
+                                const resolved = resolveAdminRole(r.workerEmail);
+                                return isStaffShiftRole(resolved) ? resolved : null;
+                              })();
+                          if (!reqRole) return null;
+                          return (
+                            <span
+                              className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                                reqRole === "hr_admin"
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                  : "border-sky-200 bg-sky-50 text-sky-700"
+                              }`}
+                            >
+                              {getStaffRoleBadgeLabel(reqRole)}
+                            </span>
+                          );
+                        })()}
                         <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${STAGE_TONE[r.stage]}`} dir="rtl">{REIMBURSEMENT_STAGE_AR[r.stage]}</span>
                         {r.stage === "approved" && (
                           r.payoutMethod === "instant_transfer" ? (
@@ -294,12 +348,22 @@ export default function AdminReimbursementsPage() {
         )}
       </div>
 
-      {open && <ReviewDrawer key={open.id} r={open} flags={flagsById.get(open.id) ?? []} onClose={() => setOpenId(null)} />}
+      {open && <ReviewDrawer key={open.id} r={open} currentUser={currentUser} flags={flagsById.get(open.id) ?? []} onClose={() => setOpenId(null)} />}
     </div>
   );
 }
 
-function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: ReimbursementFlag[]; onClose: () => void }) {
+function ReviewDrawer({
+  r,
+  currentUser,
+  flags,
+  onClose,
+}: {
+  r: ReimbursementDoc;
+  currentUser: { uid: string; email: string; role: AdminRole } | null;
+  flags: ReimbursementFlag[];
+  onClose: () => void;
+}) {
   const [attachments, setAttachments] = useState<ReimbursementAttachmentDoc[] | null>(null);
   const [zoom, setZoom] = useState<ReimbursementAttachmentDoc | null>(null);
   const items = checklistFor(r);
@@ -315,6 +379,40 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
   const [override, setOverride] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const reqStaffRole: StaffShiftRole | null = isStaffShiftRole(r.staffRole)
+    ? r.staffRole
+    : (() => {
+        const resolved = resolveAdminRole(r.workerEmail);
+        return isStaffShiftRole(resolved) ? resolved : null;
+      })();
+  const selfLocked = isSelfOwnedHrRecord(r, currentUser?.uid, currentUser?.email, currentUser?.role);
+
+  const notifyRequesterIfOpsAdmin = (opts: {
+    eventType:
+      | "staff_reimbursement_quote_approved"
+      | "staff_reimbursement_approved"
+      | "staff_reimbursement_rejected";
+    title: string;
+    body: string;
+    urgent?: boolean;
+  }) => {
+    if (reqStaffRole !== "ops_admin" || !r.workerEmail) return;
+    void notifyAdmins(db, {
+      targetRoles: ["ops_admin"],
+      targetEmails: [r.workerEmail.trim().toLowerCase()],
+      includeSuperAdmin: false,
+      category: "hr",
+      eventType: opts.eventType,
+      title: opts.title,
+      body: opts.body,
+      href: "/admin/my-requests?tab=expenses",
+      actorUid: auth.currentUser?.uid,
+      actorName: adminId(),
+      entityId: r.id,
+      urgent: opts.urgent,
+    }).catch(() => {});
+  };
+
   useEffect(() => {
     let alive = true;
     loadReimbursementAttachments(r).then((a) => alive && setAttachments(a));
@@ -328,11 +426,12 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
   const overApproval = r.type === "purchase" && r.stage === "review" && Number(r.approvedAmount) > 0 && amt > Number(r.approvedAmount);
   const blockingErrors = flags.filter((f) => f.severity === "error" && f.code !== "duplicate_image");
   const duplicate = flags.some((f) => f.code === "duplicate_image");
-  const canDecide = r.stage === "pre_approval" || r.stage === "review";
+  const canDecide = !selfLocked && (r.stage === "pre_approval" || r.stage === "review");
 
   const label = `${r.type === "outdoor" ? "Outdoor" : "Purchase"} · ${r.workerName ?? "worker"}`;
 
   const doApproveQuote = async () => {
+    if (selfLocked) return toast.warning("Self-action blocked", { description: "Your own claim requires Super Admin review." });
     if (!(amt > 0)) return toast.error("Enter the approved amount");
     if (!allChecked) return toast.warning("Complete the checklist first");
     setBusy(true);
@@ -346,6 +445,11 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
           tab: "expenses",
         });
       }
+      notifyRequesterIfOpsAdmin({
+        eventType: "staff_reimbursement_quote_approved",
+        title: `✅ تمت الموافقة المسبقة على عرض السعر (${egp(amt)})`,
+        body: `يمكنك الآن الشراء ورفع الفاتورة النهائية لطلب "${r.purpose}".`,
+      });
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "hr_admin"],
         category: "hr",
@@ -367,6 +471,7 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
   };
 
   const doApproveFinal = async (payoutMethod: ReimbursementPayoutMethod) => {
+    if (selfLocked) return toast.warning("Self-action blocked", { description: "Your own claim requires Super Admin review." });
     if (!(amt > 0)) return toast.error("Enter the amount to pay · أدخل المبلغ المصروف");
     if (overApproval && !override.trim()) return toast.warning("Amount exceeds the pre-approved value — an override reason is required");
     if (duplicate && !override.trim()) return toast.warning("Duplicate image detected — an override reason is required");
@@ -399,6 +504,13 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
           tab: "expenses",
         });
       }
+      notifyRequesterIfOpsAdmin({
+        eventType: "staff_reimbursement_approved",
+        title: isInstant ? "⚡ تم اعتماد المصروف وتحويله فوراً" : "📅 تم اعتماد المصروف (ينزل مع المرتب)",
+        body: isInstant
+          ? `تم اعتماد ${egp(amt)} لـ "${r.purpose}" كتحويل فوري بواسطة ${adminId()}.`
+          : `تم اعتماد ${egp(amt)} لـ "${r.purpose}" وإضافته لمرتب الشهر بواسطة ${adminId()}.`,
+      });
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "hr_admin"],
         category: "hr",
@@ -437,6 +549,7 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
   };
 
   const doReject = async () => {
+    if (selfLocked) return toast.warning("Self-action blocked", { description: "Your own claim requires Super Admin review." });
     if (!note.trim()) return toast.warning("Write a rejection reason for the worker");
     setBusy(true);
     try {
@@ -450,6 +563,12 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
           urgent: true,
         });
       }
+      notifyRequesterIfOpsAdmin({
+        eventType: "staff_reimbursement_rejected",
+        title: `❌ تم رفض طلب المصروف: ${r.purpose}`,
+        body: note.trim(),
+        urgent: true,
+      });
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "hr_admin"],
         category: "hr",
@@ -477,8 +596,19 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
         <aside id="reimb-drawer" className="flex h-full w-full max-w-xl flex-col overflow-hidden border-l border-zinc-200 bg-white animate-slide-up" style={{ boxShadow: "var(--mft-shadow-lg)" }}>
           <header className="flex items-start justify-between gap-3 border-b border-zinc-100 px-5 py-4">
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${STAGE_TONE[r.stage]}`} dir="rtl">{REIMBURSEMENT_STAGE_AR[r.stage]}</span>
+                {reqStaffRole && (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                      reqStaffRole === "hr_admin"
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                        : "border-sky-200 bg-sky-50 text-sky-700"
+                    }`}
+                  >
+                    {getStaffRoleBadgeLabel(reqStaffRole)}
+                  </span>
+                )}
                 <span className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">{r.type === "outdoor" ? "Outdoor mission · مأمورية" : "Purchase · مشتريات"}</span>
               </div>
               <h3 className="mt-1 truncate text-lg font-bold text-zinc-900">{r.workerName || r.workerEmail}</h3>
@@ -624,42 +754,51 @@ function ReviewDrawer({ r, flags, onClose }: { r: ReimbursementDoc; flags: Reimb
           </div>
 
           <footer className="flex flex-col gap-2 border-t border-zinc-100 bg-zinc-50/60 px-5 py-3">
-            {r.stage === "review" && (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" dir="rtl">
-                <button
-                  type="button"
-                  id="reimb-approve-payroll"
-                  disabled={busy}
-                  onClick={() => void doApproveFinal("payroll")}
-                  className="flex flex-col items-center justify-center rounded-xl border border-emerald-600 bg-emerald-600 px-3 py-2.5 text-center text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                >
-                  <span className="text-[13px] font-bold">📅 ينزل أول الشهر مع المرتب</span>
-                  <span className="text-[10px] text-emerald-100" dir="ltr">Approve &amp; Add to Monthly Payroll</span>
-                </button>
-                <button
-                  type="button"
-                  id="reimb-approve-instant"
-                  disabled={busy}
-                  onClick={() => void doApproveFinal("instant_transfer")}
-                  className="flex flex-col items-center justify-center rounded-xl border border-violet-600 bg-violet-600 px-3 py-2.5 text-center text-white shadow-sm transition hover:bg-violet-700 disabled:opacity-50 cursor-pointer"
-                >
-                  <span className="text-[13px] font-bold">⚡ هحوله دلوقتي (لا ينزل على المرتب)</span>
-                  <span className="text-[10px] text-violet-100" dir="ltr">Approve &amp; Transfer Now (No Payroll)</span>
-                </button>
+            {selfLocked ? (
+              <div className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
+                <Svg d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" className="h-4 w-4 shrink-0" />
+                <span>Super Admin Review Required — You cannot approve or reject your own claim.</span>
               </div>
+            ) : (
+              <>
+                {r.stage === "review" && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" dir="rtl">
+                    <button
+                      type="button"
+                      id="reimb-approve-payroll"
+                      disabled={busy}
+                      onClick={() => void doApproveFinal("payroll")}
+                      className="flex flex-col items-center justify-center rounded-xl border border-emerald-600 bg-emerald-600 px-3 py-2.5 text-center text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      <span className="text-[13px] font-bold">📅 ينزل أول الشهر مع المرتب</span>
+                      <span className="text-[10px] text-emerald-100" dir="ltr">Approve &amp; Add to Monthly Payroll</span>
+                    </button>
+                    <button
+                      type="button"
+                      id="reimb-approve-instant"
+                      disabled={busy}
+                      onClick={() => void doApproveFinal("instant_transfer")}
+                      className="flex flex-col items-center justify-center rounded-xl border border-violet-600 bg-violet-600 px-3 py-2.5 text-center text-white shadow-sm transition hover:bg-violet-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      <span className="text-[13px] font-bold">⚡ هحوله دلوقتي (لا ينزل على المرتب)</span>
+                      <span className="text-[10px] text-violet-100" dir="ltr">Approve &amp; Transfer Now (No Payroll)</span>
+                    </button>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {(canDecide || r.stage === "pending_invoice") && (
+                    <button type="button" id="reimb-reject" disabled={busy} onClick={doReject} className="brutal-btn-outline normal-case tracking-normal text-red-600 disabled:opacity-50">
+                      Reject · رفض
+                    </button>
+                  )}
+                  {r.stage === "pre_approval" && (
+                    <button type="button" id="reimb-approve-quote" disabled={busy} onClick={doApproveQuote} className="brutal-btn normal-case tracking-normal disabled:opacity-50">
+                      Approve quote · موافقة مسبقة
+                    </button>
+                  )}
+                </div>
+              </>
             )}
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {(canDecide || r.stage === "pending_invoice") && (
-                <button type="button" id="reimb-reject" disabled={busy} onClick={doReject} className="brutal-btn-outline normal-case tracking-normal text-red-600 disabled:opacity-50">
-                  Reject · رفض
-                </button>
-              )}
-              {r.stage === "pre_approval" && (
-                <button type="button" id="reimb-approve-quote" disabled={busy} onClick={doApproveQuote} className="brutal-btn normal-case tracking-normal disabled:opacity-50">
-                  Approve quote · موافقة مسبقة
-                </button>
-              )}
-            </div>
           </footer>
         </aside>
 

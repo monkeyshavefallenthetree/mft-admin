@@ -15,6 +15,8 @@ export const MAX_TTS_TEXT_CHARS = 950;
 export const MAX_TTS_CACHE_ENTRIES = 24;
 
 export const GEMINI_TTS_MODELS = [
+  "gemini-3.8-flash-tts",
+  "gemini-2.5-flash-preview-tts",
   "gemini-3.8-flash-lite-tts",
   "gemini-3.1-flash-tts-preview",
 ] as const;

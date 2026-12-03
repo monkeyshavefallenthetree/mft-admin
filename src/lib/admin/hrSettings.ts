@@ -593,6 +593,7 @@ export type ReimbursementDoc = {
   workerId: string;
   workerName?: string;
   workerEmail?: string;
+  staffRole?: "ops_admin" | "hr_admin";
   type: ReimbursementType;
   stage: ReimbursementStage;
   purpose: string;

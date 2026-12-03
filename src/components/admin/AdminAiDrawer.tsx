@@ -29,7 +29,20 @@ import type {
   AdminAiProviderInfo,
   AdminAiSendHrAlertDraft,
   AdminAiStatusResponse,
+  AdminAiToolCallDiagnostic,
 } from "@/lib/admin/adminAiTypes";
+import {
+  buildSavedSessionObject,
+  createNewSessionId,
+  deleteAdminAiSessionFromCloud,
+  exportSessionsDebugJson,
+  listAdminAiSessionsFromCloud,
+  loadLocalAdminSessions,
+  removeLocalAdminSession,
+  saveAdminAiSessionToCloud,
+  upsertLocalAdminSession,
+  type SavedAiChatSession,
+} from "@/lib/admin/aiChatStorage";
 import AiReportCard from "@/components/admin/AiReportCard";
 import AiActionCard, {
   executeAgentActionDraft,
@@ -60,6 +73,7 @@ interface UiMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  createdAt?: number;
   provider?: string;
   model?: string;
   mode?: "llm" | "local";
@@ -70,6 +84,13 @@ interface UiMessage {
   actionDoneByKey?: Record<string, boolean>;
   createdByIndex?: Record<number, { taskId?: string; href?: string }>;
   setupHint?: boolean;
+  inputSource?: "text" | "voice";
+  sttProvider?: string;
+  sttModel?: string;
+  latencyMs?: number;
+  toolCalls?: AdminAiToolCallDiagnostic[];
+  feedback?: "up" | "down";
+  feedbackNote?: string;
 }
 
 const MAX_PERSISTED_TURNS = 30;
@@ -86,6 +107,7 @@ function isExecutableAgentDraft(d: AdminAiDraft): d is ExecutableAgentDraft {
 }
 
 const ADMIN_AI_STORAGE_PREFIX = "mft_admin_ai_v1_";
+const ADMIN_AI_SESSIONS_PREFIX = "mft_admin_ai_sessions_v2_";
 
 function getStorageKey(uid: string | undefined, role: AdminRole): string | null {
   if (!uid) return null;
@@ -95,16 +117,19 @@ function getStorageKey(uid: string | undefined, role: AdminRole): string | null 
 /**
  * Clears persisted Admin Super AI chat transcripts from localStorage.
  * Called on sign-out and unauthorized auth fallbacks so sensitive HR/payroll/studio
- * conversations never linger on shared studio machines.
+ * conversations never linger on shared studio machines (cloud sessions stay in Firestore).
  */
 export function clearAdminAiHistory(uid?: string): void {
   if (typeof window === "undefined") return;
   try {
-    const prefix = uid ? `${ADMIN_AI_STORAGE_PREFIX}${uid}_` : ADMIN_AI_STORAGE_PREFIX;
+    const prefixes = [
+      uid ? `${ADMIN_AI_STORAGE_PREFIX}${uid}_` : ADMIN_AI_STORAGE_PREFIX,
+      uid ? `${ADMIN_AI_SESSIONS_PREFIX}${uid}_` : ADMIN_AI_SESSIONS_PREFIX,
+    ];
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
-      if (key && key.startsWith(prefix)) {
+      if (key && prefixes.some((p) => key.startsWith(p))) {
         keysToRemove.push(key);
       }
     }
@@ -248,6 +273,7 @@ interface AiWorkerOption {
   id: string;
   name: string;
   department: string;
+  role?: string;
 }
 
 interface EditableTaskDraftState {
@@ -686,7 +712,7 @@ function CreateTaskDraftCard({
               <option value="">+ Add assignee…</option>
               {availableToAdd.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.name} ({w.department})
+                  {w.name} ({w.role && w.role !== "member" ? w.role : w.department})
                 </option>
               ))}
             </select>
@@ -1230,6 +1256,19 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
   const [approvedWorkers, setApprovedWorkers] = useState<AiWorkerOption[]>([]);
   const [executingAllMsgId, setExecutingAllMsgId] = useState<string | null>(null);
 
+  // Saved multi-session archive + Problem review state
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => createNewSessionId("adm"));
+  const [activeSessionCreatedAt, setActiveSessionCreatedAt] = useState<number>(() => Date.now());
+  const [savedSessions, setSavedSessions] = useState<SavedAiChatSession[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState<"all" | "flagged">("all");
+  const [historyScope, setHistoryScope] = useState<"mine" | "team">("mine");
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [openToolsMsgIds, setOpenToolsMsgIds] = useState<Record<string, boolean>>({});
+  const [openFeedbackMsgIds, setOpenFeedbackMsgIds] = useState<Record<string, boolean>>({});
+  const [feedbackDraftNotes, setFeedbackDraftNotes] = useState<Record<string, string>>({});
+
   // Voice Assistant state (Egyptian Arabic مصري default + Server AI Voice [Whisper + Gemini] + Neural TTS)
   const [dialect, setDialect] = useState<AdminAiDialect>("ar-EG");
   const [useWhisperMode, setUseWhisperMode] = useState(true);
@@ -1276,57 +1315,112 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
 
   const quickPrompts = useMemo(() => quickPromptsFor(role, pathname), [role, pathname]);
 
-  // Persistent Chat Memory (localStorage keyed by uid + role; last 30 turns)
+  // Persistent Chat Memory (local multi-session archive + Firestore sync)
   useEffect(() => {
     if (!open) return;
-    const key = getStorageKey(auth.currentUser?.uid, role);
-    if (!key || loadedStorageKeyRef.current === key) return;
+    const uid = auth.currentUser?.uid;
+    const key = getStorageKey(uid, role);
+    if (!uid || !key || loadedStorageKeyRef.current === key) return;
     loadedStorageKeyRef.current = key;
-    try {
-      const raw = localStorage.getItem(key);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) {
-        const safeMsgs = parsed
-          .filter(
-            (m): m is UiMessage =>
-              Boolean(m) &&
-              typeof m === "object" &&
-              typeof (m as UiMessage).id === "string" &&
-              ((m as UiMessage).role === "user" || (m as UiMessage).role === "assistant") &&
-              typeof (m as UiMessage).content === "string",
-          )
-          .slice(-MAX_PERSISTED_TURNS);
-        if (safeMsgs.length > 0) setMessages(safeMsgs);
-      }
-    } catch {
-      /* ignore corrupt storage */
-    }
-  }, [open, role]);
 
+    const localSessions = loadLocalAdminSessions(uid, role);
+    setSavedSessions(localSessions);
+    if (localSessions.length > 0 && messages.length === 0) {
+      const latest = localSessions[0];
+      setActiveSessionId(latest.id);
+      setActiveSessionCreatedAt(latest.createdAt || Date.now());
+      setMessages((latest.messages as UiMessage[]).slice(-MAX_PERSISTED_TURNS));
+    }
+
+    // Hydrate cloud archive asynchronously so sessions follow the admin across devices
+    void (async () => {
+      const cloud = await listAdminAiSessionsFromCloud(uid, { allTeam: false });
+      if (cloud.length === 0) return;
+      setSavedSessions((prev) => {
+        const mergedMap = new Map<string, SavedAiChatSession>();
+        for (const s of prev) mergedMap.set(s.id, s);
+        for (const s of cloud) {
+          const existing = mergedMap.get(s.id);
+          if (!existing || s.updatedAt > existing.updatedAt) {
+            mergedMap.set(s.id, s);
+          }
+        }
+        return Array.from(mergedMap.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+      });
+    })();
+  }, [open, role, messages.length]);
+
+  // Auto-save active session locally + sync to Firestore (debounced) whenever messages change
   useEffect(() => {
-    const key = getStorageKey(auth.currentUser?.uid, role);
-    if (!key || loadedStorageKeyRef.current !== key) return;
+    const uid = auth.currentUser?.uid;
+    const key = getStorageKey(uid, role);
+    if (!uid || !key || loadedStorageKeyRef.current !== key) return;
     try {
       if (messages.length === 0) {
         localStorage.removeItem(key);
-      } else {
-        localStorage.setItem(key, JSON.stringify(messages.slice(-MAX_PERSISTED_TURNS)));
+        return;
       }
+      const trimmed = messages.slice(-MAX_PERSISTED_TURNS);
+      localStorage.setItem(key, JSON.stringify(trimmed));
+
+      const sessionObj = buildSavedSessionObject({
+        id: activeSessionId,
+        ownerUid: uid,
+        ownerEmail: auth.currentUser?.email ?? undefined,
+        ownerName: auth.currentUser?.displayName ?? undefined,
+        role,
+        createdAt: activeSessionCreatedAt,
+        messages: trimmed.map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          createdAt: m.createdAt ?? Date.now(),
+          provider: m.provider,
+          model: m.model,
+          mode: m.mode,
+          actions: m.actions,
+          draft: m.draft,
+          drafts: m.drafts,
+          inputSource: m.inputSource,
+          sttProvider: m.sttProvider,
+          sttModel: m.sttModel,
+          latencyMs: m.latencyMs,
+          toolCalls: m.toolCalls,
+          feedback: m.feedback,
+          feedbackNote: m.feedbackNote,
+        })),
+      });
+      const updatedArchive = upsertLocalAdminSession(uid, role, sessionObj);
+      setSavedSessions((prev) => {
+        const teamOnly = prev.filter((s) => s.ownerUid !== uid);
+        const byId = new Map<string, SavedAiChatSession>();
+        for (const s of updatedArchive) byId.set(s.id, s);
+        for (const s of teamOnly) {
+          if (!byId.has(s.id)) byId.set(s.id, s);
+        }
+        return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+      });
+
+      const timer = window.setTimeout(() => {
+        void saveAdminAiSessionToCloud(sessionObj);
+      }, 600);
+      return () => window.clearTimeout(timer);
     } catch {
       /* ignore quota errors */
     }
-  }, [messages, role]);
+  }, [messages, role, activeSessionId, activeSessionCreatedAt]);
 
-  // Dynamic domain prompt hints (project & worker names) for ~99% Whisper/Gemini Egyptian+English name accuracy
+  // Dynamic domain prompt hints (all project & approved team names + roles) for high-accuracy Gemini/Whisper STT
   const voiceHints = useMemo(() => {
     const names = [
-      ...scopedProjects.slice(0, 8).map((p) => p.name),
-      ...approvedWorkers.slice(0, 10).map((w) => w.name),
+      ...scopedProjects.map((p) => p.name),
+      ...approvedWorkers.map((w) =>
+        w.role && w.role !== "member" ? `${w.name} (${w.role})` : w.name,
+      ),
     ]
       .map((s) => s.trim())
       .filter((s) => s.length >= 2);
-    return Array.from(new Set(names)).join("، ").slice(0, 180);
+    return Array.from(new Set(names)).join("، ").slice(0, 1_450);
   }, [scopedProjects, approvedWorkers]);
 
   const stopMicCaptureOnly = useCallback(() => {
@@ -1486,6 +1580,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
             id: d.id,
             name: fullName || String(data.name || data.email || d.id),
             department: String(data.department || "general"),
+            role: String(data.role || data.jobTitle || data.position || "member"),
           });
         });
         workerList.sort((a, b) => a.name.localeCompare(b.name));
@@ -1609,7 +1704,11 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     });
   };
 
-  const sendMessage = async (textOverride?: string, fromVoice = false) => {
+  const sendMessage = async (
+    textOverride?: string,
+    fromVoice = false,
+    voiceMeta?: { sttProvider?: string; sttModel?: string },
+  ) => {
     const trimmed = (textOverride ?? input).trim();
     if (!trimmed || sending) return;
 
@@ -1631,10 +1730,15 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     stopSpeaking();
     setSpeakingMsgId(null);
 
+    const nowTs = Date.now();
     const userMsg: UiMessage = {
-      id: `u-${Date.now()}`,
+      id: `u-${nowTs}`,
       role: "user",
       content: trimmed,
+      createdAt: nowTs,
+      inputSource: fromVoice ? "voice" : "text",
+      ...(voiceMeta?.sttProvider ? { sttProvider: voiceMeta.sttProvider } : {}),
+      ...(voiceMeta?.sttModel ? { sttModel: voiceMeta.sttModel } : {}),
     };
     const history: AdminAiHistoryTurn[] = messages.slice(-10).map((m) => ({
       role: m.role,
@@ -1677,6 +1781,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
             id: `e-${Date.now()}`,
             role: "assistant",
             content: `⚠️ ${errMsg}`,
+            createdAt: Date.now(),
             mode: "local",
             provider: "error",
           },
@@ -1698,6 +1803,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           id: assistantId,
           role: "assistant",
           content: data.reply,
+          createdAt: Date.now(),
           provider: data.provider,
           model: data.model,
           mode: data.mode,
@@ -1707,6 +1813,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           createdByIndex: {},
           actionDoneByKey: {},
           setupHint: data.setupHint,
+          ...(data.diagnostics ? { latencyMs: data.diagnostics.latencyMs, toolCalls: data.diagnostics.toolCalls } : {}),
         },
       ]);
 
@@ -1754,6 +1861,8 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         ok: boolean;
         text?: string;
         emptySpeech?: boolean;
+        provider?: string;
+        model?: string;
         error?: string;
       };
       if (!res.ok || !data.ok) {
@@ -1780,7 +1889,10 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         return;
       }
       setInput(transcript);
-      void sendMessage(transcript, true);
+      void sendMessage(transcript, true, {
+        sttProvider: data.provider,
+        sttModel: data.model,
+      });
     } catch (err) {
       toast.error("Voice upload failed", {
         description: err instanceof Error ? err.message : undefined,
@@ -1871,7 +1983,7 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
         onFinal: (finalTxt) => {
           setInterimTranscript("");
           setInput(finalTxt);
-          void sendMessage(finalTxt, true);
+          void sendMessage(finalTxt, true, { sttProvider: "browser", sttModel: "webspeech" });
         },
         onError: (code) => {
           setListening(false);
@@ -1937,9 +2049,13 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
     void startListening();
   };
 
-  const handleClearConversation = () => {
+  const handleStartNewChat = () => {
     stopAllVoiceActivity();
     setMessages([]);
+    setActiveSessionId(createNewSessionId("adm"));
+    setActiveSessionCreatedAt(Date.now());
+    setOpenToolsMsgIds({});
+    setOpenFeedbackMsgIds({});
     const key = getStorageKey(auth.currentUser?.uid, role);
     if (key) {
       try {
@@ -1947,6 +2063,74 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
       } catch {
         /* ignore */
       }
+    }
+  };
+
+  const handleLoadSavedSession = (session: SavedAiChatSession) => {
+    stopAllVoiceActivity();
+    setActiveSessionId(session.id);
+    setActiveSessionCreatedAt(session.createdAt || Date.now());
+    setMessages((session.messages as UiMessage[]).slice(-MAX_PERSISTED_TURNS));
+    setShowHistory(false);
+    setShowSetup(false);
+  };
+
+  const handleRefreshHistory = async (nextScope: "mine" | "team" = historyScope) => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    setHistoryLoading(true);
+    try {
+      const localList = loadLocalAdminSessions(uid, role);
+      const cloudList = await listAdminAiSessionsFromCloud(uid, {
+        allTeam: role === "super_admin" && nextScope === "team",
+      });
+      const mergedMap = new Map<string, SavedAiChatSession>();
+      for (const s of localList) mergedMap.set(s.id, s);
+      for (const s of cloudList) {
+        const existing = mergedMap.get(s.id);
+        if (!existing || s.updatedAt > existing.updatedAt) {
+          mergedMap.set(s.id, s);
+        }
+      }
+      setSavedSessions(Array.from(mergedMap.values()).sort((a, b) => b.updatedAt - a.updatedAt));
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const handleDeleteSavedSession = async (sessionId: string) => {
+    const uid = auth.currentUser?.uid;
+    if (uid) {
+      removeLocalAdminSession(uid, role, sessionId);
+    }
+    setSavedSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    await deleteAdminAiSessionFromCloud(sessionId);
+    if (sessionId === activeSessionId) {
+      handleStartNewChat();
+    }
+  };
+
+  const handleSetMessageFeedback = (
+    msgId: string,
+    vote: "up" | "down",
+    note?: string,
+  ) => {
+    setMessages((prev) =>
+      prev.map((x) => {
+        if (x.id !== msgId) return x;
+        const cleanNote = note !== undefined ? note.trim().slice(0, 300) : x.feedbackNote;
+        return {
+          ...x,
+          feedback: vote,
+          ...(cleanNote ? { feedbackNote: cleanNote } : { feedbackNote: undefined }),
+        };
+      }),
+    );
+    if (vote === "down" && note === undefined) {
+      setOpenFeedbackMsgIds((prev) => ({ ...prev, [msgId]: true }));
+    } else if (note !== undefined) {
+      setOpenFeedbackMsgIds((prev) => ({ ...prev, [msgId]: false }));
+      toast.success("Issue note saved to chat history for review");
     }
   };
 
@@ -2081,14 +2265,31 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           </div>
 
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !showHistory;
+                setShowHistory(next);
+                setShowSetup(false);
+                if (next) void handleRefreshHistory(historyScope);
+              }}
+              className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                showHistory
+                  ? "bg-white/20 text-white"
+                  : "text-zinc-300 hover:bg-white/10 hover:text-white"
+              }`}
+              title="Browse saved chat sessions & flagged issues"
+            >
+              🕘 History{savedSessions.length > 0 ? ` (${savedSessions.length})` : ""}
+            </button>
             {messages.length > 0 && (
               <button
                 type="button"
-                onClick={handleClearConversation}
-                className="rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
-                title="Clear conversation & memory"
+                onClick={handleStartNewChat}
+                className="rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/10 hover:text-white cursor-pointer"
+                title="Save current chat to History & start a fresh conversation"
               >
-                Clear
+                + New
               </button>
             )}
             <button
@@ -2161,6 +2362,154 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
           </div>
         )}
 
+        {/* Saved Chat History & Problem Review Panel */}
+        {showHistory && (
+          <div className="border-b border-zinc-200 bg-zinc-50 px-4 py-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/95">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <p className="font-semibold text-zinc-900 dark:text-white">
+                  Saved Chats ({savedSessions.length})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter(historyFilter === "all" ? "flagged" : "all")}
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                    historyFilter === "flagged"
+                      ? "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300"
+                      : "bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                  }`}
+                >
+                  {historyFilter === "flagged" ? "⚠ Flagged Only" : "Filter: All"}
+                </button>
+                {role === "super_admin" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = historyScope === "mine" ? "team" : "mine";
+                      setHistoryScope(next);
+                      void handleRefreshHistory(next);
+                    }}
+                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                      historyScope === "team"
+                        ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300"
+                        : "bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                    }`}
+                  >
+                    {historyScope === "team" ? "All Team" : "My Chats"}
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {savedSessions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => exportSessionsDebugJson(savedSessions, "mft-admin-ai-review")}
+                    className="rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
+                    title="Export all saved sessions, voice transcripts, tool calls & flagged issues as JSON"
+                  >
+                    ⬇ Export JSON
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowHistory(false)}
+                  className="text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <input
+              type="text"
+              value={historySearch}
+              onChange={(e) => setHistorySearch(e.target.value)}
+              placeholder="Search chats, voice notes, or issue notes…"
+              className="mt-2 w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] text-zinc-800 placeholder:text-zinc-400 focus:border-red-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+            />
+
+            <div className="mt-2 max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+              {historyLoading ? (
+                <p className="py-2 text-center text-[11px] text-zinc-500">Syncing saved sessions…</p>
+              ) : (
+                (() => {
+                  const q = historySearch.trim().toLowerCase();
+                  const filtered = savedSessions.filter((s) => {
+                    if (historyScope === "mine" && s.ownerUid !== (auth.currentUser?.uid ?? "")) {
+                      return false;
+                    }
+                    if (historyFilter === "flagged" && (s.flaggedCount ?? 0) === 0) return false;
+                    if (!q) return true;
+                    const hay = [
+                      s.title,
+                      s.ownerEmail ?? "",
+                      ...s.messages.map((m) => `${m.content} ${m.feedbackNote ?? ""}`),
+                    ]
+                      .join(" ")
+                      .toLowerCase();
+                    return hay.includes(q);
+                  });
+
+                  if (filtered.length === 0) {
+                    return (
+                      <p className="py-2 text-center text-[11px] text-zinc-500">
+                        {historyFilter === "flagged"
+                          ? "No flagged issues recorded yet."
+                          : "No matching saved chats."}
+                      </p>
+                    );
+                  }
+
+                  return filtered.map((s) => {
+                    const isCurrent = s.id === activeSessionId;
+                    return (
+                      <div
+                        key={s.id}
+                        className={`flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 transition-colors ${
+                          isCurrent
+                            ? "border-red-300 bg-red-50/70 dark:border-red-800 dark:bg-red-950/30"
+                            : "border-zinc-200/80 bg-white hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleLoadSavedSession(s)}
+                          className="min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-semibold text-zinc-900 dark:text-zinc-100">
+                              {s.title}
+                            </span>
+                            {(s.flaggedCount ?? 0) > 0 && (
+                              <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.2 font-code text-[9px] font-bold text-amber-800">
+                                ⚠ {s.flaggedCount}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 truncate text-[10px] text-zinc-500">
+                            {new Date(s.updatedAt).toLocaleString()} · {s.messageCount} msgs
+                            {s.ownerEmail && s.ownerUid !== auth.currentUser?.uid ? ` · ${s.ownerEmail}` : ""}
+                          </p>
+                        </button>
+                        {(s.ownerUid === auth.currentUser?.uid || role === "super_admin") && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSavedSession(s.id)}
+                            title="Delete saved session"
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-red-100 hover:text-red-700 cursor-pointer"
+                          >
+                            🗑
+                          </button>
+                        )}
+                      </div>
+                    );
+                  });
+                })()
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Messages Feed */}
         <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
           {messages.length === 0 && (
@@ -2206,7 +2555,12 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                     dir={rtl ? "rtl" : "ltr"}
                     className="max-w-[85%] rounded-2xl rounded-br-sm bg-zinc-950 px-3.5 py-2.5 text-[13px] leading-relaxed text-white shadow-xs dark:bg-red-600"
                   >
-                    {m.content}
+                    <p>{m.content}</p>
+                    {m.inputSource === "voice" && (
+                      <p dir="ltr" className="mt-1 font-code text-[9.5px] text-zinc-300/90">
+                        🎙 {m.sttProvider ? `${m.sttProvider}${m.sttModel ? ` · ${m.sttModel}` : ""}` : "voice"}
+                      </p>
+                    )}
                   </div>
                 </div>
               );
@@ -2377,25 +2731,66 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                     );
                   })()}
 
-                  {/* Footer badge + Per-Message Speaker Button */}
-                  <div dir="ltr" className="mt-2.5 flex items-center justify-between gap-2 text-[10px] text-zinc-400">
-                    <span className="font-code">
-                      {m.mode === "llm" ? `${m.provider} · ${m.model}` : "Local Studio Engine"}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {m.provider !== "error" && (
+                  {/* Footer badge + Tool Diagnostics + Thumbs Feedback + Speaker Button */}
+                  <div dir="ltr" className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-code">
+                        {m.mode === "llm" ? `${m.provider} · ${m.model}` : "Local Studio Engine"}
+                        {typeof m.latencyMs === "number" ? ` · ${m.latencyMs}ms` : ""}
+                      </span>
+                      {m.toolCalls && m.toolCalls.length > 0 && (
                         <button
                           type="button"
-                          onClick={() => void speakAssistantMessage(m.id, m.content, false)}
-                          className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-semibold transition-colors cursor-pointer ${
-                            speakingMsgId === m.id
-                              ? "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
-                              : "text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
-                          }`}
-                          title={speakingMsgId === m.id ? "Stop speaking" : "Listen in neural voice"}
+                          onClick={() =>
+                            setOpenToolsMsgIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                          }
+                          className="rounded bg-zinc-200/70 px-1.5 py-0.5 font-code text-[9.5px] font-semibold text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 cursor-pointer"
+                          title="Inspect server tool calls & arguments"
                         >
-                          <span>{speakingMsgId === m.id ? "⏹ Stop" : "🔊 Listen"}</span>
+                          🔍 Tools ({m.toolCalls.length})
                         </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {m.provider !== "error" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleSetMessageFeedback(m.id, "up")}
+                            title="Helpful & accurate"
+                            className={`rounded px-1 py-0.5 text-[11px] cursor-pointer ${
+                              m.feedback === "up"
+                                ? "bg-emerald-100 text-emerald-700"
+                                : "text-zinc-400 hover:bg-zinc-200/70 hover:text-zinc-700 dark:hover:bg-zinc-800"
+                            }`}
+                          >
+                            👍
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSetMessageFeedback(m.id, "down")}
+                            title="Flag wrong answer / STT error for review"
+                            className={`rounded px-1 py-0.5 text-[11px] cursor-pointer ${
+                              m.feedback === "down"
+                                ? "bg-amber-100 text-amber-800"
+                                : "text-zinc-400 hover:bg-zinc-200/70 hover:text-zinc-700 dark:hover:bg-zinc-800"
+                            }`}
+                          >
+                            👎
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void speakAssistantMessage(m.id, m.content, false)}
+                            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-semibold transition-colors cursor-pointer ${
+                              speakingMsgId === m.id
+                                ? "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
+                                : "text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                            }`}
+                            title={speakingMsgId === m.id ? "Stop speaking" : "Listen in neural voice"}
+                          >
+                            <span>{speakingMsgId === m.id ? "⏹ Stop" : "🔊 Listen"}</span>
+                          </button>
+                        </>
                       )}
                       {m.setupHint && (
                         <button
@@ -2408,6 +2803,70 @@ export default function AdminAiDrawer({ open, onClose, onNavigate, role, pathnam
                       )}
                     </div>
                   </div>
+
+                  {/* Tool Calls Inspector */}
+                  {openToolsMsgIds[m.id] && m.toolCalls && m.toolCalls.length > 0 && (
+                    <div
+                      dir="ltr"
+                      className="mt-2 space-y-1 rounded-lg border border-zinc-200 bg-white/90 p-2 font-code text-[10px] text-zinc-600 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+                    >
+                      {m.toolCalls.map((tc, tIdx) => (
+                        <div key={`${m.id}-tc-${tIdx}`} className="truncate">
+                          <span className="font-bold text-indigo-600 dark:text-indigo-400">{tc.name}</span>
+                          <span>({JSON.stringify(tc.args)})</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Flagged Issue Note Editor */}
+                  {(openFeedbackMsgIds[m.id] || m.feedbackNote) && m.feedback === "down" && (
+                    <div dir="ltr" className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 p-2 text-[11px] dark:border-amber-900/60 dark:bg-amber-950/30">
+                      {openFeedbackMsgIds[m.id] ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={feedbackDraftNotes[m.id] ?? m.feedbackNote ?? ""}
+                            onChange={(e) =>
+                              setFeedbackDraftNotes((prev) => ({ ...prev, [m.id]: e.target.value }))
+                            }
+                            placeholder="What went wrong? (e.g. wrong date range, wrong worker, STT misheard)"
+                            className="flex-1 rounded border border-amber-300 bg-white px-2 py-1 text-[11px] text-zinc-800 dark:border-amber-800 dark:bg-zinc-900 dark:text-zinc-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSetMessageFeedback(
+                                m.id,
+                                "down",
+                                feedbackDraftNotes[m.id] ?? m.feedbackNote ?? "",
+                              )
+                            }
+                            className="rounded bg-amber-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-amber-700 cursor-pointer"
+                          >
+                            Save Note
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 text-amber-900 dark:text-amber-200">
+                          <span>⚠ Note: {m.feedbackNote}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFeedbackDraftNotes((prev) => ({
+                                ...prev,
+                                [m.id]: m.feedbackNote ?? "",
+                              }));
+                              setOpenFeedbackMsgIds((prev) => ({ ...prev, [m.id]: true }));
+                            }}
+                            className="text-[10px] underline cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             );

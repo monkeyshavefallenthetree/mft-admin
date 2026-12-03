@@ -66,6 +66,8 @@ export interface CanvaFolderItem {
 }
 
 const CANVA_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
+/** Dedupe key for `canva.com/d/<shortcode>` share links (prefixed so it never collides with design IDs). */
+const CANVA_SHORT_ID_RE = /^d:[A-Za-z0-9_-]{4,64}$/;
 
 /**
  * Sanitizes an external URL allowing only `http:` and `https:` protocols.
@@ -86,27 +88,35 @@ export function sanitizeCanvaHttpUrl(raw: unknown): string | null {
 }
 
 /**
- * Returns the permanent canonical Canva design URL (`https://www.canva.com/design/{id}/edit`)
- * whenever a valid Canva design ID exists, falling back to sanitized API URLs otherwise.
- * Canva Connect REST `urls.edit_url` expires in 30 days, so canonical ID URLs prevent link rot.
+ * Returns the best openable Canva link for a design.
+ *
+ * Any real `edit_url` / `view_url` (API link, `canva.com/d/<short>` share link, or
+ * `/design/<id>/<token>/edit`) is returned VERBATIM, because Canva cannot open a bare
+ * `/design/<id>/edit` without its share/edit token. A bare design ID is only expanded to
+ * `https://www.canva.com/design/{id}/edit` when no real URL exists.
  */
 export function toCanonicalCanvaDesignUrl(
   id: string | null | undefined,
   fallbackUrls?: CanvaDesignUrls | null,
 ): string | null {
+  const realUrl =
+    sanitizeCanvaHttpUrl(fallbackUrls?.edit_url) ??
+    sanitizeCanvaHttpUrl(fallbackUrls?.view_url);
+  if (realUrl) return realUrl;
+
   const cleanId = typeof id === "string" ? id.trim() : "";
   if (CANVA_ID_RE.test(cleanId)) {
     return `https://www.canva.com/design/${cleanId}/edit`;
   }
-  return (
-    sanitizeCanvaHttpUrl(fallbackUrls?.edit_url) ??
-    sanitizeCanvaHttpUrl(fallbackUrls?.view_url) ??
-    null
-  );
+  if (CANVA_SHORT_ID_RE.test(cleanId)) {
+    return `https://www.canva.com/d/${cleanId.slice(2)}`;
+  }
+  return null;
 }
 
 /**
- * Extracts a Canva design ID from canonical, share, or REST URLs for duplicate detection.
+ * Extracts a stable Canva identifier for duplicate detection:
+ * `<id>` from `/design/<id>(/...)`, or `d:<shortcode>` from `canva.com/d/<shortcode>`.
  */
 export function extractCanvaDesignIdFromUrl(
   rawUrl: string | null | undefined,
@@ -124,12 +134,20 @@ export function extractCanvaDesignIdFromUrl(
     if (match?.[1] && CANVA_ID_RE.test(match[1])) {
       return match[1];
     }
+    const shortMatch = parsed.pathname.match(/^\/d\/([A-Za-z0-9_-]{4,64})(?:\/|$)/i);
+    if (shortMatch?.[1]) {
+      return `d:${shortMatch[1]}`;
+    }
   } catch {
     const fallbackMatch = trimmed.match(
       /canva\.com\/design\/([A-Za-z0-9_-]{6,64})(?:[/?#]|$)/i,
     );
     if (fallbackMatch?.[1] && CANVA_ID_RE.test(fallbackMatch[1])) {
       return fallbackMatch[1];
+    }
+    const fallbackShort = trimmed.match(/canva\.com\/d\/([A-Za-z0-9_-]{4,64})(?:[/?#]|$)/i);
+    if (fallbackShort?.[1]) {
+      return `d:${fallbackShort[1]}`;
     }
   }
   return null;
@@ -279,6 +297,9 @@ const CATEGORY_RULES: Array<{ slug: string; keywords: string[] }> = [
       "scripts",
       "script",
       "copywriting",
+      "ad copy",
+      "social copy",
+      "copy deck",
       "captions",
       "caption",
       "storyboard",
@@ -351,9 +372,18 @@ function detectCategorySlug(normalizedText: string): string {
   }
   if (/\bmood\b/i.test(normalizedText)) return "mood-boards";
   if (/\blogo\b/i.test(normalizedText)) return "brand-kit";
-  if (/\bcopy\b/i.test(normalizedText)) return "scripts";
   if (/\bref\b/i.test(normalizedText)) return "references";
   return "assets";
+}
+
+/**
+ * Canva names duplicated designs "Copy of …" (EN) / "نسخة من …" (AR); that prefix says nothing
+ * about the design's purpose, so strip it (repeatedly) before keyword matching.
+ */
+function stripDuplicateTitlePrefix(normalized: string): string {
+  return normalized
+    .replace(/^(?:(?:copy\s+of|نسخه\s+من|نسخه\s+عن)\s+)+/i, "")
+    .trim();
 }
 
 function extractYearFromText(normalizedText: string, fallbackYear: string): string {
@@ -445,8 +475,8 @@ export function inferCanvaVaultMetadata(input: {
     : typeof input.folderPath === "string"
       ? input.folderPath
       : "";
-  const normTitle = normalizeMatchText(input.title || "");
-  const normFolder = normalizeMatchText(folderText);
+  const normTitle = stripDuplicateTitlePrefix(normalizeMatchText(input.title || ""));
+  const normFolder = stripDuplicateTitlePrefix(normalizeMatchText(folderText));
 
   const titleCat = detectCategorySlug(normTitle);
   const category =
@@ -609,15 +639,17 @@ function normalizeParsedEntry(
 ): CanvaDesignItem | null {
   const rawUrl = typeof input.url === "string" ? input.url.trim() : null;
   const extractedFromUrl = extractCanvaDesignIdFromUrl(rawUrl);
+  const explicitId = typeof input.id === "string" ? input.id.trim() : "";
   const rawId =
-    typeof input.id === "string" && CANVA_ID_RE.test(input.id.trim())
-      ? input.id.trim()
+    CANVA_ID_RE.test(explicitId) || CANVA_SHORT_ID_RE.test(explicitId)
+      ? explicitId
       : extractedFromUrl;
 
+  // NEVER rewrite a user-pasted URL: Canva share/edit tokens and /d/<short> links must stay verbatim.
   const canonicalUrl = toCanonicalCanvaDesignUrl(rawId, { edit_url: rawUrl });
   if (!canonicalUrl) return null;
 
-  const dedupeKey = (rawId ?? canonicalUrl.toLowerCase()).toLowerCase();
+  const dedupeKey = (rawId ?? canonicalUrl).toLowerCase();
   if (seenKeys.has(dedupeKey)) return null;
   seenKeys.add(dedupeKey);
 
@@ -660,7 +692,7 @@ function normalizeParsedEntry(
     title: cleanTitle,
     canonicalUrl,
     editUrl: sanitizeCanvaHttpUrl(rawUrl) ?? canonicalUrl,
-    viewUrl: rawId ? `https://www.canva.com/design/${rawId}/view` : null,
+    viewUrl: null,
     thumbnailUrl: null,
     createdAtMs: null,
     updatedAtMs: nowMs ?? null,
@@ -711,7 +743,7 @@ function parseSingleBulkLine(line: string): {
     matchLength = match[0].length;
   } else {
     const bareMatch = cleanedLine.match(
-      /(?:www\.)?canva\.com\/design\/[A-Za-z0-9_-]{6,64}[^\s<>"']*/i,
+      /(?:www\.)?canva\.com\/(?:design\/[A-Za-z0-9_-]{6,64}|d\/[A-Za-z0-9_-]{4,64})[^\s<>"']*/i,
     );
     if (bareMatch && typeof bareMatch.index === "number") {
       const stripped = bareMatch[0].replace(/[),.;\]]+$/, "");

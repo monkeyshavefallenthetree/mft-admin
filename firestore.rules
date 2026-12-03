@@ -261,6 +261,12 @@ service cloud.firestore {
           && (
             (!ownsIncoming() && !('staffRole' in request.resource.data))
             || (
+              !ownsIncoming()
+              && id.matches('^mission_.+$')
+              && request.resource.data.get('isExternalMission', false) == true
+              && request.resource.data.get('staffRole', '') == 'ops_admin'
+            )
+            || (
               ownsIncoming()
               && nonEmptyString(request.resource.data, 'date')
               && id == request.auth.uid + '_' + request.resource.data.get('date', '')
@@ -418,29 +424,33 @@ service cloud.firestore {
     match /reimbursements/{id} {
       allow get: if isHrAdmin() || ownsExistingSafe() || (isSignedIn() && resource == null);
       allow list: if isHrAdmin() || ownsExisting();
-      allow create: if isHrAdmin() || (
-        ownsIncoming()
-        && request.resource.data.stage in ['pre_approval', 'review']
-        && request.resource.data.get('approvedAmount', null) == null
-      );
-      allow update: if isHrAdmin() || (
-        ownsExistingSafe()
-        && (
-          (
-            resource.data.stage in ['pre_approval', 'review']
-            && changedOnly(['attachmentIds', 'attachmentKinds', 'imageHashes', 'updatedAt'])
+      allow create: if isSuperAdmin()
+        || (isHrAdmin() && !ownsIncoming())
+        || (
+          ownsIncoming()
+          && request.resource.data.stage in ['pre_approval', 'review']
+          && request.resource.data.get('approvedAmount', null) == null
+        );
+      allow update: if isSuperAdmin()
+        || (isHrAdmin() && !ownsExistingSafe())
+        || (
+          ownsExistingSafe()
+          && (
+            (
+              resource.data.stage in ['pre_approval', 'review']
+              && changedOnly(['attachmentIds', 'attachmentKinds', 'imageHashes', 'updatedAt'])
+            )
+            || (
+              resource.data.stage == 'pending_invoice'
+              && request.resource.data.stage == 'review'
+              && changedOnly([
+                   'stage', 'invoiceAmount', 'attachmentIds', 'attachmentKinds',
+                   'imageHashes', 'invoiceSubmittedAt', 'updatedAt'
+                 ])
+            )
           )
-          || (
-            resource.data.stage == 'pending_invoice'
-            && request.resource.data.stage == 'review'
-            && changedOnly([
-                 'stage', 'invoiceAmount', 'attachmentIds', 'attachmentKinds',
-                 'imageHashes', 'invoiceSubmittedAt', 'updatedAt'
-               ])
-          )
-        )
-      );
-      allow delete: if isHrAdmin();
+        );
+      allow delete: if isSuperAdmin() || (isHrAdmin() && !ownsExistingSafe());
     }
 
     // Compressed image data URLs (≤ ~300 KB each, Firestore doc limit is 1 MiB).
@@ -808,6 +818,24 @@ service cloud.firestore {
     match /adminPushSubscriptions/{uid} {
       allow read: if isSignedIn();
       allow write: if isAdmin() && isSelf(uid);
+    }
+
+    // ── Saved AI Chat Sessions (Multi-device sync + Super Admin audit/debug review) ─
+    match /aiChatSessions/{sessionId} {
+      allow get: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isSuperAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isSuperAdmin());
+      allow create: if isSignedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.app in ['admin', 'worker']
+        && request.resource.data.messages is list
+        && request.resource.data.messages.size() <= 80;
+      allow update: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.app == resource.data.app
+        && request.resource.data.messages is list
+        && request.resource.data.messages.size() <= 80;
+      allow delete: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isSuperAdmin());
     }
 
     match /{document=**} {

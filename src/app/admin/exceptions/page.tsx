@@ -29,6 +29,7 @@ import {
   isStaffShiftRole,
   type StaffShiftRole,
 } from "@/lib/admin/staffShiftLifecycle";
+import { isSelfOwnedHrRecord } from "@/lib/admin/staffSelfServiceLogic";
 import ModalPortal from "@/components/admin/ui/ModalPortal";
 import ExceptionPolicyInsight, { checkAnnualLeave, checkMonthlyPermission, type InsightWorker } from "@/components/admin/hr/ExceptionPolicyInsight";
 import { chargeableMinutes, policyConfigFromSettings } from "@/lib/admin/hrPolicy2026";
@@ -209,7 +210,7 @@ export default function AdminExceptionsPage() {
   const [previewScreenshot, setPreviewScreenshot] = useState<string | null>(null);
   const [workersById, setWorkersById] = useState<Map<string, InsightWorker>>(new Map());
   const [hrSettings, setHrSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
-  const [currentUser, setCurrentUser] = useState<{ uid: string; role: AdminRole } | null>(null);
+  const [currentUser, setCurrentUser] = useState<{ uid: string; email: string; role: AdminRole } | null>(null);
   const policyCfg = useMemo(() => policyConfigFromSettings(hrSettings), [hrSettings]);
 
   useEffect(() => {
@@ -224,7 +225,11 @@ export default function AdminExceptionsPage() {
         .then((res) => {
           if (!active) return;
           const resolved = resolveAdminRole(u.email, res.claims);
-          setCurrentUser(resolved ? { uid: u.uid, role: resolved } : null);
+          setCurrentUser(
+            resolved
+              ? { uid: u.uid, email: (u.email || "").trim().toLowerCase(), role: resolved }
+              : null,
+          );
         })
         .catch(() => {
           if (active) setCurrentUser(null);
@@ -237,12 +242,41 @@ export default function AdminExceptionsPage() {
   }, []);
 
   const isSelfLockedRequest = (req: ExceptionRequest | undefined | null): boolean =>
-    Boolean(
-      req?.workerId &&
-        currentUser &&
-        currentUser.role !== "super_admin" &&
-        req.workerId === currentUser.uid,
-    );
+    isSelfOwnedHrRecord(req, currentUser?.uid, currentUser?.email, currentUser?.role);
+
+  const resolveRequesterStaffRole = (req: ExceptionRequest | undefined | null): StaffShiftRole | null => {
+    if (!req) return null;
+    if (isStaffShiftRole(req.staffRole)) return req.staffRole;
+    const r = resolveAdminRole(req.workerEmail);
+    return isStaffShiftRole(r) ? r : null;
+  };
+
+  const notifyRequesterIfOpsAdmin = (
+    req: ExceptionRequest | undefined,
+    opts: {
+      eventType: "staff_exception_approved" | "staff_exception_rejected" | "staff_exception_note";
+      title: string;
+      body: string;
+      urgent?: boolean;
+    },
+  ) => {
+    if (!req?.workerEmail) return;
+    if (resolveRequesterStaffRole(req) !== "ops_admin") return;
+    void notifyAdmins(db, {
+      targetRoles: ["ops_admin"],
+      targetEmails: [req.workerEmail.trim().toLowerCase()],
+      includeSuperAdmin: false,
+      category: "hr",
+      eventType: opts.eventType,
+      title: opts.title,
+      body: opts.body,
+      href: "/admin/my-requests?tab=requests",
+      actorUid: auth.currentUser?.uid,
+      actorName: adminId(),
+      entityId: req.id,
+      urgent: opts.urgent,
+    }).catch(() => {});
+  };
 
   useEffect(() => subscribeHrSettings(setHrSettings), []);
   useEffect(() => {
@@ -340,7 +374,10 @@ export default function AdminExceptionsPage() {
       return n;
     });
   const selectableFiltered = useMemo(
-    () => filtered.filter((f) => !(currentUser && currentUser.role !== "super_admin" && f.workerId === currentUser.uid)),
+    () =>
+      filtered.filter(
+        (f) => !isSelfOwnedHrRecord(f, currentUser?.uid, currentUser?.email, currentUser?.role),
+      ),
     [filtered, currentUser],
   );
   const allSelected = selectableFiltered.length > 0 && selectableFiltered.every((f) => selected.has(f.id));
@@ -445,27 +482,32 @@ export default function AdminExceptionsPage() {
           const missionMs = Math.round(hrs * 3600 * 1000);
           const startAt = cairoYmdAtMinutes(missionDate, 10 * 60) ?? new Date(`${missionDate}T10:00:00`);
           const endAt = new Date(startAt.getTime() + missionMs);
+          const reqStaffRole = resolveRequesterStaffRole(e);
+          const missionPayload: Record<string, unknown> = {
+            workerId: e.workerId,
+            workerName: e.workerName || "Worker",
+            workerEmail: e.workerEmail || "",
+            date: missionDate,
+            loginTime: startAt,
+            startTime: startAt,
+            logoutTime: endAt,
+            endTime: endAt,
+            isActive: false,
+            presenceStatus: "offline",
+            totalWorkTime: missionMs,
+            isExternalMission: true,
+            missionRequestId: e.id,
+            missionHoursApproved: hrs,
+            currentTaskTitle: `[مأمورية خارجية معتمدة — ${hrs} ساعة] ${e.reason || ""}`.trim(),
+            createdAt: serverTimestamp(),
+            lastUpdated: serverTimestamp(),
+          };
+          if (reqStaffRole) {
+            missionPayload.staffRole = reqStaffRole;
+          }
           batch.set(
             doc(db, "workSessions", `mission_${e.id}`),
-            {
-              workerId: e.workerId,
-              workerName: e.workerName || "Worker",
-              workerEmail: e.workerEmail || "",
-              date: missionDate,
-              loginTime: startAt,
-              startTime: startAt,
-              logoutTime: endAt,
-              endTime: endAt,
-              isActive: false,
-              presenceStatus: "offline",
-              totalWorkTime: missionMs,
-              isExternalMission: true,
-              missionRequestId: e.id,
-              missionHoursApproved: hrs,
-              currentTaskTitle: `[مأمورية خارجية معتمدة — ${hrs} ساعة] ${e.reason || ""}`.trim(),
-              createdAt: serverTimestamp(),
-              lastUpdated: serverTimestamp(),
-            },
+            missionPayload,
             { merge: true },
           );
         }
@@ -483,6 +525,11 @@ export default function AdminExceptionsPage() {
             tab: "exceptions",
           });
         }
+        notifyRequesterIfOpsAdmin(e, {
+          eventType: "staff_exception_approved",
+          title: `✅ تم اعتماد طلبك: ${formatExceptionType(e?.type)}`,
+          body: `تم اعتماد طلبك ليوم ${e?.exceptionDate ?? "today"} بواسطة ${adminId()}.`,
+        });
         void notifyAdmins(db, {
           targetRoles: ["super_admin", "hr_admin"],
           category: "hr",
@@ -585,6 +632,12 @@ export default function AdminExceptionsPage() {
               urgent: true,
             });
           }
+          notifyRequesterIfOpsAdmin(x, {
+            eventType: "staff_exception_rejected",
+            title: `❌ تم رفض طلبك: ${formatExceptionType(x?.type)}`,
+            body: modalText.trim() || `لم يتم اعتماد طلبك ليوم ${x?.exceptionDate ?? "today"}.`,
+            urgent: true,
+          });
           void notifyAdmins(db, {
             targetRoles: ["super_admin", "hr_admin"],
             category: "hr",
@@ -613,6 +666,11 @@ export default function AdminExceptionsPage() {
             tab: "exceptions",
           });
         }
+        notifyRequesterIfOpsAdmin(x, {
+          eventType: "staff_exception_note",
+          title: `💬 ملاحظة HR على طلبك: ${formatExceptionType(x?.type)}`,
+          body: modalText.trim(),
+        });
         void notifyAdmins(db, {
           targetRoles: ["super_admin", "hr_admin"],
           category: "hr",
@@ -705,6 +763,12 @@ export default function AdminExceptionsPage() {
             tab: "exceptions",
           });
         }
+        notifyRequesterIfOpsAdmin(x, {
+          eventType: "staff_exception_rejected",
+          title: `↩ تم إلغاء اعتماد طلبك: ${formatExceptionType(x?.type)}`,
+          body: `تم إلغاء اعتماد الطلب بتاريخ ${x?.exceptionDate ?? ""} وإرجاع الرصيد إلى حسابك.`,
+          urgent: true,
+        });
       });
       toast.success("تم إلغاء الإجازة وإرجاع الرصيد للموظف بنجاح");
       setSelected(new Set());
@@ -1011,17 +1075,21 @@ export default function AdminExceptionsPage() {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-semibold text-zinc-900">{e.workerName || "Unknown worker"}</h3>
-                      {isStaffShiftRole(e.staffRole) && (
-                        <span
-                          className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
-                            e.staffRole === "hr_admin"
-                              ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                              : "border-sky-200 bg-sky-50 text-sky-700"
-                          }`}
-                        >
-                          {getStaffRoleBadgeLabel(e.staffRole)}
-                        </span>
-                      )}
+                      {(() => {
+                        const reqStaffRole = resolveRequesterStaffRole(e);
+                        if (!reqStaffRole) return null;
+                        return (
+                          <span
+                            className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                              reqStaffRole === "hr_admin"
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                : "border-sky-200 bg-sky-50 text-sky-700"
+                            }`}
+                          >
+                            {getStaffRoleBadgeLabel(reqStaffRole)}
+                          </span>
+                        );
+                      })()}
                       <span className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                         e.type === "external_mission"
                           ? "border-purple-300 bg-purple-50 text-purple-900 font-bold"

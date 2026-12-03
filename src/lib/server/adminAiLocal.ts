@@ -20,6 +20,14 @@ import {
   type AdminRole,
 } from "@/lib/admin/nav";
 import { addDaysToYmd } from "@/lib/admin/cairoTime";
+import {
+  bilingualFuzzyMatch,
+  matchRoleKeywords,
+  normalizeBilingualText,
+  parseDateRangeFromText,
+  scoreBilingualMatch,
+  workerHasRequestedRole,
+} from "@/lib/admin/bilingualMatch";
 import { TASK_DEPARTMENTS } from "@/lib/admin/constants";
 import type {
   AdminAiAction,
@@ -417,14 +425,20 @@ export function parseCairoDueDateFromText(
 
 function getAllRoster(ctx?: AdminAiWorkspaceContext): SafeWorkerRosterEntry[] {
   const byId = new Map<string, SafeWorkerRosterEntry>();
-  for (const w of ctx?.ops?.approvedWorkerRoster ?? []) byId.set(w.id, w);
-  for (const w of ctx?.hr?.approvedWorkerRoster ?? []) byId.set(w.id, w);
+  for (const w of ctx?.toolStore?.approvedRoster ?? []) byId.set(w.id, w);
+  for (const w of ctx?.ops?.approvedWorkerRoster ?? []) {
+    if (!byId.has(w.id)) byId.set(w.id, w);
+  }
+  for (const w of ctx?.hr?.approvedWorkerRoster ?? []) {
+    if (!byId.has(w.id)) byId.set(w.id, w);
+  }
   return Array.from(byId.values());
 }
 
 function resolveWorkerMatchesFromRaw(
   raw: unknown,
   roster: SafeWorkerRosterEntry[],
+  hasLoadedContext = false,
 ): { ids: string[]; names: string[] } {
   const items: string[] = Array.isArray(raw)
     ? raw.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
@@ -444,6 +458,8 @@ function resolveWorkerMatchesFromRaw(
 
   for (const token of items) {
     const clean = token.trim();
+    if (/^(?:unassigned|none|null|n\/a|no assignee)$/i.test(clean)) continue;
+
     const direct = byId.get(clean);
     if (direct) {
       if (!seen.has(direct.id)) {
@@ -455,21 +471,28 @@ function resolveWorkerMatchesFromRaw(
     }
 
     if (roster.length === 0) {
-      if (!seen.has(clean)) {
+      // Strictly block guessed slug tokens (e.g. "mohamed-fouad") whenever workspace context was loaded
+      if (!hasLoadedContext && !seen.has(clean)) {
         seen.add(clean);
         ids.push(clean);
       }
       continue;
     }
 
-    // Fuzzy match by full name, email prefix, or first name
+    // 1. Exact full name, email prefix, or unique first name (Latin)
     const lower = clean.toLowerCase();
-    const matched =
+    const firstNameCounts = new Map<string, number>();
+    for (const w of roster) {
+      const first = w.name.toLowerCase().split(/\s+/)[0] ?? "";
+      if (first) firstNameCounts.set(first, (firstNameCounts.get(first) ?? 0) + 1);
+    }
+
+    let matched =
       roster.find((w) => w.name.toLowerCase() === lower) ??
       roster.find((w) => w.emailPrefix && w.emailPrefix.toLowerCase() === lower) ??
       roster.find((w) => {
         const first = w.name.toLowerCase().split(/\s+/)[0] ?? "";
-        return first.length >= 3 && (first === lower || lower === w.name.toLowerCase());
+        return (firstNameCounts.get(first) ?? 0) === 1 && first.length >= 3 && first === lower;
       }) ??
       roster.find(
         (w) =>
@@ -477,6 +500,26 @@ function resolveWorkerMatchesFromRaw(
           (w.name.toLowerCase().includes(lower) ||
             (w.emailPrefix && w.emailPrefix.toLowerCase().includes(lower))),
       );
+
+    // 2. Bilingual Arabic <-> English phonetic match
+    if (!matched) {
+      let bestScore = 0;
+      for (const w of roster) {
+        const score = scoreBilingualMatch(`${w.name} ${w.emailPrefix ?? ""}`, clean);
+        if (score > bestScore && score >= 50) {
+          bestScore = score;
+          matched = w;
+        }
+      }
+    }
+
+    // 3. Role/specialty fallback (e.g. "Media Buyer", "الميديا باير")
+    if (!matched) {
+      const requestedRoles = matchRoleKeywords(clean);
+      if (requestedRoles.length > 0) {
+        matched = roster.find((w) => workerHasRequestedRole(w, requestedRoles));
+      }
+    }
 
     if (matched && !seen.has(matched.id)) {
       seen.add(matched.id);
@@ -498,22 +541,68 @@ function matchWorkersInText(
   const names: string[] = [];
   const seen = new Set<string>();
 
+  const firstNameCounts = new Map<string, number>();
+  for (const w of roster) {
+    const first = w.name.toLowerCase().split(/\s+/)[0] ?? "";
+    if (first) firstNameCounts.set(first, (firstNameCounts.get(first) ?? 0) + 1);
+  }
+
+  // Pass 1: Explicit name match (Latin or Arabic phonetic), preventing ambiguous first-name collisions like "Mohamed"
+  const normText = normalizeBilingualText(text);
+  const words = normText.split(" ").filter(Boolean);
+  const ngrams: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    ngrams.push(words[i]);
+    if (i + 1 < words.length) ngrams.push(`${words[i]} ${words[i + 1]}`);
+  }
+
   for (const w of roster) {
     const fullLower = w.name.toLowerCase();
-    const firstLower = fullLower.split(/\s+/)[0] ?? "";
+    const parts = fullLower.split(/\s+/).filter(Boolean);
+    const firstLower = parts[0] ?? "";
+    const lastLower = parts.length > 1 ? parts[parts.length - 1] : "";
     const emailPref = (w.emailPrefix || "").toLowerCase();
+    const isUniqueFirst = (firstNameCounts.get(firstLower) ?? 0) === 1;
 
-    const matched =
+    const latinMatched =
       (fullLower.length >= 3 && containsToken(lower, fullLower)) ||
       (emailPref.length >= 3 && containsToken(lower, emailPref)) ||
-      (firstLower.length >= 3 && containsToken(lower, firstLower));
+      (lastLower.length >= 4 && containsToken(lower, lastLower)) ||
+      (isUniqueFirst && firstLower.length >= 3 && containsToken(lower, firstLower));
 
-    if (matched && !seen.has(w.id)) {
+    let bilingualMatched = false;
+    if (!latinMatched) {
+      if (parts.length >= 2 && bilingualFuzzyMatch(text, w.name)) {
+        bilingualMatched = true;
+      } else if (lastLower.length >= 4 && ngrams.some((g) => scoreBilingualMatch(lastLower, g) >= 50)) {
+        bilingualMatched = true;
+      } else if (isUniqueFirst && firstLower.length >= 3 && ngrams.some((g) => scoreBilingualMatch(firstLower, g) >= 50)) {
+        bilingualMatched = true;
+      }
+    }
+
+    if ((latinMatched || bilingualMatched) && !seen.has(w.id)) {
       seen.add(w.id);
       ids.push(w.id);
       names.push(w.name);
     }
   }
+
+  // Pass 2: Role / specialty fallback when user specifies job role instead of person name (e.g. "Media Buyer" / "الميديا باير")
+  if (ids.length === 0) {
+    const requestedRoles = matchRoleKeywords(text);
+    if (requestedRoles.length > 0) {
+      for (const req of requestedRoles) {
+        const specWorker = roster.find((w) => workerHasRequestedRole(w, [req]));
+        if (specWorker && !seen.has(specWorker.id)) {
+          seen.add(specWorker.id);
+          ids.push(specWorker.id);
+          names.push(specWorker.name);
+        }
+      }
+    }
+  }
+
   return { ids: ids.slice(0, 10), names: names.slice(0, 10) };
 }
 
@@ -523,15 +612,31 @@ function matchProjectInContext(
   probeText: string,
   ctx?: AdminAiWorkspaceContext,
 ): { id: string; name: string; accountId?: string } | null {
-  const projects = ctx?.ops?.activeProjects ?? [];
+  const byIdMap = new Map<string, { id: string; name: string; client: string; accountId?: string }>();
+  for (const p of ctx?.ops?.activeProjects ?? []) {
+    byIdMap.set(p.id, p);
+  }
+  for (const p of ctx?.toolStore?.projects ?? []) {
+    if (!byIdMap.has(p.id)) {
+      byIdMap.set(p.id, {
+        id: p.id,
+        name: p.name,
+        client: p.clientName,
+        accountId: p.accountIds[0],
+      });
+    }
+  }
+  const projects = Array.from(byIdMap.values());
   if (projects.length === 0) return null;
 
-  if (rawId) {
+  const isPlaceholder = (v: string) => /^(?:no project|none|null|general|n\/a)$/i.test(v.trim());
+
+  if (rawId && !isPlaceholder(rawId)) {
     const byId = projects.find((p) => p.id === rawId);
     if (byId) return { id: byId.id, name: byId.name, accountId: byId.accountId };
   }
 
-  const nameClean = (rawName || "").trim().toLowerCase();
+  const nameClean = rawName && !isPlaceholder(rawName) ? rawName.trim().toLowerCase() : "";
   if (nameClean) {
     const exact = projects.find((p) => p.name.toLowerCase() === nameClean);
     if (exact) return { id: exact.id, name: exact.name, accountId: exact.accountId };
@@ -542,6 +647,20 @@ function matchProjectInContext(
         (p.client && p.client !== "—" && p.client.toLowerCase() === nameClean),
     );
     if (partial) return { id: partial.id, name: partial.name, accountId: partial.accountId };
+    // Bilingual phonetic fallback on rawName (e.g. "موني ميكرز" -> "Money Makers")
+    let bestScore = 0;
+    let bestProj: (typeof projects)[number] | null = null;
+    for (const p of projects) {
+      const sc = Math.max(
+        scoreBilingualMatch(p.name, nameClean),
+        p.client && p.client !== "—" ? scoreBilingualMatch(p.client, nameClean) : 0,
+      );
+      if (sc > bestScore && sc >= 55) {
+        bestScore = sc;
+        bestProj = p;
+      }
+    }
+    if (bestProj) return { id: bestProj.id, name: bestProj.name, accountId: bestProj.accountId };
   }
 
   if (probeText) {
@@ -549,7 +668,7 @@ function matchProjectInContext(
     // 1. Exact full project name match (longest name first so "ARC Launch Q4" beats "ARC")
     const sorted = [...projects].sort((a, b) => b.name.length - a.name.length);
     for (const p of sorted) {
-      if (p.name.length >= 3 && containsToken(lower, p.name.toLowerCase())) {
+      if (p.name.length >= 2 && containsToken(lower, p.name.toLowerCase())) {
         return { id: p.id, name: p.name, accountId: p.accountId };
       }
     }
@@ -559,7 +678,33 @@ function matchProjectInContext(
         return { id: p.id, name: p.name, accountId: p.accountId };
       }
     }
-    // 3. Distinctive project token match (e.g. "ARC" for "ARC Launch")
+    // 3. Bilingual phonetic phrase matching across n-grams (handles Arabic "الموني ميكرز", "بصلتي", "سيلك ميدو")
+    const normProbe = normalizeBilingualText(probeText);
+    const words = normProbe.split(" ").filter(Boolean);
+    const candidates: string[] = [normProbe];
+    for (let i = 0; i < words.length; i += 1) {
+      if (words[i].length >= 4) candidates.push(words[i]);
+      if (i + 1 < words.length) candidates.push(`${words[i]} ${words[i + 1]}`);
+      if (i + 2 < words.length) candidates.push(`${words[i]} ${words[i + 1]} ${words[i + 2]}`);
+    }
+    let bestScore = 0;
+    let bestProj: (typeof projects)[number] | null = null;
+    for (const p of sorted) {
+      for (const cand of candidates) {
+        const sc = Math.max(
+          scoreBilingualMatch(p.name, cand),
+          p.client && p.client !== "—" ? scoreBilingualMatch(p.client, cand) : 0,
+        );
+        if (sc > bestScore && sc >= 55) {
+          bestScore = sc;
+          bestProj = p;
+        }
+      }
+    }
+    if (bestProj) {
+      return { id: bestProj.id, name: bestProj.name, accountId: bestProj.accountId };
+    }
+    // 4. Distinctive Latin project token match (e.g. "ARC" for "ARC Launch")
     const stopWords = new Set(["the", "for", "project", "campaign", "launch", "studio", "social", "web", "app", "new", "task", "tasks"]);
     for (const p of sorted) {
       const tokens = p.name
@@ -681,6 +826,7 @@ export function sanitizeAdminAiDraft(
   rawDraft: unknown,
   role: AdminRole,
   ctx?: AdminAiWorkspaceContext,
+  fallbackPromptText?: string,
 ): AdminAiDraft | null {
   if (!rawDraft || typeof rawDraft !== "object" || Array.isArray(rawDraft)) return null;
   const rec = rawDraft as Record<string, unknown>;
@@ -697,7 +843,6 @@ export function sanitizeAdminAiDraft(
 
     const rawDesc = rec.description ?? rec.details ?? rec.notes ?? rec.brief;
     const description = typeof rawDesc === "string" ? rawDesc.trim().slice(0, 1000) : "";
-    const department = normalizeDepartment(rec.department ?? rec.team, `${title} ${description}`);
     const priority = normalizeTaskPriority(rec.priority ?? rec.urgency, `${title} ${description}`);
 
     const rawDue = rec.dueDate ?? rec.due ?? rec.deadline ?? rec.due_date;
@@ -708,7 +853,18 @@ export function sanitizeAdminAiDraft(
 
     const rawWorkers =
       rec.workerIds ?? rec.assignedTo ?? rec.assignees ?? rec.assignee ?? rec.workers ?? rec.worker;
-    const resolvedWorkers = resolveWorkerMatchesFromRaw(rawWorkers, roster);
+    let resolvedWorkers = resolveWorkerMatchesFromRaw(rawWorkers, roster, Boolean(ctx));
+    if (resolvedWorkers.ids.length === 0 && fallbackPromptText && roster.length > 0) {
+      resolvedWorkers = matchWorkersInText(`${fallbackPromptText} ${title} ${description}`, roster);
+    }
+
+    let department = normalizeDepartment(rec.department ?? rec.team, `${title} ${description}`);
+    if (department === "general" && resolvedWorkers.ids.length > 0) {
+      const primary = roster.find((w) => w.id === resolvedWorkers.ids[0]);
+      if (primary?.department) {
+        department = normalizeDepartment(primary.department, "");
+      }
+    }
 
     const rawProjectId =
       typeof (rec.projectId ?? rec.project_id) === "string" &&
@@ -721,9 +877,13 @@ export function sanitizeAdminAiDraft(
         ? String(rec.projectName ?? rec.project).trim().slice(0, 100)
         : undefined;
 
-    // Resolve project against loaded context. For `ops_admin`, `ctx.ops.activeProjects` contains
-    // ONLY this AM's owned projects, so any foreign projectId/projectName is strictly stripped.
-    const matchedProject = matchProjectInContext(rawProjectId, rawProjectName, "", ctx);
+    // Resolve project against loaded context (with bilingual Arabic/English probe fallback).
+    const probeText = [fallbackPromptText, title, description].filter(Boolean).join(" ");
+    const matchedProject = matchProjectInContext(rawProjectId, rawProjectName, probeText, ctx);
+    const cleanRawProjName =
+      rawProjectName && !/^(?:no project|none|null|general|n\/a)$/i.test(rawProjectName)
+        ? rawProjectName
+        : undefined;
     const projectId =
       role === "ops_admin"
         ? matchedProject?.id
@@ -731,7 +891,7 @@ export function sanitizeAdminAiDraft(
     const projectName =
       role === "ops_admin"
         ? matchedProject?.name
-        : matchedProject?.name ?? rawProjectName;
+        : matchedProject?.name ?? cleanRawProjName;
 
     const rawAccountId =
       typeof (rec.accountId ?? rec.account_id) === "string" &&
@@ -747,10 +907,14 @@ export function sanitizeAdminAiDraft(
     const matchedAccount = matchAccountInContext(
       rawAccountId,
       rawAccountName,
-      "",
+      probeText,
       matchedProject?.accountId,
       ctx,
     );
+    const cleanRawAccName =
+      rawAccountName && !/^(?:no account|none|null|n\/a)$/i.test(rawAccountName)
+        ? rawAccountName
+        : undefined;
     const accountId =
       role === "ops_admin"
         ? matchedAccount?.id
@@ -758,7 +922,7 @@ export function sanitizeAdminAiDraft(
     const accountName =
       role === "ops_admin"
         ? matchedAccount?.name
-        : matchedAccount?.name ?? rawAccountName;
+        : matchedAccount?.name ?? cleanRawAccName;
 
     const subtasks = sanitizeSubtaskStrings(rec.subtasks ?? rec.checklist ?? rec.steps);
     const rawBrief = Array.isArray(rec.briefItems) ? rec.briefItems : [];
@@ -778,7 +942,15 @@ export function sanitizeAdminAiDraft(
           if (rawLink) {
             try {
               const u = new URL(rawLink);
-              if (u.protocol === "http:" || u.protocol === "https:") safeLink = u.toString();
+              const host = u.hostname.toLowerCase();
+              const isHallucinatedDomain =
+                host === "example.com" ||
+                host.endsWith(".example.com") ||
+                host.includes("placeholder") ||
+                rawLink.includes("your-link");
+              if ((u.protocol === "http:" || u.protocol === "https:") && !isHallucinatedDomain) {
+                safeLink = u.toString();
+              }
             } catch {
               /* ignore invalid URL */
             }
@@ -1115,14 +1287,30 @@ export function sanitizeAdminAiDraft(
       typeof rec.title === "string" && rec.title.trim()
         ? rec.title.trim().slice(0, 120)
         : undefined;
-    const startDate =
+    let lastDays =
+      typeof rec.lastDays === "number" && Number.isFinite(rec.lastDays) && rec.lastDays >= 1
+        ? Math.min(365, Math.floor(rec.lastDays))
+        : undefined;
+    let startDate =
       typeof rec.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.startDate.trim())
         ? rec.startDate.trim()
         : undefined;
-    const endDate =
+    let endDate =
       typeof rec.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.endDate.trim())
         ? rec.endDate.trim()
         : undefined;
+
+    if (!lastDays && !startDate && !endDate && ctx?.todayCairoYmd) {
+      const parsedRange = parseDateRangeFromText(
+        `${title ?? ""} ${fallbackPromptText ?? ""}`,
+        ctx.todayCairoYmd,
+      );
+      if (parsedRange) {
+        startDate = parsedRange.fromDate;
+        endDate = parsedRange.toDate;
+        if (parsedRange.lastDays) lastDays = parsedRange.lastDays;
+      }
+    }
 
     const rawAm = resolveAmEmailsFromRaw(rec.filterAmEmail ?? rec.amEmail ?? rec.accountManager)[0];
     const filterAmEmail =
@@ -1139,7 +1327,7 @@ export function sanitizeAdminAiDraft(
         ? matchedProj?.id
         : matchedProj?.id ?? (typeof rec.filterProjectId === "string" ? rec.filterProjectId.trim() || undefined : undefined);
 
-    const matchedWorker = resolveWorkerMatchesFromRaw(rec.filterWorkerId ?? rec.workerId, roster).ids[0];
+    const matchedWorker = resolveWorkerMatchesFromRaw(rec.filterWorkerId ?? rec.workerId, roster, Boolean(ctx)).ids[0];
     const filterWorkerId =
       matchedWorker ?? (typeof rec.filterWorkerId === "string" ? rec.filterWorkerId.trim() || undefined : undefined);
 
@@ -1148,6 +1336,7 @@ export function sanitizeAdminAiDraft(
       reportType,
       ...(title ? { title } : {}),
       period,
+      ...(lastDays ? { lastDays } : {}),
       ...(startDate ? { startDate } : {}),
       ...(endDate ? { endDate } : {}),
       ...(filterAmEmail ? { filterAmEmail } : {}),
@@ -1236,6 +1425,7 @@ export function sanitizeAdminAiDrafts(
   rawSingleDraft: unknown,
   role: AdminRole,
   ctx?: AdminAiWorkspaceContext,
+  fallbackPromptText?: string,
 ): AdminAiDraft[] {
   const candidates: unknown[] = [];
   if (Array.isArray(rawDrafts)) candidates.push(...rawDrafts);
@@ -1244,7 +1434,7 @@ export function sanitizeAdminAiDrafts(
   const out: AdminAiDraft[] = [];
   const seen = new Set<string>();
   for (const item of candidates) {
-    const clean = sanitizeAdminAiDraft(item, role, ctx);
+    const clean = sanitizeAdminAiDraft(item, role, ctx, fallbackPromptText);
     if (!clean) continue;
     const key =
       clean.type === "create_task"
@@ -1559,6 +1749,7 @@ export function parseAgentDraftsFromPrompt(
       (role === "ops_admin" && OPS_REPORT_TYPES.has(reportType));
     if (allowedReport) {
       const period = normalizeReportPeriod("", trimmed);
+      const parsedDate = parseDateRangeFromText(trimmed, ctx.todayCairoYmd);
       const amFilter = resolveAmEmailsFromRaw(trimmed)[0];
       const matchedProj = canOps ? matchProjectInContext(undefined, undefined, trimmed, ctx) : null;
       const draft = sanitizeAdminAiDraft(
@@ -1566,11 +1757,14 @@ export function parseAgentDraftsFromPrompt(
           type: "generate_report",
           reportType,
           period,
+          ...(parsedDate?.lastDays ? { lastDays: parsedDate.lastDays } : {}),
+          ...(parsedDate ? { startDate: parsedDate.fromDate, endDate: parsedDate.toDate } : {}),
           ...(amFilter ? { filterAmEmail: amFilter } : {}),
           ...(matchedProj ? { filterProjectId: matchedProj.id } : {}),
         },
         role,
         ctx,
+        trimmed,
       );
       if (draft) out.push(draft);
     }
@@ -1841,7 +2035,7 @@ export function buildAdminSystemPrompt(
 
   const roleBoundary =
     role === "ops_admin"
-      ? "ROLE BOUNDARY (ops_admin): You ONLY handle this Account Manager's own My Workspace (/admin/workspace) and scoped Projects (/admin/projects): their own client Accounts, Projects, Tasks, Ops Reports (projects_tasks, am_workload), and individual non-penalty team reminders. Politely decline HR payroll/attendance/exceptions/reimbursements, Client Submissions/Leads, Client Portals, or any other Account Manager's private accounts/tasks."
+      ? "ROLE BOUNDARY (ops_admin): You ONLY handle this Account Manager's own My Workspace (/admin/workspace), scoped Projects (/admin/projects), and their personal My Requests self-service page (/admin/my-requests): their own client Accounts, Projects, Tasks, Ops Reports (projects_tasks, am_workload), and individual non-penalty team reminders, plus pointing them to /admin/my-requests to submit their own permissions/leaves/missions/expenses. Politely decline viewing or managing other workers' HR payroll/attendance/exceptions/reimbursements, Client Submissions/Leads, Client Portals, or any other Account Manager's private accounts/tasks."
       : role === "hr_admin"
         ? "ROLE BOUNDARY (hr_admin): You ONLY handle Workers, Attendance/Work Sessions, HR Dashboard, Exceptions (NEVER self-approve own exception!), Reimbursements, HR Reports (attendance, payroll, exceptions_reimbursements), HR Alerts, and HR-POL-2026 Policy. Politely decline Client Portal, Submissions/Leads, or Ops Project/Task/Account management."
         : "ROLE (super_admin): Full executive authority across Operations, Clients, Account Managers, People, Attendance, Payroll, Exceptions, Reimbursements, Reports, and HR-POL-2026.";
@@ -1884,7 +2078,7 @@ export function buildAdminSystemPrompt(
         ? "attendance|payroll|exceptions_reimbursements"
         : "projects_tasks|am_workload";
   schemaExamples.push(
-    `- generate_report: {"type":"generate_report","reportType":"${allowedReports}","period":"today|week|cycle|month|all","title":"..."}`,
+    `- generate_report: {"type":"generate_report","reportType":"${allowedReports}","period":"today|week|cycle|month|all","lastDays":10,"startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","title":"..."}`,
     "Example fence:",
     "```mft-actions",
     `{"actions":[{"label":"Open","href":"${role === "hr_admin" ? "/admin/hr" : tasksHref}","kind":"navigate"}],"drafts":[...]}`,
@@ -1907,7 +2101,12 @@ export function buildAdminSystemPrompt(
   const toolGuidance =
     role === "hr_admin"
       ? "2. STRICT GROUNDING & TOOLS: ALWAYS call `get_worker_details` or `get_hr_and_payroll_summary` whenever the user asks about a specific worker, attendance history, pending exceptions/reimbursements, penalties/adjustments, or exact HR-POL-2026 numbers — NEVER rely on truncated snapshot previews or guess!"
-      : `2. STRICT GROUNDING & TOOLS: ALWAYS call the read tools (\`search_tasks\`, \`get_project_details\`, \`search_client_vault\`, \`get_am_workspace_overview\`, \`get_worker_details\`${role === "super_admin" ? ", `get_hr_and_payroll_summary`" : ""}) whenever the user asks about specific tasks, Brief & Strategy, Submissions, Edits by Sherif (تعديلات شريف), a project's full breakdown, Client Data Vault links (Canva/Drive/Figma/Strategy/Calendar/Mood Boards), AM workloads, or worker details — NEVER invent facts, URLs, names, counts, dates, or statuses! If a tool returns no match, explicitly state it was not found.`;
+      : `2. STRICT GROUNDING & TOOLS: ALWAYS call the read tools (\`search_tasks\`, \`get_project_details\`, \`find_team_members\`, \`search_client_vault\`, \`get_am_workspace_overview\`, \`get_worker_details\`${role === "super_admin" ? ", `get_hr_and_payroll_summary`" : ""}) whenever the user asks about specific tasks, Brief & Strategy, Submissions, Edits by Sherif (تعديلات شريف), team specialties (e.g. Media Buyer / الميديا باير), a project's full breakdown, Client Data Vault links (Canva/Drive/Figma/Strategy/Calendar/Mood Boards), AM workloads, or worker details — NEVER invent facts, URLs, names, counts, dates, or statuses! If a tool returns no match, explicitly state it was not found.
+2c. ZERO HALLUCINATION, SPECIALTIES & DATE WINDOWS:
+- NEVER invent worker IDs or URL slugs (e.g. NEVER turn client project "Mohamed Foad barber" into workerId "mohamed-fouad", and NEVER invent placeholder URLs like example.com). Always use exact [id:...] values from Team Directory or find_team_members.
+- When assigning by role/specialty ("Assigned Media Buyer" / "الميديا باير" / "Graphic Designer" / "الديزاينر"), call find_team_members to look up the real approved specialist.
+- When resolving Arabic/Egyptian phonetic names ("الموني ميكرز", "بصلتي", "سيلك ميدو", "محمد الشويحي"), match carefully to the real project/worker (e.g. Money Makers, Boslaty, Silk Meadow, Mohamed Elshuwihy).
+- Whenever the user asks about "last N days" / "آخر N أيام" (or "yesterday" / "last week" / "this month"), ALWAYS pass lastDays / fromDate / toDate to search_tasks AND set lastDays/startDate/endDate on any generate_report draft — NEVER return older out-of-range tasks as if they happened in that period.`;
 
   return [
     "You are MFT Super AI, the complete executive operations & HR copilot inside MFT Studio OS.",

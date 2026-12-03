@@ -46,7 +46,7 @@ export async function POST(req: Request) {
   const dialectRaw = formData.get("dialect");
   const dialect = typeof dialectRaw === "string" ? dialectRaw : "ar-EG";
   const hintsRaw = formData.get("hints");
-  const promptHint = typeof hintsRaw === "string" ? hintsRaw.slice(0, 240) : undefined;
+  const promptHint = typeof hintsRaw === "string" ? hintsRaw.slice(0, 1_500) : undefined;
   const fileName = "name" in audioField && typeof audioField.name === "string" ? audioField.name : undefined;
   const rawMimeType = audioField.type || "audio/webm";
 

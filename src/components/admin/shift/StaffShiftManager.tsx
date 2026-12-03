@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { db } from "@/lib/firebase";
 import { cairoYmd, formatCairoTime } from "@/lib/admin/cairoTime";
 import { DEFAULT_HR_SETTINGS, type HrSettings } from "@/lib/admin/hrReports";
@@ -518,14 +519,27 @@ export default function StaffShiftManager({
         ) : !session ? (
           /* ── State 1: Not clocked in (Browsing mode) ── */
           <div className="flex items-center gap-1.5 rounded-xl border border-zinc-200/90 bg-zinc-50 px-2 py-1 text-xs">
-            <span className="hidden items-center gap-1.5 pl-1 text-[11px] font-medium text-zinc-500 md:inline-flex">
+            <button
+              type="button"
+              id="header-staff-browsing-menu"
+              onClick={() => setPopoverOpen((o) => !o)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-200/70"
+              title="Open personal HR requests & shift shortcuts"
+            >
               <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
-              Browsing
-            </span>
+              <span className="hidden md:inline">Browsing</span>
+              <span className="md:hidden">Requests</span>
+              <svg className="h-3 w-3 opacity-60" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
+              </svg>
+            </button>
             <button
               type="button"
               id="header-staff-start-shift"
-              onClick={() => setManualChoiceOpen(true)}
+              onClick={() => {
+                setPopoverOpen(false);
+                setManualChoiceOpen(true);
+              }}
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white shadow-2xs transition-colors hover:bg-emerald-700"
             >
               <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
@@ -620,8 +634,8 @@ export default function StaffShiftManager({
           </button>
         )}
 
-        {/* Shift Details / Summary Popover (Active & Completed & Mobile controls) */}
-        {popoverOpen && session && (
+        {/* Shift Details / Summary & Self-Service Popover (Browsing, Active & Completed) */}
+        {popoverOpen && (
           <div
             className="absolute right-0 top-full mt-2 w-72 overflow-hidden rounded-2xl border border-zinc-200 bg-white animate-scale-in z-40"
             style={{ boxShadow: "var(--mft-shadow-lg)" }}
@@ -629,77 +643,118 @@ export default function StaffShiftManager({
             <div className="border-b border-zinc-100 px-4 py-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-zinc-900">
-                  {session.isActive ? "Active Shift" : "Today\u2019s Shift Completed"}
+                  {!session
+                    ? "Browsing Mode · وضع التصفح"
+                    : session.isActive
+                      ? "Active Shift"
+                      : "Today\u2019s Shift Completed"}
                 </span>
                 <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[10px] font-semibold text-zinc-600">
                   {roleBadge}
                 </span>
               </div>
               <p className="mt-0.5 font-code text-[11px] text-zinc-500">
-                {session.date} · {staffName}
+                {session?.date || todayCairoYmd} · {staffName}
               </p>
             </div>
 
             <div className="space-y-3 p-4 text-xs">
-              <div className="grid grid-cols-2 gap-2">
-                <div className="rounded-xl border border-zinc-100 bg-zinc-50 p-2.5">
-                  <p className="text-[10px] font-medium text-zinc-500">Clock In</p>
-                  <p className="mt-0.5 font-code font-bold tabular-nums text-zinc-900">
-                    {formatCairoTime(session.startTime)}
-                  </p>
-                </div>
-                <div className="rounded-xl border border-zinc-100 bg-zinc-50 p-2.5">
-                  <p className="text-[10px] font-medium text-zinc-500">
-                    {session.isActive ? "Remaining" : "Clock Out"}
-                  </p>
-                  <p className="mt-0.5 font-code font-bold tabular-nums text-zinc-900">
-                    {session.isActive
-                      ? formatHoursMinutes(remainingMs)
-                      : session.logoutTime
-                        ? formatCairoTime(session.logoutTime)
-                        : "—"}
-                  </p>
-                </div>
-              </div>
+              {session && (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-xl border border-zinc-100 bg-zinc-50 p-2.5">
+                      <p className="text-[10px] font-medium text-zinc-500">Clock In</p>
+                      <p className="mt-0.5 font-code font-bold tabular-nums text-zinc-900">
+                        {formatCairoTime(session.startTime)}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-zinc-100 bg-zinc-50 p-2.5">
+                      <p className="text-[10px] font-medium text-zinc-500">
+                        {session.isActive ? "Remaining" : "Clock Out"}
+                      </p>
+                      <p className="mt-0.5 font-code font-bold tabular-nums text-zinc-900">
+                        {session.isActive
+                          ? formatHoursMinutes(remainingMs)
+                          : session.logoutTime
+                            ? formatCairoTime(session.logoutTime)
+                            : "—"}
+                      </p>
+                    </div>
+                  </div>
 
-              <div className="flex items-center justify-between rounded-xl border border-zinc-100 bg-zinc-50 px-3 py-2">
-                <span className="text-zinc-500">Worked / Check-ins</span>
-                <span className="font-code font-bold tabular-nums text-zinc-900">
-                  {formatHoursMinutes(liveElapsedMs)} · {session.checkInsCount} check-in
-                  {session.checkInsCount === 1 ? "" : "s"}
-                </span>
-              </div>
+                  <div className="flex items-center justify-between rounded-xl border border-zinc-100 bg-zinc-50 px-3 py-2">
+                    <span className="text-zinc-500">Worked / Check-ins</span>
+                    <span className="font-code font-bold tabular-nums text-zinc-900">
+                      {formatHoursMinutes(liveElapsedMs)} · {session.checkInsCount} check-in
+                      {session.checkInsCount === 1 ? "" : "s"}
+                    </span>
+                  </div>
 
-              {session.shiftNote && (
-                <div className="rounded-xl border border-zinc-100 bg-zinc-50 px-3 py-2">
-                  <p className="text-[10px] font-medium text-zinc-500">Focus</p>
-                  <p className="mt-0.5 text-zinc-800">{session.shiftNote}</p>
-                </div>
-              )}
+                  {session.shiftNote && (
+                    <div className="rounded-xl border border-zinc-100 bg-zinc-50 px-3 py-2">
+                      <p className="text-[10px] font-medium text-zinc-500">Focus</p>
+                      <p className="mt-0.5 text-zinc-800">{session.shiftNote}</p>
+                    </div>
+                  )}
 
-              {(otState.approvedMinutes > 0 || otState.pendingMinutes > 0) && (
-                <div className="rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-[11px] text-violet-900">
-                  {otState.approvedMinutes > 0 && (
-                    <p>
-                      <strong>Approved OT:</strong> +{otState.approvedMinutes} min
+                  {(otState.approvedMinutes > 0 || otState.pendingMinutes > 0) && (
+                    <div className="rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-[11px] text-violet-900">
+                      {otState.approvedMinutes > 0 && (
+                        <p>
+                          <strong>Approved OT:</strong> +{otState.approvedMinutes} min
+                        </p>
+                      )}
+                      {otState.pendingMinutes > 0 && (
+                        <p>
+                          <strong>Pending OT:</strong> +{otState.pendingMinutes} min
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {session.autoClockedOut && (
+                    <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800">
+                      Auto-clocked-out at shift cap.
                     </p>
                   )}
-                  {otState.pendingMinutes > 0 && (
-                    <p>
-                      <strong>Pending OT:</strong> +{otState.pendingMinutes} min
-                    </p>
-                  )}
-                </div>
+                </>
               )}
 
-              {session.autoClockedOut && (
-                <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800">
-                  Auto-clocked-out at shift cap.
+              {/* Quick Self-Service Shortcuts (always available) */}
+              <div className="space-y-1.5 border-t border-zinc-100 pt-2.5">
+                <p className="text-[10px] font-bold uppercase tracking-wide text-zinc-500">
+                  My Requests &amp; Expenses · طلباتي
                 </p>
-              )}
+                <div className="grid grid-cols-1 gap-1.5">
+                  <Link
+                    href="/admin/my-requests?tab=requests&type=advance_late"
+                    onClick={() => setPopoverOpen(false)}
+                    className="flex items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-[11px] font-bold text-indigo-900 transition-colors hover:bg-indigo-100"
+                  >
+                    <span>⏱️ Permissions &amp; Leave</span>
+                    <span className="text-[10px] text-indigo-700" dir="rtl">أذونات وإجازات</span>
+                  </Link>
+                  <Link
+                    href="/admin/my-requests?tab=mission"
+                    onClick={() => setPopoverOpen(false)}
+                    className="flex items-center justify-between rounded-xl border border-purple-200 bg-purple-50/70 px-3 py-2 text-[11px] font-bold text-purple-900 transition-colors hover:bg-purple-100"
+                  >
+                    <span>🚗 External Mission</span>
+                    <span className="text-[10px] text-purple-700" dir="rtl">مأمورية خارجية</span>
+                  </Link>
+                  <Link
+                    href="/admin/my-requests?tab=expenses"
+                    onClick={() => setPopoverOpen(false)}
+                    className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[11px] font-bold text-emerald-900 transition-colors hover:bg-emerald-100"
+                  >
+                    <span>🧾 Expenses &amp; Rides</span>
+                    <span className="text-[10px] text-emerald-700" dir="rtl">مصروفات وانتقالات</span>
+                  </Link>
+                </div>
+              </div>
 
               <div className="flex flex-col gap-2 pt-1">
-                {session.isActive && isCheckInDueOrIdle && (
+                {session?.isActive && isCheckInDueOrIdle && (
                   <button
                     type="button"
                     onClick={() => {
@@ -723,7 +778,7 @@ export default function StaffShiftManager({
                   Request Overtime
                 </button>
 
-                {session.isActive && (
+                {session?.isActive && (
                   <button
                     type="button"
                     disabled={endingShift}

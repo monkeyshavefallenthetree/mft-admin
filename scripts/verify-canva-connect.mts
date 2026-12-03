@@ -478,7 +478,7 @@ await test("7. Full OAuth flow: connect (prod Secure) -> callback -> status -> U
     continuation: string | null;
   };
   assert.equal(searchBody.continuation, "cursor-page-2");
-  assert.equal(searchBody.designs[0]?.canonicalUrl, "https://www.canva.com/design/DAG999ClientCal/edit");
+  assert.equal(searchBody.designs[0]?.canonicalUrl, "https://www.canva.com/api/temporary-30-day-link");
   assert.equal(searchBody.designs[0]?.suggested.category, "calendar");
   assert.equal(searchBody.designs[0]?.suggested.monthKey, "2026-11");
 
@@ -559,10 +559,28 @@ await test("8. 402/403 insufficient_credits / app_inactive errors map cleanly to
 });
 
 await test("9. Canonical URL, ID extraction, and bilingual/typo metadata inference", () => {
+  // Real URLs (API, /d/<short> share links, tokenized /design/<id>/<token>/edit) are preserved VERBATIM
   assert.equal(
     canvaConnect.toCanonicalCanvaDesignUrl("DAGxyz12345", {
       edit_url: "https://www.canva.com/api/temporary?x=1",
     }),
+    "https://www.canva.com/api/temporary?x=1",
+  );
+  assert.equal(
+    canvaConnect.toCanonicalCanvaDesignUrl("DAG123456", {
+      edit_url: "https://www.canva.com/design/DAG123456/tokABC/edit",
+    }),
+    "https://www.canva.com/design/DAG123456/tokABC/edit",
+  );
+  assert.equal(
+    canvaConnect.toCanonicalCanvaDesignUrl("DAG123456", {
+      view_url: "https://www.canva.com/d/sO-Vj4XP3ERlose",
+    }),
+    "https://www.canva.com/d/sO-Vj4XP3ERlose",
+  );
+  // Bare ID only -> constructed edit URL
+  assert.equal(
+    canvaConnect.toCanonicalCanvaDesignUrl("DAGxyz12345", null),
     "https://www.canva.com/design/DAGxyz12345/edit",
   );
   assert.equal(
@@ -572,8 +590,42 @@ await test("9. Canonical URL, ID extraction, and bilingual/typo metadata inferen
     "DAGxyz12345",
   );
   assert.equal(
+    canvaConnect.extractCanvaDesignIdFromUrl("https://www.canva.com/design/DAG123456/tokABC/edit"),
+    "DAG123456",
+  );
+  assert.equal(
+    canvaConnect.extractCanvaDesignIdFromUrl("https://www.canva.com/d/sO-Vj4XP3ERlose"),
+    "d:sO-Vj4XP3ERlose",
+  );
+  assert.equal(
     canvaConnect.extractCanvaDesignIdFromUrl("https://drive.google.com/file/d/123"),
     null,
+  );
+
+  // "Copy of ..." is a Canva duplicate prefix, NOT the Scripts & Copy category
+  assert.equal(
+    canvaConnect.inferCanvaVaultMetadata({ title: "Copy of Six seven studio" }).category,
+    "assets",
+  );
+  assert.equal(
+    canvaConnect.inferCanvaVaultMetadata({ title: "Copy of Copy of Six seven studio" }).category,
+    "assets",
+  );
+  assert.equal(
+    canvaConnect.inferCanvaVaultMetadata({ title: "Ad Copy & Reels Scripts" }).category,
+    "scripts",
+  );
+  assert.equal(
+    canvaConnect.inferCanvaVaultMetadata({ title: "craft hub SCRIPTS" }).category,
+    "scripts",
+  );
+  assert.equal(
+    canvaConnect.inferCanvaVaultMetadata({ title: "Copy of Ad Copy Deck" }).category,
+    "scripts",
+  );
+  assert.equal(
+    canvaConnect.inferCanvaVaultMetadata({ title: "نسخة من Six seven studio" }).category,
+    "assets",
   );
 
   // Typos & English
@@ -657,7 +709,11 @@ await test("11. parseCanvaBulkInput supports JSON arrays, pipe/dash/markdown/pla
   assert.equal(jsonParsed.items[0]?.id, "DAGalpha111");
   assert.equal(
     jsonParsed.items[0]?.canonicalUrl,
-    "https://www.canva.com/design/DAGalpha111/edit",
+    "https://www.canva.com/design/DAGalpha111/view?utm_content=expiring",
+  );
+  assert.equal(
+    jsonParsed.items[0]?.editUrl,
+    "https://www.canva.com/design/DAGalpha111/view?utm_content=expiring",
   );
   assert.equal(jsonParsed.items[0]?.suggested.category, "calendar");
   assert.equal(jsonParsed.items[0]?.suggested.monthKey, "2026-11");
@@ -687,7 +743,10 @@ await test("11. parseCanvaBulkInput supports JSON arrays, pipe/dash/markdown/pla
   assert.equal(linesParsed.skippedCount, 3);
 
   assert.equal(linesParsed.items[0]?.title, "Calender December 2026");
-  assert.equal(linesParsed.items[0]?.canonicalUrl, "https://www.canva.com/design/DAGline001/edit");
+  assert.equal(
+    linesParsed.items[0]?.canonicalUrl,
+    "https://www.canva.com/design/DAGline001/view?utm_source=mcp",
+  );
   assert.equal(linesParsed.items[0]?.suggested.category, "calendar");
   assert.equal(linesParsed.items[0]?.suggested.monthKey, "2026-12");
 
@@ -700,7 +759,51 @@ await test("11. parseCanvaBulkInput supports JSON arrays, pipe/dash/markdown/pla
   assert.equal(linesParsed.items[2]?.suggested.monthKey, "2027-01");
 
   assert.equal(linesParsed.items[3]?.title, "Canva Design DAGline004");
-  assert.equal(linesParsed.items[3]?.canonicalUrl, "https://www.canva.com/design/DAGline004/edit");
+  assert.equal(linesParsed.items[3]?.canonicalUrl, "https://www.canva.com/design/DAGline004/view");
+});
+
+await test("12. parseCanvaBulkInput preserves share-token & /d/<short> URLs verbatim, dedupes d: links, and fixes Copy-of classification", () => {
+  const fixedNow = Date.UTC(2026, 9, 10, 12, 0, 0);
+  const input = [
+    "Six Seven Studio Calendar | https://www.canva.com/d/sO-Vj4XP3ERlose",
+    "https://www.canva.com/design/DAG123456/tokABC/edit — Strategy Deck",
+    "Copy of Six seven studio | https://www.canva.com/d/AbCdEf12345",
+    "Duplicate short link | https://www.canva.com/d/sO-Vj4XP3ERlose",
+    "canva.com/d/ZzYyXx9876 Ad Copy & Reels Scripts",
+  ].join("\n");
+
+  const parsed = canvaMetadata.parseCanvaBulkInput(input, { nowMs: fixedNow });
+  assert.equal(parsed.items.length, 4);
+  assert.equal(parsed.skippedCount, 1);
+
+  assert.equal(parsed.items[0]?.canonicalUrl, "https://www.canva.com/d/sO-Vj4XP3ERlose");
+  assert.equal(parsed.items[0]?.editUrl, "https://www.canva.com/d/sO-Vj4XP3ERlose");
+  assert.equal(parsed.items[0]?.id, "d:sO-Vj4XP3ERlose");
+  assert.equal(parsed.items[0]?.suggested.category, "calendar");
+
+  assert.equal(
+    parsed.items[1]?.canonicalUrl,
+    "https://www.canva.com/design/DAG123456/tokABC/edit",
+  );
+  assert.equal(parsed.items[1]?.id, "DAG123456");
+  assert.equal(parsed.items[1]?.suggested.category, "strategy");
+
+  assert.equal(parsed.items[2]?.title, "Copy of Six seven studio");
+  assert.equal(parsed.items[2]?.canonicalUrl, "https://www.canva.com/d/AbCdEf12345");
+  assert.equal(parsed.items[2]?.suggested.category, "assets");
+
+  assert.equal(parsed.items[3]?.canonicalUrl, "https://www.canva.com/d/ZzYyXx9876");
+  assert.equal(parsed.items[3]?.suggested.category, "scripts");
+});
+
+await test("13. CanvaImportModal Open link uses editUrl/viewUrl/canonicalUrl with safe rel + stopPropagation", () => {
+  const modalSrc = fs.readFileSync(
+    path.join(srcDir, "components/admin/projects/CanvaImportModal.tsx"),
+    "utf8",
+  );
+  assert.ok(modalSrc.includes("href={design.editUrl || design.viewUrl || design.canonicalUrl}"));
+  assert.ok(modalSrc.includes('rel="noopener noreferrer"'));
+  assert.ok(modalSrc.includes("onClick={(e) => e.stopPropagation()}"));
 });
 
 console.log(`\nCanva Connect verification: ${passed}/${passed} checks passed.\n`);
