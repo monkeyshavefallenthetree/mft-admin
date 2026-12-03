@@ -39,7 +39,61 @@ import type {
   AdminAiWorkspaceContext,
   AdminToolTaskRecord,
 } from "@/lib/server/adminAiContext";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import type { FirestoreDocRecord, ServerFirestoreClient } from "@/lib/server/firestoreRest";
+import {
+  queryClientVaultIndex,
+  type ClientVaultIndexRow,
+  type SupabaseServerEnv,
+} from "@/lib/server/supabaseServer";
+
+const VALID_ADMIN_VAULT_PLATFORMS = new Set<VaultPlatform>([
+  "canva",
+  "drive",
+  "figma",
+  "notion",
+  "loom",
+  "social",
+  "other",
+]);
+
+function mapSupabaseVaultRow(
+  row: ClientVaultIndexRow,
+  projectNameById: Map<string, string>,
+): ProjectVaultItem {
+  const rawPlat = (row.platform || "").trim().toLowerCase() as VaultPlatform;
+  const platform: VaultPlatform = VALID_ADMIN_VAULT_PLATFORMS.has(rawPlat)
+    ? rawPlat
+    : detectVaultPlatformFromUrl(row.url);
+  const resolvedCat = resolveVaultCategory(row.category, row.category_label);
+  const projectName =
+    row.project_name?.trim() || projectNameById.get(row.project_id) || row.project_id;
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    projectName,
+    clientName: row.client_name ?? null,
+    platform,
+    platformLabel: getVaultPlatformDisplayLabel(platform, row.platform_label),
+    category: resolvedCat.category,
+    categoryLabel: resolvedCat.categoryLabel,
+    monthKey: row.month_key || "evergreen",
+    monthLabel: row.month_label || formatVaultMonthLabel(row.month_key || "evergreen"),
+    title: row.title,
+    url: row.url,
+    description: row.description ?? null,
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    createdByUid: "",
+    createdByEmail: "",
+    createdByName: row.created_by_name || "Team",
+    createdByRole: "team",
+    updatedByUid: "",
+    updatedByEmail: "",
+    updatedByName: row.updated_by_name || row.created_by_name || "Team",
+    updatedByRole: "team",
+    updatedAt: row.updated_at || null,
+  };
+}
 
 const SEARCH_TASKS_DEF: AiToolDefinition = {
   name: "search_tasks",
@@ -435,6 +489,11 @@ function normalizeVaultDoc(
 export function createAdminAiToolExecutor(
   ctx: AdminAiWorkspaceContext,
   firestore: ServerFirestoreClient | null,
+  opts?: {
+    supabase?: SupabaseClient | null;
+    env?: SupabaseServerEnv;
+    fetchImpl?: typeof fetch;
+  },
 ): (name: string, args: Record<string, unknown>) => Promise<unknown> {
   const role = ctx.role;
   const canOps = role === "super_admin" || role === "ops_admin";
@@ -442,15 +501,27 @@ export function createAdminAiToolExecutor(
   const store = ctx.toolStore;
   const projectNameById = new Map((store?.projects ?? []).map((p) => [p.id, p.name]));
 
-  // Per-request cache for `vaultItems` collectionGroup
+  // Per-request cache for `vaultItems` (Supabase Postgres index first, Firestore collectionGroup fallback)
   let cachedVaultPromise: Promise<ProjectVaultItem[]> | null = null;
   const loadVaultItemsOnce = async (): Promise<ProjectVaultItem[]> => {
-    if (!canOps || !firestore?.queryCollectionGroup) return [];
+    if (!canOps) return [];
     if (!cachedVaultPromise) {
-      cachedVaultPromise = firestore
-        .queryCollectionGroup("vaultItems")
-        .then((docs) => docs.map((d) => normalizeVaultDoc(d, projectNameById)))
-        .catch(() => []);
+      cachedVaultPromise = (async () => {
+        const sbRes = await queryClientVaultIndex({
+          supabase: opts?.supabase,
+          env: opts?.env,
+          fetchImpl: opts?.fetchImpl,
+          limit: 300,
+        }).catch(() => ({ configured: false, rows: null }));
+
+        if (sbRes.rows && sbRes.rows.length > 0) {
+          return sbRes.rows.map((row) => mapSupabaseVaultRow(row, projectNameById));
+        }
+
+        if (!firestore?.queryCollectionGroup) return [];
+        const docs = await firestore.queryCollectionGroup("vaultItems").catch(() => []);
+        return docs.map((d) => normalizeVaultDoc(d, projectNameById));
+      })();
     }
     return cachedVaultPromise;
   };

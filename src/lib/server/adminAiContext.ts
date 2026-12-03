@@ -37,6 +37,8 @@ import {
   type FirestoreDocRecord,
   type ServerFirestoreClient,
 } from "@/lib/server/firestoreRest";
+import { getSupabaseServerClient } from "@/lib/server/supabaseServer";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
 export interface SafeWorkerRosterEntry {
   id: string;
@@ -490,6 +492,57 @@ function buildPolicySummary(settings: HrSettings): string {
   ].join(" ");
 }
 
+interface ActivityHighlightItem {
+  action: string;
+  entity: string;
+  label: string;
+  createdAtMs: number;
+}
+
+async function loadRecentActivityHybrid(
+  sb: SupabaseClient | null,
+  firestoreFallback: () => Promise<FirestoreDocRecord[]>,
+): Promise<ActivityHighlightItem[]> {
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from("activity_logs")
+        .select("action, entity_type, label, created_at")
+        .order("created_at", { ascending: false })
+        .limit(6);
+
+      if (!error && Array.isArray(data)) {
+        return (data as Array<Record<string, unknown>>).map((row) => {
+          const parsed = typeof row.created_at === "string" ? Date.parse(row.created_at) : NaN;
+          return {
+            action: str(row.action, "updated"),
+            entity: str(row.entity_type, "system"),
+            label: str(row.label, "Activity"),
+            createdAtMs: Number.isFinite(parsed) ? parsed : 0,
+          };
+        });
+      }
+    } catch {
+      /* fall through to Firestore */
+    }
+  }
+
+  const docs = await firestoreFallback();
+  return [...docs]
+    .sort(
+      (a, b) =>
+        (toMillisSafe(b.data.createdAt as Date | null) ?? 0) -
+        (toMillisSafe(a.data.createdAt as Date | null) ?? 0),
+    )
+    .slice(0, 6)
+    .map((a) => ({
+      action: str(a.data.action, "updated"),
+      entity: str(a.data.entity, "system"),
+      label: str(a.data.label, a.id),
+      createdAtMs: toMillisSafe(a.data.createdAt as Date | null) ?? 0,
+    }));
+}
+
 export async function loadAdminAiContext(params: {
   role: AdminRole;
   actorUid?: string;
@@ -497,6 +550,8 @@ export async function loadAdminAiContext(params: {
   pathname?: string;
   idToken?: string;
   firestore?: ServerFirestoreClient;
+  supabase?: SupabaseClient | null;
+  env?: Record<string, string | undefined>;
   nowMs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<AdminAiWorkspaceContext> {
@@ -526,6 +581,13 @@ export async function loadAdminAiContext(params: {
   const canHr = params.role === "super_admin" || params.role === "hr_admin";
   const isSuper = params.role === "super_admin";
   const isOpsOnly = params.role === "ops_admin";
+  const sb = isSuper
+    ? getSupabaseServerClient({
+        env: params.env,
+        fetchImpl: params.fetchImpl,
+        clientOverride: params.supabase,
+      })
+    : null;
 
   const safeQuery = async (
     col: string,
@@ -582,7 +644,7 @@ export async function loadAdminAiContext(params: {
     canHr ? safeQuery("penalties") : Promise.resolve([]),
     canHr ? safeQuery("payrollAdjustments") : Promise.resolve([]),
     canHr ? safeDoc("settings/hr") : Promise.resolve(null),
-    isSuper ? safeQuery("activityLog") : Promise.resolve([]),
+    isSuper ? loadRecentActivityHybrid(sb, () => safeQuery("activityLog")) : Promise.resolve([]),
   ]);
 
   const allWorkerDocs = workersRes.status === "fulfilled" ? workersRes.value : [];
@@ -1254,15 +1316,12 @@ export async function loadAdminAiContext(params: {
   }
 
   if (isSuper) {
-    const actDocs = activityRes.status === "fulfilled" ? activityRes.value : [];
-    ctx.recentActivity = [...actDocs]
-      .sort((a, b) => (toMillisSafe(b.data.createdAt as Date | null) ?? 0) - (toMillisSafe(a.data.createdAt as Date | null) ?? 0))
-      .slice(0, 6)
-      .map((a) => ({
-        action: str(a.data.action, "updated"),
-        entity: str(a.data.entity, "system"),
-        label: str(a.data.label, a.id),
-      }));
+    const actItems = activityRes.status === "fulfilled" ? activityRes.value : [];
+    ctx.recentActivity = actItems.slice(0, 6).map((a) => ({
+      action: a.action,
+      entity: a.entity,
+      label: a.label,
+    }));
   }
 
   return ctx;

@@ -46,6 +46,40 @@ export const ACTIVITY_COLLECTION = "activityLog";
 export async function logActivity(input: ActivityInput): Promise<void> {
   try {
     const u = auth.currentUser;
+    if (typeof window !== "undefined" && u) {
+      try {
+        const token = await u.getIdToken();
+        if (token) {
+          const res = await fetch("/api/admin/activity", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              action: input.action,
+              entity: input.entity,
+              label: input.label,
+              entityId: input.entityId ?? null,
+              detail: input.detail ?? null,
+            }),
+          });
+          if (res.ok) {
+            const json = (await res.json().catch(() => null)) as {
+              ok?: boolean;
+              configured?: boolean;
+              source?: string;
+            } | null;
+            if (json?.ok && json.configured && json.source === "supabase") {
+              return;
+            }
+          }
+        }
+      } catch {
+        /* fall through to Firestore fallback */
+      }
+    }
+
     await addDoc(collection(db, ACTIVITY_COLLECTION), {
       ...input,
       entityId: input.entityId ?? null,

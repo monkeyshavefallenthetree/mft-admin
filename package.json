@@ -7,9 +7,11 @@
     "build": "next build --webpack",
     "start": "next start -p 3001",
     "lint": "eslint",
-    "test": "node scripts/verify-hrPolicy2026.mts && node scripts/verify-time-and-cron.mts && node scripts/verify-admin-ai.mts && node scripts/verify-ai-accuracy-voice-history.mts && node scripts/verify-workspace.mts && node scripts/verify-staff-shift.mts && node scripts/verify-canva-connect.mts && node scripts/verify-staff-self-service.mts"
+    "test": "node scripts/verify-hrPolicy2026.mts && node scripts/verify-time-and-cron.mts && node scripts/verify-admin-ai.mts && node scripts/verify-ai-accuracy-voice-history.mts && node scripts/verify-workspace.mts && node scripts/verify-staff-shift.mts && node scripts/verify-canva-connect.mts && node scripts/verify-staff-self-service.mts && node scripts/verify-supabase-hybrid.mts"
   },
   "dependencies": {
+    "@supabase/ssr": "0.12.7",
+    "@supabase/supabase-js": "2.120.0",
     "@types/web-push": "^3.6.4",
     "firebase": "^12.11.0",
     "next": "16.1.6",

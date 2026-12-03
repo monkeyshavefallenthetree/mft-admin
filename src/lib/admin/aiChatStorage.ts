@@ -10,7 +10,7 @@ import {
   setDoc,
   where,
 } from "firebase/firestore";
-import { db } from "@/lib/firebase";
+import { auth, db } from "@/lib/firebase";
 import type {
   AdminAiAction,
   AdminAiDraft,
@@ -210,8 +210,37 @@ export function removeLocalAdminSession(
 
 export async function saveAdminAiSessionToCloud(session: SavedAiChatSession): Promise<void> {
   if (!session.ownerUid || session.messages.length === 0) return;
+  const clean = stripUndefinedDeep(session);
+
+  if (typeof window !== "undefined") {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (token) {
+        const res = await fetch("/api/ai/admin/sessions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(clean),
+        });
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            configured?: boolean;
+            source?: string;
+          } | null;
+          if (json?.ok && json.configured && json.source === "supabase") {
+            return;
+          }
+        }
+      }
+    } catch {
+      /* fall through to Firestore fallback */
+    }
+  }
+
   try {
-    const clean = stripUndefinedDeep(session);
     await setDoc(doc(db, AI_CHAT_SESSIONS_COLLECTION, session.id), clean, { merge: true });
   } catch {
     /* offline or Firestore rules not yet deployed; localStorage archive still preserved */
@@ -220,9 +249,45 @@ export async function saveAdminAiSessionToCloud(session: SavedAiChatSession): Pr
 
 export async function listAdminAiSessionsFromCloud(
   ownerUid: string,
-  opts?: { allTeam?: boolean },
+  opts?: { allTeam?: boolean; q?: string; flaggedOnly?: boolean },
 ): Promise<SavedAiChatSession[]> {
   if (!ownerUid) return [];
+
+  if (typeof window !== "undefined") {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (token) {
+        const sp = new URLSearchParams();
+        if (opts?.allTeam) sp.set("allTeam", "1");
+        if (opts?.flaggedOnly) sp.set("flaggedOnly", "1");
+        if (opts?.q?.trim()) sp.set("q", opts.q.trim());
+        const qs = sp.toString();
+        const res = await fetch(`/api/ai/admin/sessions${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            configured?: boolean;
+            source?: string;
+            sessions?: SavedAiChatSession[];
+          } | null;
+          if (
+            json?.ok &&
+            json.configured &&
+            json.source === "supabase" &&
+            Array.isArray(json.sessions)
+          ) {
+            return json.sessions;
+          }
+        }
+      }
+    } catch {
+      /* fall through to Firestore fallback */
+    }
+  }
+
   try {
     const ref = collection(db, AI_CHAT_SESSIONS_COLLECTION);
     // Single-field query avoids composite index requirement
@@ -258,6 +323,34 @@ export async function listAdminAiSessionsFromCloud(
 
 export async function deleteAdminAiSessionFromCloud(sessionId: string): Promise<void> {
   if (!sessionId) return;
+
+  if (typeof window !== "undefined") {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (token) {
+        const res = await fetch(
+          `/api/ai/admin/sessions?id=${encodeURIComponent(sessionId)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            configured?: boolean;
+            source?: string;
+          } | null;
+          if (json?.ok && json.configured && json.source === "supabase") {
+            return;
+          }
+        }
+      }
+    } catch {
+      /* fall through to Firestore fallback */
+    }
+  }
+
   try {
     await deleteDoc(doc(db, AI_CHAT_SESSIONS_COLLECTION, sessionId));
   } catch {

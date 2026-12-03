@@ -211,6 +211,7 @@ export async function handleAdminAiPost(
     pathname,
     idToken: authRes.idToken,
     firestore: firestoreClient ?? undefined,
+    env: deps.env,
     nowMs,
     fetchImpl: deps.fetchImpl,
   });
@@ -222,7 +223,7 @@ export async function handleAdminAiPost(
   const anyExternalConfigured = providers.some((p) => p.configured);
 
   const tools = getAdminAiToolDefinitions(authRes.role);
-  const baseExecuteTool = createAdminAiToolExecutor(ctx, firestoreClient);
+  const baseExecuteTool = createAdminAiToolExecutor(ctx, firestoreClient, { env: deps.env });
   const recordedToolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const executeTool: typeof baseExecuteTool = async (name, args) => {
     if (recordedToolCalls.length < 12) {

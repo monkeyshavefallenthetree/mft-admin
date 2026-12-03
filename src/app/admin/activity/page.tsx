@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { onAuthStateChanged } from "firebase/auth";
 import { collection, limit, onSnapshot, orderBy, query, type Timestamp } from "firebase/firestore";
-import { db } from "@/lib/firebase";
+import { auth, db } from "@/lib/firebase";
 import { ACTIVITY_COLLECTION, type ActivityAction, type ActivityEntity } from "@/lib/admin/activity";
 import { useUrlState } from "@/lib/admin/useUrlState";
 import { downloadCsv } from "@/lib/admin/csv";
@@ -17,7 +18,23 @@ interface ActivityDoc {
   detail?: string | null;
   entityId?: string | null;
   actorEmail?: string;
-  createdAt?: Timestamp | null;
+  createdAt?: Timestamp | string | null;
+  createdAtMs?: number;
+}
+
+function getActivityDate(doc: Pick<ActivityDoc, "createdAt" | "createdAtMs">): Date | null {
+  if (typeof doc.createdAtMs === "number" && Number.isFinite(doc.createdAtMs)) {
+    return new Date(doc.createdAtMs);
+  }
+  const raw = doc.createdAt;
+  if (raw && typeof raw === "object" && "toDate" in raw && typeof raw.toDate === "function") {
+    return raw.toDate();
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return new Date(ms);
+  }
+  return null;
 }
 
 const ENTITY_META: Record<ActivityEntity, { label: string; icon: string; tone: string }> = {
@@ -72,6 +89,7 @@ export default function ActivityPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [dataSource, setDataSource] = useState<"supabase" | "firestore">("firestore");
 
   const [search, setSearch] = useUrlState("q");
   const [entity, setEntity] = useUrlState("entity");
@@ -79,22 +97,86 @@ export default function ActivityPage() {
   const [range, setRange] = useUrlState("range", "30");
 
   useEffect(() => {
-    const q = query(collection(db, ACTIVITY_COLLECTION), orderBy("createdAt", "desc"), limit(500));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setItems(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityDoc, "id">) })));
-        setNowMs(Date.now());
-        setError(null);
-        setLoading(false);
-      },
-      (err) => {
-        setError(err.message);
-        setLoading(false);
-      },
-    );
-    return () => unsub();
-  }, [reloadKey]);
+    let cancelled = false;
+    let firestoreUnsub: (() => void) | null = null;
+
+    const attachFirestoreFallback = () => {
+      if (cancelled || firestoreUnsub) return;
+      const q = query(collection(db, ACTIVITY_COLLECTION), orderBy("createdAt", "desc"), limit(500));
+      firestoreUnsub = onSnapshot(
+        q,
+        (snap) => {
+          if (cancelled) return;
+          setItems(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityDoc, "id">) })));
+          setNowMs(Date.now());
+          setDataSource("firestore");
+          setError(null);
+          setLoading(false);
+        },
+        (err) => {
+          if (cancelled) return;
+          setError(err.message);
+          setLoading(false);
+        },
+      );
+    };
+
+    const loadActivity = async () => {
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (token) {
+          const sp = new URLSearchParams();
+          sp.set("days", range || "30");
+          sp.set("limit", "400");
+          const res = await fetch(`/api/admin/activity?${sp.toString()}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const json = (await res.json().catch(() => null)) as {
+              ok?: boolean;
+              configured?: boolean;
+              source?: string;
+              items?: ActivityDoc[];
+            } | null;
+            if (
+              !cancelled &&
+              json?.ok &&
+              json.configured &&
+              json.source === "supabase" &&
+              Array.isArray(json.items)
+            ) {
+              setItems(json.items);
+              setNowMs(Date.now());
+              setDataSource("supabase");
+              setError(null);
+              setLoading(false);
+              return;
+            }
+          }
+        }
+      } catch {
+        /* fall through to Firestore listener */
+      }
+      attachFirestoreFallback();
+    };
+
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      if (cancelled) return;
+      if (user) {
+        void loadActivity();
+      }
+    });
+
+    if (auth.currentUser) {
+      void loadActivity();
+    }
+
+    return () => {
+      cancelled = true;
+      unsubAuth();
+      if (firestoreUnsub) firestoreUnsub();
+    };
+  }, [reloadKey, range]);
 
   const actors = useMemo(() => Array.from(new Set(items.map((i) => i.actorEmail).filter(Boolean))) as string[], [items]);
 
@@ -102,7 +184,7 @@ export default function ActivityPage() {
     const since = range === "all" ? 0 : nowMs - Number(range) * 86400000;
     const q = search.trim().toLowerCase();
     return items.filter((i) => {
-      const t = i.createdAt?.toDate?.().getTime() ?? nowMs;
+      const t = getActivityDate(i)?.getTime() ?? nowMs;
       if (t < since) return false;
       if (entity && i.entity !== entity) return false;
       if (actor && i.actorEmail !== actor) return false;
@@ -114,7 +196,7 @@ export default function ActivityPage() {
   const grouped = useMemo(() => {
     const map = new Map<string, ActivityDoc[]>();
     filtered.forEach((i) => {
-      const k = dayKey(i.createdAt?.toDate?.() ?? new Date());
+      const k = dayKey(getActivityDate(i) ?? new Date());
       if (!map.has(k)) map.set(k, []);
       map.get(k)!.push(i);
     });
@@ -124,7 +206,7 @@ export default function ActivityPage() {
   const stats = useMemo(() => {
     const today = dayKey(new Date());
     return {
-      today: items.filter((i) => dayKey(i.createdAt?.toDate?.() ?? new Date()) === today).length,
+      today: items.filter((i) => dayKey(getActivityDate(i) ?? new Date()) === today).length,
       deletions: filtered.filter((i) => i.action === "deleted").length,
       approvals: filtered.filter((i) => i.action === "approved").length,
       admins: new Set(filtered.map((i) => i.actorEmail)).size,
@@ -136,7 +218,7 @@ export default function ActivityPage() {
       [
         ["When", "Admin", "Action", "Area", "Item", "Detail"],
         ...filtered.map((i) => [
-          i.createdAt?.toDate?.().toLocaleString() ?? "",
+          getActivityDate(i)?.toLocaleString() ?? "",
           i.actorEmail ?? "",
           i.action,
           i.entity,
@@ -170,12 +252,23 @@ export default function ActivityPage() {
         title="Activity log"
         description="A complete audit trail of what admins changed, approved and deleted."
         actions={
-          <button type="button" onClick={exportCsv} disabled={!filtered.length} className="brutal-btn-outline normal-case tracking-normal disabled:opacity-50">
-            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-            </svg>
-            Export CSV
-          </button>
+          <div className="flex items-center gap-2">
+            {dataSource === "supabase" && (
+              <button
+                type="button"
+                onClick={() => setReloadKey((k) => k + 1)}
+                className="brutal-btn-outline normal-case tracking-normal"
+              >
+                Refresh
+              </button>
+            )}
+            <button type="button" onClick={exportCsv} disabled={!filtered.length} className="brutal-btn-outline normal-case tracking-normal disabled:opacity-50">
+              <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+              </svg>
+              Export CSV
+            </button>
+          </div>
         }
       />
 
@@ -298,7 +391,7 @@ export default function ActivityPage() {
               <ol className="relative">
                 {list.map((i) => {
                   const m = ENTITY_META[i.entity] ?? ENTITY_META.auth;
-                  const at = i.createdAt?.toDate?.();
+                  const at = getActivityDate(i);
                   return (
                     <li key={i.id} className="group flex items-start gap-4 border-b border-zinc-50 px-5 py-3.5 transition-colors hover:bg-zinc-50">
                       <span className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${m.tone}`}>

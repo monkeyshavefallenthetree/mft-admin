@@ -29,6 +29,59 @@ function logVaultActivity(entry: {
     .catch(() => {});
 }
 
+function mirrorAdminVaultToSupabase(payload: {
+  id: string;
+  projectId: string;
+  projectName?: string;
+  clientName?: string | null;
+  title: string;
+  url: string;
+  platform: VaultPlatform;
+  platformLabel?: string | null;
+  category: string;
+  categoryLabel: string;
+  monthKey: string;
+  monthLabel: string;
+  description?: string | null;
+  tags: string[];
+  createdByName?: string;
+  updatedByName?: string;
+}) {
+  if (typeof window === "undefined") return;
+  void (async () => {
+    const { auth } = await import("@/lib/firebase");
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
+    if (!token) return;
+    await fetch("/api/admin/vault-sync", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ...payload,
+        updatedAt: new Date().toISOString(),
+      }),
+    });
+  })().catch(() => {});
+}
+
+function mirrorAdminVaultDeleteToSupabase(id: string, projectId: string) {
+  if (typeof window === "undefined") return;
+  void (async () => {
+    const { auth } = await import("@/lib/firebase");
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
+    if (!token) return;
+    const qs = new URLSearchParams({ id, projectId });
+    await fetch(`/api/admin/vault-sync?${qs.toString()}`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  })().catch(() => {});
+}
+
 export type VaultPlatform =
   | "canva"
   | "drive"
@@ -871,6 +924,25 @@ export async function createProjectVaultItem(
     detail: `Vault link added (${getVaultPlatformDisplayLabel(platform, platformLabel)} · ${categoryLabel} · ${monthLabel}) by ${actor.name}`,
   });
 
+  mirrorAdminVaultToSupabase({
+    id: docRef.id,
+    projectId: cleanProjectId,
+    projectName: (input.projectName || "").trim(),
+    clientName: input.clientName?.trim() || null,
+    title: cleanTitle,
+    url: safeUrl,
+    platform,
+    platformLabel,
+    category,
+    categoryLabel,
+    monthKey,
+    monthLabel,
+    description,
+    tags,
+    createdByName: actor.name.trim() || "Team",
+    updatedByName: actor.name.trim() || "Team",
+  });
+
   return docRef.id;
 }
 
@@ -985,6 +1057,25 @@ export async function updateProjectVaultItem(
     label: `${existing.projectName || "Project"} · ${nextTitle}`,
     detail: `${summary} (by ${actor.name})`,
   });
+
+  mirrorAdminVaultToSupabase({
+    id: existing.id,
+    projectId: existing.projectId,
+    projectName: existing.projectName,
+    clientName: existing.clientName ?? null,
+    title: nextTitle,
+    url: safeUrl,
+    platform: nextPlatform,
+    platformLabel: nextPlatformLabel,
+    category: nextCategory,
+    categoryLabel: nextCategoryLabel,
+    monthKey: nextMonthKey,
+    monthLabel: nextMonthLabel,
+    description: nextDescription,
+    tags: nextTags,
+    createdByName: existing.createdByName || actor.name.trim() || "Team",
+    updatedByName: actor.name.trim() || "Team",
+  });
 }
 
 export async function deleteProjectVaultItem(
@@ -1001,4 +1092,5 @@ export async function deleteProjectVaultItem(
     label: title,
     detail: `Vault link deleted by ${actor.name}`,
   });
+  mirrorAdminVaultDeleteToSupabase(itemId, projectId);
 }
